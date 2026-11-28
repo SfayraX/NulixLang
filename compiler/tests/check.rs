@@ -3517,6 +3517,11 @@ const MOVES_REJECTED: &[(&str, u32, &str)] = &[
         "у w перемещены все поля: его наполняют только записью целиком (решение 33)",
     ),
     (
+        "struct Wide {\n\tf0: T\n\tf1: T\n\tf2: T\n\tf3: T\n\tf4: T\n\tf5: T\n\tf6: T\n\tf7: T\n\tf8: T\n\tf9: T\n\tf10: T\n\tf11: T\n\tf12: T\n\tf13: T\n\tf14: T\n\tf15: T\n\tf16: T\n\tf17: T\n\tf18: T\n\tf19: T\n}\nfunc mk_wide() -> Wide {\n\tWide(f0: mk(), f1: mk(), f2: mk(), f3: mk(), f4: mk(), f5: mk(), f6: mk(), f7: mk(), f8: mk(), f9: mk(), f10: mk(), f11: mk(), f12: mk(), f13: mk(), f14: mk(), f15: mk(), f16: mk(), f17: mk(), f18: mk(), f19: mk())\n}\nfunc f() {\n\tvar w = mk_wide()\n\teat(w.f0)\n\teat(w.f1)\n\teat(w.f2)\n\teat(w.f3)\n\teat(w.f4)\n\teat(w.f5)\n\teat(w.f6)\n\teat(w.f7)\n\teat(w.f8)\n\teat(w.f9)\n\teat(w.f10)\n\teat(w.f11)\n\teat(w.f12)\n\teat(w.f13)\n\teat(w.f14)\n\teat(w.f15)\n\teat(w.f16)\n\teat(w.f17)\n\teat(w.f18)\n\teat(w.f19)\n\tw.f0 = mk()\n}\n",
+        48,
+        "у w перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
         "func f() {\n\tlet t = mk()\n\teat(t)\n\tsee(t)\n}\n",
         4,
         "t перемещено в строке 3: перемещённое не читают и не отдают, пока не запишут заново (E0382)",
@@ -3874,6 +3879,11 @@ const MOVES_REJECTED: &[(&str, u32, &str)] = &[
         "t перемещено в прошлом проходе цикла, в строке 7: к следующему проходу его записывают заново (E0382)",
     ),
     (
+        "func f(c: bool) {\n\tvar t = mk()\n\tvar u = mk()\n\tloop {\n\t\teat(t)\n\t\tloop {\n\t\t\tu = mk()\n\t\t\teat(u)\n\t\t\tsee(t)\n\t\t\tt = mk()\n\t\t\tif c {\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+        9,
+        "t перемещено в строке 5: перемещённое не читают и не отдают, пока не запишут заново (E0382)",
+    ),
+    (
         "func f(c: bool) {\n\tvar s = mk_s()\n\teat(s.b)\n\tloop {\n\t\tsee(s.a)\n\t\twhile c {\n\t\t\teat(s.a)\n\t\t}\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
         5,
         "s.a перемещено в прошлом проходе цикла, в строке 7: к следующему проходу его записывают заново (E0382)",
@@ -4127,6 +4137,11 @@ const MOVES_REJECTED: &[(&str, u32, &str)] = &[
         5,
         "s перемещено целиком в строке 4: его наполняют только записью целиком (E0382)",
     ),
+    (
+        "func f(c: bool) {\n\tvar w = W(s: mk_s(), t: mk())\n\tloop {\n\t\teat_s(w.s)\n\t\teat(w.t)\n\t\tw.t = mk()\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+        6,
+        "у w перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
 ];
 
 /// Правильные случаи на тех же объявлениях: каждый принимается.
@@ -4233,6 +4248,10 @@ const MOVES_ACCEPTED: &[&str] = &[
     "func f() {\n\tlet t = mk()\n\tread_read(t, t)\n}\n",
     // запись без всех полей наполняется целиком (решение 33)
     "func f(c: bool) {\n\tvar w = W(s: mk_s(), t: mk())\n\teat_s(w.s)\n\teat(w.t)\n\tif c {\n\t\tsee(mk())\n\t}\n\tw = W(s: mk_s(), t: mk())\n\tlet u = w\n}\n",
+    // у вложенной записи остаётся простое поле: её наполняют частями (решение 33)
+    "func f() {\n\tvar w = W(s: mk_s(), t: mk())\n\teat(w.s.a)\n\teat(w.s.b)\n\tw.s.a = mk()\n\tw.s.b = mk()\n\tlet u = w\n}\n",
+    // у записи на 20 полей забраны не все: в часть пишут (решение 33)
+    "struct Wide {\n\tf0: T\n\tf1: T\n\tf2: T\n\tf3: T\n\tf4: T\n\tf5: T\n\tf6: T\n\tf7: T\n\tf8: T\n\tf9: T\n\tf10: T\n\tf11: T\n\tf12: T\n\tf13: T\n\tf14: T\n\tf15: T\n\tf16: T\n\tf17: T\n\tf18: T\n\tf19: T\n}\nfunc mk_wide() -> Wide {\n\tWide(f0: mk(), f1: mk(), f2: mk(), f3: mk(), f4: mk(), f5: mk(), f6: mk(), f7: mk(), f8: mk(), f9: mk(), f10: mk(), f11: mk(), f12: mk(), f13: mk(), f14: mk(), f15: mk(), f16: mk(), f17: mk(), f18: mk(), f19: mk())\n}\nfunc f() {\n\tvar w = mk_wide()\n\teat(w.f0)\n\teat(w.f1)\n\teat(w.f2)\n\teat(w.f3)\n\teat(w.f4)\n\teat(w.f5)\n\teat(w.f6)\n\teat(w.f7)\n\teat(w.f8)\n\teat(w.f9)\n\teat(w.f10)\n\teat(w.f11)\n\teat(w.f12)\n\teat(w.f13)\n\teat(w.f14)\n\teat(w.f15)\n\teat(w.f16)\n\teat(w.f17)\n\teat(w.f18)\n\tw.f0 = mk()\n\tlet k = w.f0\n}\n",
 ];
 
 #[test]
@@ -4254,6 +4273,52 @@ fn wrong_ownership_is_rejected() {
 fn right_ownership_is_accepted() {
     for body in MOVES_ACCEPTED {
         accepted(&format!("{}{}", MOVES_PRELUDE, body));
+    }
+}
+
+/// Места из `LoopInfo::emptied`: номер имени и номера полей.
+type Emptied = &'static [(usize, &'static [usize])];
+
+#[test]
+fn loops_name_what_their_body_may_leave_empty() {
+    // Body::loops: места, которые при входе в цикл есть, а в начале прохода могут быть пусты, —
+    // имя и номера полей (spec/core-ir.md, решение 2)
+    let cases: &[(&str, Emptied)] = &[
+        // наполнено к следующему проходу на каждом пути
+        (
+            "func f(c: bool) {\n\tvar t = mk()\n\tloop {\n\t\teat(t)\n\t\tt = mk()\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+            &[],
+        ),
+        // забрано в теле и не наполнено к следующему проходу
+        (
+            "func f(c: bool) {\n\tvar t = mk()\n\twhile c {\n\t\tt = mk()\n\t\teat(t)\n\t}\n}\n",
+            &[(1, &[])],
+        ),
+        // поле записи: имя и номер поля
+        (
+            "func f(c: bool) {\n\tvar s = mk_s()\n\tloop {\n\t\ts.a = mk()\n\t\teat(s.a)\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+            &[(1, &[0])],
+        ),
+        // пусто уже при входе — не названо, и тогда, когда тело забирает его снова
+        (
+            "func f(c: bool) {\n\tvar t = mk()\n\teat(t)\n\tloop {\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+            &[],
+        ),
+        (
+            "func f(c: bool) {\n\tvar t = mk()\n\teat(t)\n\tloop {\n\t\tt = mk()\n\t\teat(t)\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+            &[],
+        ),
+    ];
+    for (body, want) in cases {
+        let p = accepted(&format!("{}{}", MOVES_PRELUDE, body));
+        let f = p.funcs.iter().find(|f| f.name == "f").expect("нет f");
+        let got: Vec<(usize, Vec<usize>)> = f.body.loops[0]
+            .emptied
+            .iter()
+            .map(|fp| (fp.base, fp.fields.clone()))
+            .collect();
+        let want: Vec<(usize, Vec<usize>)> = want.iter().map(|(b, fs)| (*b, fs.to_vec())).collect();
+        assert_eq!(got, want, "{}", body);
     }
 }
 

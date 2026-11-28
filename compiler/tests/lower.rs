@@ -281,6 +281,9 @@ const SHAPES: &[&str] = &[
     "func f(c: bool) {\n\tvar a = pair()\n\ta[0] = mk()\n\tsee(a[0])\n}\n",
     // правая часть забирает само место записи
     "func f(c: bool) {\n\tvar t = mk()\n\tt = pass(t)\n\tsee(t)\n}\n",
+    // цикл оставляет пустым поле записи: оно, и только оно, уходит до цикла, а соседнее
+    // поле тело читает
+    "func f(c: bool) {\n\tvar s = mk_s()\n\tvar i = 0\n\tloop {\n\t\ti += 1\n\t\tsee(s.b)\n\t\ts.a = mk()\n\t\teat(s.a)\n\t\tif i > 2 {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
 ];
 
 #[test]
