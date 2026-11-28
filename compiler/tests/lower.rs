@@ -1,0 +1,539 @@
+//! Перевод проверенного дерева в IR (`spec/core-ir.md`), сквозные тесты и командная строка.
+//!
+//! Каждый полученный IR обязан пройти проверщик. Здесь — смысл перевода: тесты программы
+//! `tests/lower/semantics.nx` сверяют результаты исполнения с тем, что требует спецификация;
+//! пример из `spec/ir-core.md`, раздел 4, переводится ровно в записанный там IR; команды
+//! `nulixc run` и `nulixc test` проводят программу от текста до интерпретатора; перевод больших
+//! и глубоких программ идёт почти линейно и не упирается в стек. Правильные программы тестов
+//! проверки исходника переводятся там же (`tests/check.rs`, помощник `accepted`).
+
+use nulixc::check::check;
+use nulixc::interp::{self, Limits, Value};
+use nulixc::ir::Module;
+use nulixc::lower::lower;
+use nulixc::parser::parse_file;
+use nulixc::{ir_text, stack, verify};
+use std::process::Command;
+
+// ───────── помощники ─────────
+
+/// Текст — в IR, который принял проверщик и который переживает запись и чтение.
+fn compile(text: &str) -> Module {
+    let text = text.to_string();
+    let program = stack::run(move || {
+        let file = match parse_file(&text) {
+            Ok(f) => f,
+            Err(e) => panic!("разбор, строка {}: {}\n{}", e.line, e.message, text),
+        };
+        match check(&file) {
+            Ok(p) => p,
+            Err(e) => panic!("проверка, строка {}: {}\n{}", e.line, e.message, text),
+        }
+    });
+    let module = match lower(&program) {
+        Ok(m) => m,
+        Err(e) => panic!("перевод: {}", e.message),
+    };
+    if let Err(e) = verify::verify(&module) {
+        panic!("проверщик отверг перевод: {}: {}", e.at, e.message);
+    }
+    module
+}
+
+fn run_tests(m: &Module) {
+    let results = match interp::run_tests(m, Limits::default()) {
+        Ok(r) => r,
+        Err(stop) => panic!("модуль не исполняется: {:?}", stop),
+    };
+    assert!(!results.is_empty());
+    for r in results {
+        assert!(r.stop.is_none(), "тест {:?}: {:?}", r.name, r.stop);
+    }
+}
+
+// ───────── смысл ─────────
+
+#[test]
+fn semantics_program_passes() {
+    let m = compile(include_str!("lower/semantics.nx"));
+    run_tests(&m);
+    // текст IR читается обратно тем же модулем
+    let text = ir_text::print(&m);
+    assert_eq!(ir_text::parse(&text).ok(), Some(m));
+}
+
+#[test]
+fn check_programs_pass() {
+    for text in [
+        include_str!("check/bodies.nx"),
+        include_str!("check/match.nx"),
+        include_str!("check/moves.nx"),
+    ] {
+        run_tests(&compile(text));
+    }
+}
+
+/// Блок кода из документа по заголовку: первый блок с данным языком после текста `after`.
+fn doc_block(doc: &str, after: &str, lang: &str) -> String {
+    let at = doc.find(after).expect("в документе нет текста") + after.len();
+    let open = format!("```{}\n", lang);
+    let start = at + doc[at..].find(&open).expect("нет блока") + open.len();
+    let end = start + doc[start..].find("```").expect("блок не закрыт");
+    doc[start..end].to_string()
+}
+
+#[test]
+fn ir_core_example_is_translated_as_written() {
+    // spec/ir-core.md, раздел 4: исходник gcd и его IR
+    let path = format!("{}/../spec/ir-core.md", env!("CARGO_MANIFEST_DIR"));
+    let doc = std::fs::read_to_string(path).expect("не найден spec/ir-core.md");
+    let source = doc_block(&doc, "## 4. Как это выглядит", "");
+    let expected = doc_block(&doc, "## 4. Как это выглядит", "ir");
+    let m = compile(&source);
+    assert_eq!(ir_text::print(&m), expected);
+    let gcd = |a: u64, b: u64| {
+        let args = vec![
+            Value::Int(nulixc::ir::Scalar::U64, a as i128),
+            Value::Int(nulixc::ir::Scalar::U64, b as i128),
+        ];
+        interp::call(&m, "gcd", args, Limits::default())
+    };
+    assert_eq!(gcd(48, 36), Ok(Value::Int(nulixc::ir::Scalar::U64, 12)));
+    assert_eq!(gcd(7, 0), Ok(Value::Int(nulixc::ir::Scalar::U64, 7)));
+}
+
+/// IR одной функции из перевода.
+fn func_ir(text: &str, name: &str) -> String {
+    let all = ir_text::print(&compile(text));
+    let start = all
+        .find(&format!("func {}(", name))
+        .expect("нет функции в IR");
+    let end = start + all[start..].find("\n}\n").expect("функция не закрыта") + 3;
+    all[start..end].to_string()
+}
+
+const PRELUDE: &str = "struct T {
+\tv: i64
+}
+func mk() -> T {
+\tT(v: 0)
+}
+func eat(take t: T) {
+}
+func see(t: T) {
+}
+";
+
+#[test]
+fn value_moved_on_one_branch_is_dropped_on_the_other() {
+    // spec/core-ir.md: непростое значение после слияния держится одинаково на всех путях
+    let text = format!(
+        "{}func f(c: bool) {{\n\tlet t = mk()\n\tif c {{\n\t\teat(t)\n\t}}\n}}\n",
+        PRELUDE
+    );
+    assert_eq!(
+        func_ir(&text, "f"),
+        "func f(c: bool) {
+  t: T = call mk()
+  if c {
+    call eat(move t)
+  } else {
+    drop t
+  } [held:]
+}
+"
+    );
+}
+
+#[test]
+fn place_emptied_by_a_loop_is_dropped_before_it() {
+    // перемещённое в теле и не наполненное к следующему проходу уходит до цикла
+    // (Body::loops из проверки владения)
+    let text = format!(
+        "{}func f(c: bool) {{\n\tvar t = mk()\n\twhile c {{\n\t\tt = mk()\n\t\teat(t)\n\t}}\n}}\n",
+        PRELUDE
+    );
+    assert_eq!(
+        func_ir(&text, "f"),
+        "func f(c: bool) {
+  t: T = call mk()
+  drop t
+  loop L0 [held:] {
+    if c { } else {
+      break L0
+    } [held:]
+    t = call mk()
+    call eat(move t)
+  } [held:]
+}
+"
+    );
+}
+
+#[test]
+fn match_with_guards_is_a_block_loop() {
+    // условия ветвей проверяются по порядку; удачная ветвь выходит из цикла-блока, а
+    // привязка ветви в условии — само сравниваемое и заводится, когда условие истинно
+    let text = "func f(x: i64) -> i64 {
+\tmatch x {
+\t\tcase 0 { 10 }
+\t\tcase n if n > 5 { n }
+\t\telse { 0 }
+\t}
+}
+";
+    assert_eq!(
+        func_ir(text, "f"),
+        "func f(x: i64) -> i64 {
+  local t0: i64
+  loop L0 [held:] {
+    switch x {
+      case 0 {
+        t0 = const 10
+        break L0
+      }
+      else { }
+    } [held:]
+    t1: bool = gt.i64(copy x, const 5)
+    if t1 {
+      n: i64 = copy x
+      t0 = copy n
+      break L0
+    } else { } [held:]
+    t0 = const 0
+    break L0
+  } [held: t0]
+  return copy t0
+}
+"
+    );
+}
+
+#[test]
+fn match_take_is_one_switch() {
+    // без условий и вложенных образцов — один switch; привязки забирают свои части, остаток
+    // уничтожается в начале каждой ветви (решение 9)
+    let text = format!(
+        "{}enum E {{\n\tA(T)\n\tB(x: T, n: i64)\n\tC\n}}\nfunc f(take e: E) -> i64 {{\n\tmatch take e {{\n\t\tcase A(t) {{\n\t\t\teat(t)\n\t\t\t0\n\t\t}}\n\t\tcase B(_, n) {{ n }}\n\t\tcase C {{ 1 }}\n\t}}\n}}\n",
+        PRELUDE
+    );
+    assert_eq!(
+        func_ir(&text, "f"),
+        "func f(e: E take) -> i64 {
+  local t0: i64
+  switch e {
+    case A {
+      t: T = move e.A.0
+      drop e
+      call eat(move t)
+      t0 = const 0
+    }
+    case B {
+      n: i64 = copy e.B.n
+      drop e
+      t0 = copy n
+    }
+    case C {
+      drop e
+      t0 = const 1
+    }
+  } [held: t0]
+  return copy t0
+}
+"
+    );
+}
+
+/// Прелюдия программ владения: записи с полями, передача и массив.
+const SHAPES_PRELUDE: &str = "struct S {
+\ta: T
+\tb: T
+\tn: i64
+}
+func mk_s() -> S {
+\tS(a: mk(), b: mk(), n: 0)
+}
+func pass(take t: T) -> T {
+\tt
+}
+func pair() -> Array[T, 2] {
+\t[mk(), mk()]
+}
+";
+
+/// Программы, где перевод уничтожает не в конце области: у слияния, перед циклом, у `continue`,
+/// на обратной дуге и перед каждым `break`. Каждая переводится, проверщик принимает перевод, а
+/// `f(true)` и `f(false)` исполняются без неверного IR.
+const SHAPES: &[&str] = &[
+    // поле забрано на одном пути: целое и части
+    "func f(c: bool) {\n\tlet s = mk_s()\n\tif c {\n\t\teat(s.a)\n\t}\n\tsee(s.b)\n}\n",
+    // поля забраны на обоих путях, но разные: части и части
+    "func f(c: bool) {\n\tlet s = mk_s()\n\teat(s.b)\n\tif c {\n\t\teat(s.a)\n\t}\n\tlet k = s.n\n}\n",
+    // у continue держится наполненное заново, а в начале прохода его нет
+    "func f(c: bool) {\n\tvar t = mk()\n\tvar i = 0\n\tloop {\n\t\ti += 1\n\t\tt = mk()\n\t\tif i == 1 {\n\t\t\tcontinue\n\t\t}\n\t\teat(t)\n\t\tif i > 3 {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+    // то же на обратной дуге
+    "func f(c: bool) {\n\tvar t = mk()\n\tvar i = 0\n\tloop {\n\t\ti += 1\n\t\tt = mk()\n\t\tif i == 2 {\n\t\t\teat(t)\n\t\t\tcontinue\n\t\t}\n\t\tif i > 3 {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+    // continue уходит из области тела
+    "func f(c: bool) {\n\tvar i = 0\n\tloop {\n\t\ti += 1\n\t\tlet u = mk()\n\t\tif i < 3 {\n\t\t\tcontinue\n\t\t}\n\t\teat(u)\n\t\tbreak\n\t}\n}\n",
+    // два break с разными уничтожениями
+    "func f(c: bool) {\n\tlet t = mk()\n\tloop {\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t\tif not c {\n\t\t\teat(t)\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+    // запись непростого элемента своего массива — обменом
+    "func f(c: bool) {\n\tvar a = pair()\n\ta[0] = mk()\n\tsee(a[0])\n}\n",
+    // правая часть забирает само место записи
+    "func f(c: bool) {\n\tvar t = mk()\n\tt = pass(t)\n\tsee(t)\n}\n",
+];
+
+#[test]
+fn values_are_dropped_where_paths_part() {
+    for body in SHAPES {
+        let text = format!("{}{}{}", PRELUDE, SHAPES_PRELUDE, body);
+        let m = compile(&text);
+        for c in [true, false] {
+            let got = interp::call(&m, "f", vec![Value::Bool(c)], Limits::default());
+            assert_eq!(got, Ok(Value::Unit), "{}", body);
+        }
+    }
+}
+
+#[test]
+fn unbound_parts_are_dropped_at_once() {
+    // несвязанное у match take и пропущенное в let (…) уничтожается сразу, в начале ветви и
+    // в той же инструкции (решение 9 core-check.md); временная аргумента — та же переменная
+    let text = format!(
+        "{}enum E {{\n\tA(T)\n\tB\n}}\nfunc g(take e: E) -> i64 {{\n\tmatch take e {{\n\t\tcase A(t) {{\n\t\t\teat(t)\n\t\t\t0\n\t\t}}\n\t\telse {{ 1 }}\n\t}}\n}}\nfunc h(take p: (T, T)) {{\n\tlet (a, _) = p\n\tsee(mk())\n\teat(a)\n}}\n",
+        PRELUDE
+    );
+    assert_eq!(
+        func_ir(&text, "g"),
+        "func g(e: E take) -> i64 {
+  local t0: i64
+  switch e {
+    case A {
+      t: T = move e.A.0
+      drop e
+      call eat(move t)
+      t0 = const 0
+    }
+    else {
+      drop e
+      t0 = const 1
+    }
+  } [held: t0]
+  return copy t0
+}
+"
+    );
+    assert_eq!(
+        func_ir(&text, "h"),
+        "func h(p: (T, T) take) {
+  a: T = move p.0
+  drop p
+  t0: T = call mk()
+  call see(borrow t0)
+  drop t0
+  call eat(move a)
+}
+"
+    );
+}
+
+// ───────── командная строка ─────────
+
+/// Пишет текст во временный файл и запускает `nulixc` с командой: код выхода, вывод, ошибки.
+fn nulixc(command: &str, name: &str, text: &str) -> (i32, String, String) {
+    let dir = std::env::temp_dir().join(format!("nulixc-lower-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("временный каталог");
+    let path = dir.join(name);
+    std::fs::write(&path, text).expect("запись файла");
+    let out = Command::new(env!("CARGO_BIN_EXE_nulixc"))
+        .arg(command)
+        .arg(&path)
+        .output()
+        .expect("nulixc не запустился");
+    let _ = std::fs::remove_file(&path);
+    let stderr = String::from_utf8_lossy(&out.stderr).replace(&*path.to_string_lossy(), "Ф");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr,
+    )
+}
+
+#[test]
+fn test_command_runs_every_test() {
+    let (code, out, err) = nulixc("test", "semantics.nx", include_str!("lower/semantics.nx"));
+    assert_eq!((code, err.as_str()), (0, ""), "{}", out);
+    assert!(
+        out.starts_with("прошёл: аргументы слева направо\n"),
+        "{}",
+        out
+    );
+    // по строке «прошёл» на каждый тест программы
+    let n = include_str!("lower/semantics.nx")
+        .matches("\ntest \"")
+        .count();
+    let total = format!("тестов: {0}, прошли: {0}, не прошли: 0\n", n);
+    assert!(n > 20 && out.ends_with(&total), "{}", out);
+    // без сообщения у assert авария называет его строку
+    let text = "test \"да\" {
+\tassert 1 + 1 == 2
+}
+test \"нет\" {
+\tassert 1 + 1 == 3, \"не сошлось\"
+}
+test \"переполнение\" {
+\tlet x: i8 = 127
+\tlet y = x + 1
+}
+test \"строка\" {
+\tlet x = 1
+\tassert x > 1
+}
+";
+    let (code, out, _) = nulixc("test", "t.nx", text);
+    assert_eq!(code, 1);
+    assert_eq!(
+        out,
+        "прошёл: да
+не прошёл: нет — авария: не сошлось
+не прошёл: переполнение — авария: переполнение: add.i8(127, 1)
+не прошёл: строка — авария: assert в строке 13
+тестов: 4, прошли: 1, не прошли: 3
+"
+    );
+}
+
+#[test]
+fn run_command_executes_main() {
+    let text =
+        "func main() {\n\tvar i = 0\n\twhile i < 1000 {\n\t\ti += 1\n\t}\n\tassert i == 1000\n}\n";
+    assert_eq!(
+        nulixc("run", "m.nx", text),
+        (0, String::new(), String::new())
+    );
+    let crash = "func main() {\n\tassert false, \"стоп\"\n}\n";
+    assert_eq!(
+        nulixc("run", "m.nx", crash),
+        (1, String::new(), "Ф: авария: стоп\n".to_string())
+    );
+    let none = "func f() {\n}\n";
+    assert_eq!(
+        nulixc("run", "m.nx", none),
+        (
+            1,
+            String::new(),
+            "Ф: нет точки входа: func main() (12.94)\n".to_string()
+        )
+    );
+    let wrong = "func main() -> i64 {\n\t0\n}\n";
+    assert_eq!(
+        nulixc("run", "m.nx", wrong).2,
+        "Ф: точка входа шага 2 — func main() без параметров и результата (12.94)\n"
+    );
+}
+
+#[test]
+fn errors_name_the_file_and_line() {
+    let text = "func main() {\n\tlet x: bool = 1\n}\n";
+    let (code, _, err) = nulixc("run", "e.nx", text);
+    assert_eq!(code, 1);
+    assert!(err.starts_with("Ф:2: "), "{}", err);
+    let (code, _, err) = nulixc("test", "e.nx", "func main( {\n");
+    assert_eq!((code, err.as_str()), (1, "Ф:2: не закрыта скобка\n"));
+    let out = Command::new(env!("CARGO_BIN_EXE_nulixc"))
+        .arg("run")
+        .output()
+        .expect("nulixc не запустился");
+    assert_eq!(out.status.code(), Some(2));
+}
+
+// ───────── размер и глубина ─────────
+
+#[test]
+fn translation_is_near_linear_when_ir_is() {
+    // снимок состояния стоит столько, сколько переменных держат значение, а не сколько их
+    // заведено; у этих программ и IR растёт линейно
+    let n = 20_000;
+    let mut many = format!("{}func f(c: bool) {{\n", PRELUDE);
+    for k in 0..n {
+        many.push_str(&format!(
+            "\tlet x{} = mk()\n\tif c {{\n\t\teat(x{})\n\t}}\n",
+            k, k
+        ));
+    }
+    many.push_str("}\n");
+    let mut wide = format!("{}enum Big {{\n", PRELUDE);
+    for k in 0..n {
+        wide.push_str(&format!("\tV{}(T)\n", k));
+    }
+    wide.push_str("}\nfunc f(take b: Big) {\n\tmatch take b {\n");
+    for k in 0..n {
+        wide.push_str(&format!(
+            "\t\tcase V{}(t{}) {{\n\t\t\teat(t{})\n\t\t}}\n",
+            k, k, k
+        ));
+    }
+    wide.push_str("\t}\n}\n");
+    let mut full = String::from("func f(x: u16) -> i64 {\n\tmatch x {\n");
+    for k in 0..=u16::MAX {
+        full.push_str(&format!("\t\tcase {} {{ 1 }}\n", k));
+    }
+    full.push_str("\t}\n}\n");
+    let depth = 240;
+    let mut deep = format!("{}func f(c: bool) {{\n", PRELUDE);
+    for k in 0..depth {
+        let tab = "\t".repeat(k + 1);
+        deep.push_str(&format!(
+            "{0}var t{1} = mk()\n{0}loop {{\n{0}\tt{1} = mk()\n",
+            tab, k
+        ));
+    }
+    for k in (0..depth).rev() {
+        let tab = "\t".repeat(k + 1);
+        deep.push_str(&format!(
+            "{0}\teat(t{1})\n{0}\tif c {{\n{0}\t\tbreak\n{0}\t}}\n{0}}}\n",
+            tab, k
+        ));
+    }
+    deep.push_str("}\n");
+    for text in [many, wide, full, deep] {
+        let start = std::time::Instant::now();
+        compile(&text);
+        // с большим запасом: при копии всего состояния на каждой ветви время росло квадратично
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    }
+}
+
+#[test]
+fn deep_programs_are_translated() {
+    // у предела вложенности разборщика (256): вложенные if, match и выражения
+    let n = 240;
+    let mut ifs = String::from("func f(c: bool) -> i64 {\n\tvar x = 0\n");
+    ifs.push_str(&"\tif c {\n\t\tx += 1\n".repeat(n));
+    ifs.push_str(&"\t}\n".repeat(n));
+    ifs.push_str("\tx\n}\n");
+    let mut matches = String::from("func f(x: i64) -> i64 {\n");
+    matches.push_str(&"\tmatch x {\n\t\tcase 0 {\n".repeat(n / 2));
+    matches.push_str("\t\t\t1\n");
+    matches.push_str(&"\t\t}\n\t\telse { 2 }\n\t}\n".repeat(n / 2));
+    matches.push_str("}\n");
+    let mut parens = String::from("func f(x: i64) -> i64 {\n\t");
+    parens.push_str(&"(x + ".repeat(n));
+    parens.push('1');
+    parens.push_str(&")".repeat(n));
+    parens.push_str("\n}\n");
+    let calls = [
+        (ifs, vec![Value::Bool(true)], n as i128),
+        (matches, vec![Value::Int(nulixc::ir::Scalar::I64, 0)], 1),
+        (
+            parens,
+            vec![Value::Int(nulixc::ir::Scalar::I64, 2)],
+            2 * n as i128 + 1,
+        ),
+    ];
+    for (text, args, want) in calls {
+        let m = compile(&text);
+        let got = interp::call(&m, "f", args, Limits::default());
+        assert_eq!(got, Ok(Value::Int(nulixc::ir::Scalar::I64, want)));
+    }
+}

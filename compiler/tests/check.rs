@@ -22,11 +22,54 @@ fn run(text: &str) -> Result<Program, (u32, String)> {
     check(&file).map_err(|e| (e.line, e.message))
 }
 
-fn accepted(text: &str) -> Program {
+/// Программа принята проверкой исходника.
+fn checked(text: &str) -> Program {
     match run(text) {
         Ok(program) => program,
         Err((line, message)) => panic!("отвергнуто, строка {}: {}\n{}", line, message, text),
     }
+}
+
+/// Программа принята, её перевод в IR принимает проверщик, текст IR читается обратно тем же
+/// модулем, а тесты программы проходят в интерпретаторе (раздел 8: в части 5 правильные
+/// программы проходят перевод, проверщик и интерпретатор).
+fn accepted(text: &str) -> Program {
+    let program = checked(text);
+    let module = match nulixc::lower::lower(&program) {
+        Ok(module) => module,
+        Err(e) => panic!("перевод: {}\n{}", e.message, text),
+    };
+    if let Err(e) = nulixc::verify::verify(&module) {
+        panic!(
+            "проверщик отверг перевод: {}: {}\n{}\n{}",
+            e.at,
+            e.message,
+            text,
+            nulixc::ir_text::print(&module)
+        );
+    }
+    // текст IR читается обратно тем же модулем
+    let text_ir = nulixc::ir_text::print(&module);
+    assert!(
+        nulixc::ir_text::parse(&text_ir).ok().as_ref() == Some(&module),
+        "текст IR читается не тем модулем\n{}",
+        text_ir
+    );
+    match nulixc::interp::run_tests(&module, nulixc::interp::Limits::default()) {
+        Ok(results) => {
+            for r in results {
+                assert!(
+                    r.stop.is_none(),
+                    "тест {:?}: {:?}\n{}",
+                    r.name,
+                    r.stop,
+                    text
+                );
+            }
+        }
+        Err(stop) => panic!("модуль не исполняется: {:?}\n{}", stop, text),
+    }
+    program
 }
 
 fn rejected(text: &str, line: u32, message: &str) {
@@ -3306,7 +3349,8 @@ fn wide_matches_are_checked_in_near_linear_time() {
     tuple.push_str("\t\telse { 0 }\n\t}\n}\n");
     for text in [enum_all, pairs, full, tuple] {
         let start = std::time::Instant::now();
-        accepted(&text);
+        // только проверка: время перевода держит tests/lower.rs
+        checked(&text);
         // с большим запасом: на этих match квадратичная проверка шла минутами
         assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }
@@ -3461,6 +3505,16 @@ const MOVES_REJECTED: &[(&str, u32, &str)] = &[
         "func f(c: bool) {\n\tvar s = mk_s()\n\teat(s.a)\n\tif c {\n\t\ts.b = mk()\n\t}\n\tsee_s(s)\n}\n",
         7,
         "из s перемещено s.a в строке 3: целиком s не используют, пока s.a не записано заново (E0382)",
+    ),
+    (
+        "func f() {\n\tvar w = W(s: mk_s(), t: mk())\n\teat_s(w.s)\n\teat(w.t)\n\tw.t = mk()\n}\n",
+        5,
+        "у w перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
+        "func f(c: bool) {\n\tvar w = W(s: mk_s(), t: mk())\n\tif c {\n\t\teat_s(w.s)\n\t} else {\n\t\teat(w.t)\n\t}\n\tw.s = mk_s()\n}\n",
+        8,
+        "у w перемещены все поля: его наполняют только записью целиком (решение 33)",
     ),
     (
         "func f() {\n\tlet t = mk()\n\teat(t)\n\tsee(t)\n}\n",
@@ -4177,6 +4231,8 @@ const MOVES_ACCEPTED: &[&str] = &[
     "func f(c: bool) {\n\tlet e = mk_e()\n\tmatch e {\n\t\tcase A(t) if (if c {\n\t\t\tlet v = mk()\n\t\t\tok(v)\n\t\t} else {\n\t\t\tfalse\n\t\t}) {}\n\t\telse {}\n\t}\n}\n",
     // одно место дважды отдаётся одному вызову для чтения
     "func f() {\n\tlet t = mk()\n\tread_read(t, t)\n}\n",
+    // запись без всех полей наполняется целиком (решение 33)
+    "func f(c: bool) {\n\tvar w = W(s: mk_s(), t: mk())\n\teat_s(w.s)\n\teat(w.t)\n\tif c {\n\t\tsee(mk())\n\t}\n\tw = W(s: mk_s(), t: mk())\n\tlet u = w\n}\n",
 ];
 
 #[test]
@@ -4592,7 +4648,9 @@ fn ownership_is_checked_in_near_linear_time() {
     fields.push_str("}\n");
     for text in [many, wide, deep, fields] {
         let start = std::time::Instant::now();
-        stack::run_scoped(|| accepted(&text));
+        // только проверка: время перевода держит tests/lower.rs, а у записи на 20 000 полей
+        // состояния IR после каждой ветви называют все оставшиеся поля (spec/core-ir.md)
+        stack::run_scoped(|| checked(&text));
         // с большим запасом: при копии всего состояния на каждой ветви время росло квадратично —
         // 3000 имён и ветвей шли 0,6 с в выпускной сборке, а 20 000 полей с ветвями — 3,9 с
         assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
@@ -4613,7 +4671,8 @@ fn long_field_paths_do_not_grow_the_stack() {
         ));
     }
     text.push_str(&format!(
-        "struct C{} {{\n\ta: U\n}}\nfunc eat(take u: U) {{\n}}\n",
+        // простое поле b не даёт забрать из последней записи все поля (решение 33)
+        "struct C{} {{\n\ta: U\n\tb: i64\n}}\nfunc eat(take u: U) {{\n}}\n",
         n
     ));
     let deep = format!("x{}.a", ".next".repeat(n));
@@ -4633,7 +4692,8 @@ fn long_field_paths_do_not_grow_the_stack() {
         "func both(take x: C0, c: bool) {{\n\teat({0})\n\tloop {{\n\t\tif c {{\n\t\t\teat({1})\n\t\t\t{1} = U(v: 0)\n\t\t}}\n\t\tif c {{\n\t\t\tbreak\n\t\t}}\n\t}}\n}}\n",
         deep, near
     ));
-    let program = stack::run_scoped(|| accepted(&text));
+    // только проверка: состояния IR называли бы каждое поле на пути из 5 000 полей
+    let program = stack::run_scoped(|| checked(&text));
     let mut funcs = program.funcs.clone();
     for func in &mut funcs {
         let name = func.name.clone();

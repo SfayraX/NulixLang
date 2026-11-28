@@ -26,8 +26,9 @@
 use crate::ast;
 use crate::core::{
     Arg, BinOp, Block, Body, Case, Expr, ExprKind, Field, Func, FuncId, Local, LocalId, LocalKind,
-    LoopId, Match, Param, Pattern, PatternKind, Payload, Place, Program, Step, Stmt, StmtKind,
-    Test, TuplePattern, Type, TypeDecl, TypeId, TypeKind, UnOp, Use, Variant, VariantValue,
+    LoopId, LoopInfo, Match, Param, Pattern, PatternKind, Payload, Place, Program, Step, Stmt,
+    StmtKind, Test, TuplePattern, Type, TypeDecl, TypeId, TypeKind, UnOp, Use, Variant,
+    VariantValue,
 };
 use crate::ir::{Mode, Scalar};
 use crate::patterns;
@@ -1086,6 +1087,7 @@ impl<'a> Checker<'a> {
                         let mut body = Body {
                             locals: b.locals,
                             block,
+                            loops: vec![LoopInfo::default(); b.loop_count],
                         };
                         // владение — после имён и типов тела, до следующего тела (раздел 7)
                         crate::moves::check(&self.program, &mut body)?;
@@ -1097,6 +1099,7 @@ impl<'a> Checker<'a> {
                         let mut body = Body {
                             locals: b.locals,
                             block,
+                            loops: vec![LoopInfo::default(); b.loop_count],
                         };
                         crate::moves::check(&self.program, &mut body)?;
                         tests[k] = body;

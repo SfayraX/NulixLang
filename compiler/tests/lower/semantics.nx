@@ -1,0 +1,428 @@
+// Смысл перевода в IR: каждый тест сверяет результат, который даёт исполнение перевода,
+// с тем, что требует спецификация. Счётчик, который меняют вызовы, показывает порядок.
+
+struct P {
+	x: i64
+	y: i64
+}
+
+struct Box {
+	v: i64
+}
+
+enum Shape {
+	Dot
+	Circle(i64)
+	Rect(w: i64, h: i64)
+}
+
+enum Opt {
+	Some(i64)
+	Gone(Never)
+}
+
+func bump(mut n: i64) -> i64 {
+	n += 1
+	n
+}
+
+func pair(a: i64, b: i64) -> (i64, i64) {
+	(a, b)
+}
+
+func yes(mut n: i64) -> bool {
+	n += 1
+	true
+}
+
+func no(mut n: i64) -> bool {
+	n += 1
+	false
+}
+
+func stop() -> Never {
+	loop {
+	}
+}
+
+test "аргументы слева направо" {
+	var n = 0
+	let (a, b) = pair(bump(mut n), bump(mut n))
+	assert a == 1 and b == 2 and n == 2
+}
+
+test "поля записи в порядке записи" {
+	var n = 0
+	let p = P(y: bump(mut n), x: bump(mut n))
+	assert p.y == 1 and p.x == 2
+}
+
+test "номер места раньше правой части" {
+	var n = 0
+	var a: Array[i64, 3] = [0, 0, 0]
+	a[n] = bump(mut n)
+	assert a[0] == 1 and a[1] == 0 and n == 1
+}
+
+test "составное присваивание читает место после правой части" {
+	var n = 0
+	n += bump(mut n)
+	assert n == 2
+}
+
+test "and и or вычисляют только нужное" {
+	var n = 0
+	let a = no(mut n) and yes(mut n)
+	assert not a and n == 1
+	let b = yes(mut n) or no(mut n)
+	assert b and n == 2
+	let c = no(mut n) or no(mut n) or yes(mut n)
+	assert c and n == 5
+}
+
+test "операции слева направо" {
+	assert 10 - 3 - 2 == 5
+	assert 100 / 10 / 5 == 2
+	assert -7 / 2 == -3 and -7 % 2 == -1
+	assert 1 << 3 == 8
+}
+
+func classify(t: (i64, i64), mut seen: i64) -> i64 {
+	match t {
+		case (a, _), (_, a) if count(mut seen, a) {
+			a
+		}
+		case (0, b) {
+			b + 100
+		}
+		else {
+			-1
+		}
+	}
+}
+
+func count(mut n: i64, a: i64) -> bool {
+	n += 1
+	a > 5
+}
+
+test "условие ветви — на каждую подошедшую альтернативу" {
+	var seen = 0
+	// первая альтернатива: a = 1, условие ложно; вторая: a = 7, условие истинно
+	assert classify((1, 7), mut seen) == 7
+	assert seen == 2
+	// обе альтернативы с ложным условием, затем следующая ветвь
+	assert classify((0, 3), mut seen) == 103
+	assert seen == 4
+	assert classify((2, 3), mut seen) == -1
+}
+
+func area(s: Shape) -> i64 {
+	match s {
+		case Dot { 0 }
+		case Circle(r) { 3 * r * r }
+		case Rect(w: w, h: h) { w * h }
+	}
+}
+
+test "варианты" {
+	assert area(Shape.Dot) == 0
+	assert area(Shape.Circle(2)) == 12
+	assert area(Shape.Rect(h: 3, w: 4)) == 12
+}
+
+func value(o: Opt) -> i64 {
+	match o {
+		case Some(n) { n }
+	}
+}
+
+test "вариант без значений не пишут" {
+	assert value(Opt.Some(5)) == 5
+}
+
+func grow(mut s: Shape) {
+	match mut s {
+		case Circle(r) {
+			r += 1
+		}
+		case Rect(w: w, h: _) {
+			w *= 2
+		}
+		case Dot {
+			s = Shape.Circle(1)
+		}
+	}
+}
+
+test "match mut меняет само значение" {
+	var s = Shape.Dot
+	grow(mut s)
+	assert area(s) == 3
+	grow(mut s)
+	assert area(s) == 12
+	var r = Shape.Rect(w: 1, h: 5)
+	grow(mut r)
+	assert area(r) == 10
+}
+
+func first_big(xs: Array[i64, 5]) -> i64 {
+	var i = 0
+	while i < 5 {
+		if xs[i] > 10 {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+test "return из цикла" {
+	assert first_big([1, 20, 3, 40, 5]) == 1
+	assert first_big([1, 2, 3, 4, 5]) == -1
+}
+
+func grid_sum() -> i64 {
+	var sum = 0
+	var i = 0
+	outer: loop {
+		i += 1
+		if i > 4 {
+			break outer
+		}
+		var j = 0
+		while true {
+			j += 1
+			if j > i {
+				continue outer
+			}
+			if j == 3 {
+				break
+			}
+			sum += 10 * i + j
+		}
+		sum += 1000
+	}
+	sum
+}
+
+test "метки циклов" {
+	// i = 1: j = 1 (11), j = 2 > 1 — continue outer
+	// i = 2: 21, 22, j = 3 > 2 — continue outer
+	// i = 3: 31, 32, j = 3 — break, затем 1000
+	// i = 4: 41, 42, j = 3 — break, затем 1000
+	assert grid_sum() == 11 + 21 + 22 + 31 + 32 + 1000 + 41 + 42 + 1000
+}
+
+func pick(c: bool) -> i64 {
+	let v = if c {
+		1
+	} else {
+		stop()
+	}
+	v
+}
+
+test "ветвь Never" {
+	assert pick(true) == 1
+}
+
+func swap_in(take b: (Box, Box)) -> (Box, Box) {
+	let (x, y) = b
+	(y, x)
+}
+
+test "кортежи и перемещения" {
+	let (p, q) = swap_in((Box(v: 1), Box(v: 2)))
+	assert p.v == 2 and q.v == 1
+}
+
+func same_name(c: bool) -> i64 {
+	if c {
+		let x = 1
+		x
+	} else {
+		let x = true
+		if x {
+			2
+		} else {
+			3
+		}
+	}
+}
+
+test "одно имя в соседних блоках с разными типами" {
+	assert same_name(true) == 1 and same_name(false) == 2
+}
+
+test "преобразования" {
+	assert i64(u8(200)) == 200
+	assert i64(3.9) == 3 and i64(-3.9) == -3
+	assert u32('a') == 97
+	assert char(u32(66)) == 'B'
+}
+
+func nested(x: (Shape, bool)) -> i64 {
+	match x {
+		case (Circle(r), true) if r > 1 { r }
+		case (Circle(r), _) { -r }
+		case (Rect(w: w, h: _), false) { w }
+		else { 0 }
+	}
+}
+
+test "вложенные образцы" {
+	assert nested((Shape.Circle(5), true)) == 5
+	assert nested((Shape.Circle(1), true)) == -1
+	assert nested((Shape.Circle(5), false)) == -5
+	assert nested((Shape.Rect(w: 7, h: 1), false)) == 7
+	assert nested((Shape.Rect(w: 7, h: 1), true)) == 0
+	assert nested((Shape.Dot, false)) == 0
+}
+
+func which(n: i64, mut seen: i64) -> i64 {
+	if count(mut seen, n) {
+		1
+	} else if count(mut seen, n - 3) {
+		2
+	} else {
+		3
+	}
+}
+
+test "условия else if — только пока нужны" {
+	var seen = 0
+	assert which(9, mut seen) == 1 and seen == 1
+	assert which(7, mut seen) == 1 and seen == 2
+	assert which(2, mut seen) == 3 and seen == 4
+}
+
+enum Pack {
+	One(Box)
+	Two(b: Box, n: i64)
+	Empty
+}
+
+func size(b: Box) -> i64 {
+	b.v
+}
+
+func inner(p: Pack) -> i64 {
+	match p {
+		case One(b) {
+			// p здесь — One, пока b его представление: ветвь Empty недостижима
+			match p {
+				case Empty { size(b) + 1000 }
+				else { size(b) }
+			}
+		}
+		else { -1 }
+	}
+}
+
+test "вложенный match по тому же месту" {
+	assert inner(Pack.One(Box(v: 5))) == 5
+	assert inner(Pack.Empty) == -1
+}
+
+func refill(take p: Pack) -> i64 {
+	var q = p
+	match q {
+		case Two(_, n) {
+			// представлений нет: q можно переписать, и вариант снова не известен
+			q = Pack.Empty
+			match q {
+				case Empty { n }
+				else { -n }
+			}
+		}
+		else { 0 }
+	}
+}
+
+test "без представлений вариант не известен" {
+	assert refill(Pack.Two(b: Box(v: 1), n: 7)) == 7
+}
+
+func halves(take t: (Box, Box)) -> i64 {
+	let (a, _) = t
+	size(a)
+}
+
+test "пропущенная часть кортежа" {
+	assert halves((Box(v: 3), Box(v: 4))) == 3
+}
+
+func temps(t0: i64) -> i64 {
+	let t1 = t0 + 1
+	t1 * 2 + t0
+}
+
+test "имена как у временных" {
+	assert temps(5) == 17
+}
+
+enum Solo {
+	Only(i64)
+}
+
+func solo(s: Solo) -> i64 {
+	match s {
+		case Only(n) if n > 0 { n }
+		case Only(n) { -n }
+	}
+}
+
+test "одна ветка перечисления с условием" {
+	assert solo(Solo.Only(4)) == 4 and solo(Solo.Only(-4)) == 4
+}
+
+func flow_after(c: bool) -> (i64, i64) {
+	var n = 1
+	pair(n, if c {
+		n = 10
+		2
+	} else {
+		3
+	})
+}
+
+test "значение места до ветвления, которое его меняет" {
+	let (a, b) = flow_after(true)
+	assert a == 1 and b == 2
+}
+
+test "значение места до вызова, который его меняет" {
+	var n = 0
+	let (a, b) = pair(n, bump(mut n))
+	assert a == 0 and b == 1 and n == 1
+}
+
+func twice(n: i64) -> i64 {
+	let f = n > 0
+	var r = 0
+	if f {
+		r += 1
+	}
+	if f {
+		r += 10
+	}
+	r
+}
+
+test "одно условие дважды" {
+	assert twice(1) == 11 and twice(0) == 0
+}
+
+func simple_take(n: i64) -> i64 {
+	let x = n
+	let r = match take x {
+		case 0 { 1 }
+		else { 2 }
+	}
+	r * 10 + x
+}
+
+test "match take простого — копия" {
+	assert simple_take(0) == 10 and simple_take(3) == 23
+}
