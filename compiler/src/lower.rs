@@ -146,6 +146,9 @@ struct Var {
     owned: bool,
     /// Временная: пишется один раз, и её использование можно откладывать.
     temp: bool,
+    /// Номер области и порядок, в котором переменная в неё попала: уход из областей
+    /// просматривает только то, что держится, а не всё объявленное в них.
+    at: Option<(usize, u64)>,
 }
 
 /// Что держат переменные: только те, где что-то есть. Снимок и слияние стоят столько, сколько
@@ -159,6 +162,17 @@ type HeldMap = BTreeMap<VarId, Held>;
 struct PStep {
     segs: Vec<ir::Seg>,
     child: Option<usize>,
+    /// Шаг элемента, чья проверка границ может не пройти: номер — переменная или число за
+    /// концом массива. Чтение такого места — авария на своём месте в порядке вычисления.
+    check: bool,
+}
+
+/// Операнды одной строящейся инструкции. Первые `settled` уже не ждут: это временные,
+/// постоянные и места для представлений — повторно их не просматривают.
+#[derive(Debug, Default)]
+struct Frame {
+    ops: Vec<Opnd>,
+    settled: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -237,12 +251,17 @@ struct Alt<'c> {
     frame: usize,
     /// С какого факта начинаются факты этой альтернативы.
     mark: usize,
+    hit: Hit,
 }
 
-/// Условие ветвления: место и временная, если условие в ней.
-struct Cond {
-    place: ir::Place,
-    temp: Option<VarId>,
+/// Что делает подошедшая альтернатива.
+#[derive(Clone, Copy)]
+enum Hit {
+    /// Привязки, тело ветви и выход из блока `match`.
+    Body,
+    /// Только привязки — в область `scope` — и выход из блока `to`, за которым общее тело
+    /// альтернатив ветви.
+    Bind { scope: usize, to: usize },
 }
 
 /// Проверка образца по одному месту: метка ветки `switch` и покрывает ли она все значения.
@@ -269,8 +288,10 @@ struct FnLower<'a> {
     /// Операнды инструкций, которые ещё строятся. Копия или перемещение места ждёт своей
     /// инструкции, пока перед ней не понадобится другая; тогда значение сначала кладётся во
     /// временную, чтобы порядок вычисления остался как в исходнике.
-    frames: Vec<Vec<Opnd>>,
+    frames: Vec<Frame>,
     scopes: Vec<Vec<VarId>>,
+    /// Сколько раз переменные попадали в области: порядок для `Var::at`.
+    entered: u64,
     loops: Vec<LoopFrame>,
     facts: Vec<Fact>,
     live: bool,
@@ -293,6 +314,7 @@ impl<'a> FnLower<'a> {
             blocks: Vec::new(),
             frames: Vec::new(),
             scopes: Vec::new(),
+            entered: 0,
             loops: Vec::new(),
             facts: Vec::new(),
             live: true,
@@ -349,7 +371,11 @@ impl<'a> FnLower<'a> {
         for (k, param) in f.params.iter().enumerate() {
             let v = self.local_var(k);
             self.vars[v].owned = param.mode == Mode::Take;
-            self.held.insert(v, Held::Full);
+            // параметр для чтения и `mut` держится целиком всегда: его не ведут, и снимки
+            // состояния не растут с числом параметров
+            if self.vars[v].owned {
+                self.held.insert(v, Held::Full);
+            }
             self.add_to_scope(v, 0);
             params.push(ir::Param {
                 name: self.vars[v].name.clone(),
@@ -426,6 +452,7 @@ impl<'a> FnLower<'a> {
             ty: local.ty.clone(),
             owned,
             temp: false,
+            at: None,
         });
         self.lvar[id] = Some(v);
         self.bind[id] = Bind::Var(v);
@@ -433,12 +460,17 @@ impl<'a> FnLower<'a> {
     }
 
     fn add_to_scope(&mut self, v: VarId, from_top: usize) {
-        let n = self.scopes.len();
-        if let Some(scope) = n
-            .checked_sub(1 + from_top)
-            .and_then(|k| self.scopes.get_mut(k))
-        {
+        if let Some(k) = self.scopes.len().checked_sub(1 + from_top) {
+            self.enter(v, k);
+        }
+    }
+
+    /// Кладёт переменную в область `k`.
+    fn enter(&mut self, v: VarId, k: usize) {
+        if let Some(scope) = self.scopes.get_mut(k) {
             scope.push(v);
+            self.vars[v].at = Some((k, self.entered));
+            self.entered += 1;
         }
     }
 
@@ -458,9 +490,10 @@ impl<'a> FnLower<'a> {
             ty: ty.clone(),
             owned: true,
             temp: true,
+            at: None,
         });
-        if let Some(s) = scope.and_then(|k| self.scopes.get_mut(k)) {
-            s.push(v);
+        if let Some(k) = scope {
+            self.enter(v, k);
         }
         v
     }
@@ -489,14 +522,28 @@ impl<'a> FnLower<'a> {
             },
             _ => return bug("часть не у записи и не у кортежа"),
         };
-        let mut out = pl.clone();
         // номер части после шага варианта или элемента не читается: `tracked` там кончается
-        out.steps.push(PStep {
-            segs: vec![seg],
-            child: Some(k),
-        });
-        out.ty = ty;
-        Ok(out)
+        Ok(self.step(
+            pl,
+            PStep {
+                segs: vec![seg],
+                child: Some(k),
+                check: false,
+            },
+            ty,
+        ))
+    }
+
+    /// Место на шаг глубже. Тип места выше не копируется: у кортежа на много частей он велик.
+    fn step(&self, pl: &PlaceRef, step: PStep, ty: Type) -> PlaceRef {
+        let mut steps = Vec::with_capacity(pl.steps.len() + 1);
+        steps.extend(pl.steps.iter().cloned());
+        steps.push(step);
+        PlaceRef {
+            base: pl.base,
+            steps,
+            ty,
+        }
     }
 
     /// Значение варианта `k` с номером части `j`: безымянное значение или поле.
@@ -518,26 +565,34 @@ impl<'a> FnLower<'a> {
             },
             _ => return bug("у варианта нет такой части"),
         };
-        let mut out = pl.clone();
-        out.steps.push(PStep {
-            segs: vec![ir::Seg::Field(v.name.clone()), seg],
-            child: None,
-        });
-        out.ty = ty;
-        Ok(out)
+        Ok(self.step(
+            pl,
+            PStep {
+                segs: vec![ir::Seg::Field(v.name.clone()), seg],
+                child: None,
+                check: false,
+            },
+            ty,
+        ))
     }
 
     fn elem(&self, pl: &PlaceRef, index: ir::Index) -> R<PlaceRef> {
-        let Type::Array(item, _) = &pl.ty else {
+        let Type::Array(item, n) = &pl.ty else {
             return bug("элемент не у массива");
         };
-        let mut out = pl.clone();
-        out.steps.push(PStep {
-            segs: vec![ir::Seg::Elem(index)],
-            child: None,
-        });
-        out.ty = (**item).clone();
-        Ok(out)
+        let check = match &index {
+            ir::Index::Lit(k) => *k >= *n,
+            ir::Index::Var(_) => true,
+        };
+        Ok(self.step(
+            pl,
+            PStep {
+                segs: vec![ir::Seg::Elem(index)],
+                child: None,
+                check,
+            },
+            (**item).clone(),
+        ))
     }
 
     fn ir_place(&self, pl: &PlaceRef) -> ir::Place {
@@ -626,6 +681,9 @@ impl<'a> FnLower<'a> {
     }
 
     fn held_at(&self, pl: &PlaceRef) -> Held {
+        if !self.vars[pl.base].owned {
+            return Held::Full;
+        }
         let mut h = match self.held.get(&pl.base) {
             Some(h) => h,
             None => return Held::Empty,
@@ -644,9 +702,10 @@ impl<'a> FnLower<'a> {
 
     fn set_held(&mut self, pl: &PlaceRef, new: Held) {
         let path = Self::tracked(pl);
-        if path.len() < pl.steps.len() {
-            // внутри варианта или элемента массива: значение держится целиком, а перемещение
-            // оттуда — только у `match take`, который сразу уничтожает остаток
+        if !self.vars[pl.base].owned || path.len() < pl.steps.len() {
+            // параметр не для `take` держится целиком всегда; внутри варианта или элемента
+            // массива значение держится целиком, а перемещение оттуда — только у `match take`,
+            // который сразу уничтожает остаток
             return;
         }
         let mut counts = Vec::new();
@@ -665,10 +724,16 @@ impl<'a> FnLower<'a> {
 
     /// Что держит переменная.
     fn get(&self, v: VarId) -> Held {
+        if !self.vars[v].owned {
+            return Held::Full;
+        }
         self.held.get(&v).cloned().unwrap_or(Held::Empty)
     }
 
     fn put(&mut self, v: VarId, h: Held) {
+        if !self.vars[v].owned {
+            return;
+        }
         if h == Held::Empty {
             self.held.remove(&v);
         } else {
@@ -839,14 +904,21 @@ impl<'a> FnLower<'a> {
         self.push(s);
     }
 
+    /// Чтение места ждёт своей инструкции, только если позже его не изменит ничто, в том числе
+    /// авария: временную читает одна её инструкция, но элемент с непроверенным номером может
+    /// упасть, и тогда — раньше того, что вычисляется после него (9.27).
+    fn waits(&self, pl: &PlaceRef) -> bool {
+        self.vars[pl.base].temp && !pl.steps.iter().any(|s| s.check)
+    }
+
     fn flush(&mut self) {
         for f in 0..self.frames.len() {
-            for k in 0..self.frames[f].len() {
-                let pl = match &self.frames[f][k] {
-                    Opnd::Copy(pl) | Opnd::Move(pl) if !self.vars[pl.base].temp => pl.clone(),
+            for k in self.frames[f].settled..self.frames[f].ops.len() {
+                let pl = match &self.frames[f].ops[k] {
+                    Opnd::Copy(pl) | Opnd::Move(pl) if !self.waits(pl) => pl.clone(),
                     _ => continue,
                 };
-                let o = self.frames[f][k].clone();
+                let o = self.frames[f].ops[k].clone();
                 let t = self.temp(&pl.ty);
                 let ty = self.ir_ty(&pl.ty);
                 let value = ir::Rhs::Use(self.ir_operand(&o));
@@ -858,17 +930,18 @@ impl<'a> FnLower<'a> {
                 });
                 self.held.insert(t, Held::Full);
                 let tp = self.var_place(t);
-                self.frames[f][k] = if self.simple(&pl.ty) {
+                self.frames[f].ops[k] = if self.simple(&pl.ty) {
                     Opnd::Copy(tp)
                 } else {
                     Opnd::Move(tp)
                 };
             }
+            self.frames[f].settled = self.frames[f].ops.len();
         }
     }
 
     fn pop_frame(&mut self) -> Vec<Opnd> {
-        self.frames.pop().unwrap_or_default()
+        self.frames.pop().map(|f| f.ops).unwrap_or_default()
     }
 
     fn ir_operand(&self, o: &Opnd) -> ir::Operand {
@@ -1016,13 +1089,16 @@ impl<'a> FnLower<'a> {
 
     /// Переносит переменную из областей от `depth` в область `depth - 1`, если она есть.
     fn reattach(&mut self, v: VarId, depth: usize) {
-        for scope in self.scopes.iter_mut().skip(depth) {
-            scope.retain(|&x| x != v);
+        if let Some((k, _)) = self.vars[v].at {
+            if k >= depth {
+                if let Some(scope) = self.scopes.get_mut(k) {
+                    scope.retain(|&x| x != v);
+                }
+                self.vars[v].at = None;
+            }
         }
         if let Some(k) = depth.checked_sub(1) {
-            if let Some(scope) = self.scopes.get_mut(k) {
-                scope.push(v);
-            }
+            self.enter(v, k);
         }
     }
 
@@ -1030,20 +1106,23 @@ impl<'a> FnLower<'a> {
     /// них держится, уничтожается, остальное забывается. Сами области закроются, когда перевод
     /// дойдёт до их конца; путь к тому времени уже недостижим.
     fn leave_scopes(&mut self, depth: usize) {
-        let vars: Vec<VarId> = self
-            .scopes
-            .iter()
-            .skip(depth)
-            .rev()
-            .flat_map(|s| s.iter().rev().copied())
+        // в порядке, обратном объявлению: области изнутри наружу, в области — с конца
+        let mut vars: Vec<((usize, u64), VarId)> = self
+            .held
+            .keys()
+            .filter_map(|&v| match self.vars[v].at {
+                Some(at) if at.0 >= depth && at.0 < self.scopes.len() => Some((at, v)),
+                _ => None,
+            })
             .collect();
-        for &v in &vars {
+        vars.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
+        for &(_, v) in &vars {
             let pl = self.var_place(v);
             if self.vars[v].owned && self.owns(&self.get(v), &pl.ty) {
                 self.drop_place(&pl);
             }
         }
-        for &v in &vars {
+        for &(_, v) in &vars {
             self.held.remove(&v);
         }
     }
@@ -1062,16 +1141,6 @@ impl<'a> FnLower<'a> {
         &mut self,
         branches: Vec<(Vec<ir::Stmt>, Snap)>,
     ) -> (Vec<Vec<ir::Stmt>>, Option<ir::State>) {
-        self.join_forgetting(branches, None)
-    }
-
-    /// Слияние после ветвления по условию: временная условия после него не читается, и
-    /// записанное состояние её не называет — простое значение забывается.
-    fn join_forgetting(
-        &mut self,
-        branches: Vec<(Vec<ir::Stmt>, Snap)>,
-        forget: Option<VarId>,
-    ) -> (Vec<Vec<ir::Stmt>>, Option<ir::State>) {
         let live: Vec<&HeldMap> = branches
             .iter()
             .filter(|b| b.1.live)
@@ -1082,10 +1151,7 @@ impl<'a> FnLower<'a> {
             let blocks = branches.into_iter().map(|b| b.0).collect();
             return (blocks, None);
         }
-        let mut merged = self.meet(&live);
-        if let Some(v) = forget {
-            merged.remove(&v);
-        }
+        let merged = self.meet(&live);
         let mut blocks = Vec::new();
         for (block, snap) in branches {
             if snap.live {
@@ -1216,7 +1282,15 @@ impl<'a> FnLower<'a> {
     fn assign(&mut self, place: &Place, op: Option<BinOp>, e: &Expr) -> R<()> {
         let target = self.place(place)?;
         if let Some(op) = op {
-            let o = self.operand(e)?;
+            let mut o = self.operand(e)?;
+            // значение читается раньше места (решение 6 `core-ir.md`), а в одной инструкции
+            // операнды читаются слева направо — элемент, который может упасть, читается заранее
+            if let Opnd::Copy(pl) = &o {
+                if pl.steps.iter().any(|s| s.check) {
+                    let t = self.in_temp(o, &e.ty)?;
+                    o = Opnd::Copy(self.var_place(t));
+                }
+            }
             let ty = scalar(&target.ty)?;
             let val = Val::Op(bin_op(op), ty, vec![Opnd::Copy(target.clone()), o]);
             self.assign_val(&target, val);
@@ -1286,7 +1360,15 @@ impl<'a> FnLower<'a> {
             ExprKind::If(branches, otherwise) => self.if_expr(branches, otherwise.as_ref(), None),
             ExprKind::Match(m) => self.match_expr(m, None),
             _ => {
-                self.operand(e)?;
+                let o = self.operand(e)?;
+                // место типа без вариантов значением (решения 14 и 28 `core-check.md`): значения
+                // в нём не бывает, и `switch` без веток по нему кончает путь
+                if self.live && self.p.is_never(&e.ty) {
+                    match o {
+                        Opnd::Copy(pl) | Opnd::Move(pl) | Opnd::Borrow(pl) => self.absurd(&pl)?,
+                        _ => return bug("значение типа без вариантов не место"),
+                    }
+                }
                 Ok(())
             }
         }
@@ -1350,11 +1432,11 @@ impl<'a> FnLower<'a> {
                 live: false,
             },
         );
-        let (mut blocks, after) = self.join_forgetting(vec![then, otherwise], c.temp);
+        let (mut blocks, after) = self.join(vec![then, otherwise]);
         let otherwise = blocks.pop().unwrap_or_default();
         let then = blocks.pop().unwrap_or_default();
         self.push(ir::Stmt::If {
-            cond: c.place,
+            cond: c,
             then: ir::Block { stmts: then },
             otherwise: ir::Block { stmts: otherwise },
             after,
@@ -1364,7 +1446,7 @@ impl<'a> FnLower<'a> {
 
     /// Логическое условие местом: само место, если условие — его копия, иначе временная.
     /// Между вычислением условия и ветвлением инструкций, которые меняли бы место, нет.
-    fn cond_place(&mut self, cond: &Expr) -> R<Cond> {
+    fn cond_place(&mut self, cond: &Expr) -> R<ir::Place> {
         let o = self.operand(cond)?;
         let pl = match o {
             Opnd::Copy(pl) => pl,
@@ -1373,12 +1455,12 @@ impl<'a> FnLower<'a> {
                 self.var_place(t)
             }
         };
-        // временная заведена ради этого условия и дальше не нужна
-        let temp = (self.vars[pl.base].temp && pl.steps.is_empty()).then_some(pl.base);
-        Ok(Cond {
-            place: self.ir_place(&pl),
-            temp,
-        })
+        // временную условия читает только сам `if`, раньше обеих ветвей: дальше её не держат,
+        // и состояния её не называют — простое значение забывается
+        if self.vars[pl.base].temp && pl.steps.is_empty() {
+            self.held.remove(&pl.base);
+        }
+        Ok(self.ir_place(&pl))
     }
 
     // ───────── циклы ─────────
@@ -1420,12 +1502,11 @@ impl<'a> FnLower<'a> {
             self.blocks.push(Vec::new());
             self.break_to(frame);
             let exit = (self.blocks.pop().unwrap_or_default(), self.snap());
-            let (mut blocks, after) =
-                self.join_forgetting(vec![(Vec::new(), entry), exit], place.temp);
+            let (mut blocks, after) = self.join(vec![(Vec::new(), entry), exit]);
             let otherwise = blocks.pop().unwrap_or_default();
             let then = blocks.pop().unwrap_or_default();
             self.push(ir::Stmt::If {
-                cond: place.place,
+                cond: place,
                 then: ir::Block { stmts: then },
                 otherwise: ir::Block { stmts: otherwise },
                 after,
@@ -1615,7 +1696,7 @@ impl<'a> FnLower<'a> {
                     }
                     _ => scalar(&e.ty)?,
                 };
-                self.frames.push(Vec::new());
+                self.frames.push(Frame::default());
                 let o = self.operand(first)?;
                 self.push_opnd(o);
                 for (k, (op, x)) in rest.iter().enumerate() {
@@ -1703,7 +1784,7 @@ impl<'a> FnLower<'a> {
 
     fn push_opnd(&mut self, o: Opnd) {
         if let Some(f) = self.frames.last_mut() {
-            f.push(o);
+            f.ops.push(o);
         }
     }
 
@@ -1711,16 +1792,17 @@ impl<'a> FnLower<'a> {
         let Some(f) = self.frames.last_mut() else {
             return bug("нет списка операндов");
         };
-        if f.len() < n {
+        if f.ops.len() < n {
             return bug("мало операндов");
         }
-        let at = f.len() - n;
-        Ok(f.split_off(at))
+        let at = f.ops.len() - n;
+        f.settled = f.settled.min(at);
+        Ok(f.ops.split_off(at))
     }
 
     /// Операнды по порядку записи.
     fn operands(&mut self, values: &[&Expr]) -> R<Vec<Opnd>> {
-        self.frames.push(Vec::new());
+        self.frames.push(Frame::default());
         for v in values {
             let o = self.operand(v)?;
             self.push_opnd(o);
@@ -1732,7 +1814,7 @@ impl<'a> FnLower<'a> {
     /// читается (правило 6 проверщика), поэтому при `borrow mut` копии в том же вызове
     /// кладутся во временные до него.
     fn call_args(&mut self, args: &[Arg]) -> R<Vec<Opnd>> {
-        self.frames.push(Vec::new());
+        self.frames.push(Frame::default());
         for a in args {
             let o = self.arg(a)?;
             self.push_opnd(o);
@@ -1841,7 +1923,75 @@ impl<'a> FnLower<'a> {
         dest: Option<&PlaceRef>,
     ) -> R<()> {
         self.flush();
+        // цепочка `else if` в исходнике плоская; вложенными `if` её глубина в IR росла бы с
+        // длиной, а предел вложенности IR зависит от того, насколько перевод углубляет исходник
+        if branches.len() > 2 {
+            return self.if_chain(branches, otherwise, dest);
+        }
         self.if_from(branches, 0, otherwise, dest)
+    }
+
+    /// Длинная цепочка `else if` — `loop`, который служит блоком: ветви подряд, каждая
+    /// выходит из блока, а ложное условие ведёт к следующей (решение 10 `core-ir.md`).
+    fn if_chain(
+        &mut self,
+        branches: &[(Expr, Block)],
+        otherwise: Option<&Block>,
+        dest: Option<&PlaceRef>,
+    ) -> R<()> {
+        let head = self.merge_point();
+        let frame = self.block_frame();
+        self.blocks.push(Vec::new());
+        for (cond, block) in branches {
+            if !self.live {
+                break;
+            }
+            // временные условия — до конца проверки ветви
+            self.scopes.push(Vec::new());
+            let c = self.cond_place(cond)?;
+            self.flush();
+            let entry = self.snap();
+            self.blocks.push(Vec::new());
+            self.block(block, dest)?;
+            if self.live {
+                self.break_to(frame);
+            }
+            let then = (self.blocks.pop().unwrap_or_default(), self.snap());
+            self.restore(&entry);
+            let (mut blocks, after) = self.join(vec![then, (Vec::new(), entry)]);
+            let rest = blocks.pop().unwrap_or_default();
+            let then = blocks.pop().unwrap_or_default();
+            self.push(ir::Stmt::If {
+                cond: c,
+                then: ir::Block { stmts: then },
+                otherwise: ir::Block { stmts: rest },
+                after,
+            });
+            self.pop_scope();
+        }
+        if self.live {
+            if let Some(o) = otherwise {
+                self.block(o, dest)?;
+            }
+            if self.live {
+                self.break_to(frame);
+            }
+        }
+        let body = self.blocks.pop().unwrap_or_default();
+        self.finish_loop(&head, body)
+    }
+
+    /// Кадр `loop`, который служит блоком: из него только выходят.
+    fn block_frame(&mut self) -> usize {
+        let label = self.label();
+        self.loops.push(LoopFrame {
+            label,
+            depth: self.scopes.len(),
+            head: None,
+            breaks: Vec::new(),
+            id: None,
+        });
+        self.loops.len() - 1
     }
 
     fn if_from(
@@ -1868,11 +2018,11 @@ impl<'a> FnLower<'a> {
             self.block(o, dest)?;
         }
         let other = (self.blocks.pop().unwrap_or_default(), self.snap());
-        let (mut blocks, after) = self.join_forgetting(vec![then, other], c.temp);
+        let (mut blocks, after) = self.join(vec![then, other]);
         let otherwise = blocks.pop().unwrap_or_default();
         let then = blocks.pop().unwrap_or_default();
         self.push(ir::Stmt::If {
-            cond: c.place,
+            cond: c,
             then: ir::Block { stmts: then },
             otherwise: ir::Block { stmts: otherwise },
             after,
@@ -1911,11 +2061,41 @@ impl<'a> FnLower<'a> {
             let mark = self.facts.len();
             return self.case_body(first, &first.patterns[0], &x, mode, dest, mark);
         }
-        if self.flat(m) {
+        if self.flat(m) && !self.shares_nested(m, &x, mode)? {
             self.match_switch(m, &x, mode, dest)
         } else {
             self.match_seq(m, &x, mode, dest)
         }
+    }
+
+    /// Привязки ветви — не представления: тело можно дать альтернативам одно на всех. Имена
+    /// и их типы у альтернатив одни (12.43), поэтому хватает первой.
+    fn shareable(&self, case: &Case, x: &PlaceRef, mode: Mode) -> R<bool> {
+        let Some(first) = case.patterns.first() else {
+            return Ok(false);
+        };
+        let mut binds = Vec::new();
+        self.bindings(first, x, &mut binds)?;
+        Ok(binds.iter().all(|(_, pl)| match mode {
+            Mode::Mut => false,
+            Mode::Read => self.simple(&pl.ty),
+            Mode::Take => true,
+        }))
+    }
+
+    /// В одном `switch` альтернативы получают по копии тела. Копия тела, где есть свои
+    /// альтернативы, множилась бы с каждым уровнем — такую ветвь переводят с общим телом,
+    /// и `match` проверяется по порядку.
+    fn shares_nested(&self, m: &Match, x: &PlaceRef, mode: Mode) -> R<bool> {
+        for case in &m.cases {
+            if case.patterns.len() > 1
+                && block_has_alternatives(&case.body)
+                && self.shareable(case, x, mode)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Без условий, и каждый образец — неопровержимый или метка с неопровержимыми частями:
@@ -2140,7 +2320,7 @@ impl<'a> FnLower<'a> {
         let mut binds = Vec::new();
         self.bindings(alt, x, &mut binds)?;
         self.scopes.push(Vec::new());
-        let views = self.establish(&binds, x, mode)?;
+        let views = self.establish(&binds, x, mode, self.scopes.len() - 1)?;
         let saved = self.quiet_facts(mark, views);
         self.block(&case.body, dest)?;
         self.restore_facts(mark, saved);
@@ -2211,7 +2391,15 @@ impl<'a> FnLower<'a> {
     /// Привязки по режиму (12.62, решение 16): у `match` без слова простое копируется, а
     /// непростое — представление; у `match mut` всё — представления; у `match take` части
     /// забираются, остаток уничтожается (решение 9). Итог — есть ли представления.
-    fn establish(&mut self, binds: &[(LocalId, PlaceRef)], x: &PlaceRef, mode: Mode) -> R<bool> {
+    /// Привязки по режиму: представления — именами мест, остальное — в переменные области
+    /// `scope`.
+    fn establish(
+        &mut self,
+        binds: &[(LocalId, PlaceRef)],
+        x: &PlaceRef,
+        mode: Mode,
+        scope: usize,
+    ) -> R<bool> {
         let take = mode == Mode::Take;
         let mut views = false;
         for (id, pl) in binds {
@@ -2228,7 +2416,7 @@ impl<'a> FnLower<'a> {
             self.bind[*id] = Bind::None;
             let v = self.local_var(*id);
             self.held.remove(&v);
-            self.add_to_scope(v, 0);
+            self.enter(v, scope);
             let o = if take {
                 self.value_of(pl.clone())
             } else {
@@ -2250,23 +2438,20 @@ impl<'a> FnLower<'a> {
     /// выходит из `loop`, который служит блоком.
     fn match_seq(&mut self, m: &Match, x: &PlaceRef, mode: Mode, dest: Option<&PlaceRef>) -> R<()> {
         let head = self.merge_point();
-        let label = self.label();
-        self.loops.push(LoopFrame {
-            label: label.clone(),
-            depth: self.scopes.len(),
-            head: None,
-            breaks: Vec::new(),
-            id: None,
-        });
-        let frame = self.loops.len() - 1;
+        let frame = self.block_frame();
         self.blocks.push(Vec::new());
         'cases: for case in &m.cases {
+            if case.patterns.len() > 1 && self.shareable(case, x, mode)? {
+                if !self.live {
+                    break;
+                }
+                self.shared_case(case, x, mode, dest, frame)?;
+                continue;
+            }
             for alt in &case.patterns {
                 if !self.live {
                     break 'cases;
                 }
-                let mut checks = Vec::new();
-                self.checks(alt, x, &mut checks)?;
                 let a = Alt {
                     case,
                     alt,
@@ -2275,8 +2460,9 @@ impl<'a> FnLower<'a> {
                     dest,
                     frame,
                     mark: self.facts.len(),
+                    hit: Hit::Body,
                 };
-                self.with_checks(&checks, 0, &a)?;
+                self.alternative(&a)?;
                 self.facts.truncate(a.mark);
             }
         }
@@ -2299,6 +2485,147 @@ impl<'a> FnLower<'a> {
         }
         let body = self.blocks.pop().unwrap_or_default();
         self.finish_loop(&head, body)
+    }
+
+    /// Ветвь из нескольких альтернатив с одним телом. Подошедшая альтернатива кладёт привязки в
+    /// область ветви и выходит из внутреннего блока к телу; если не подошла ни одна — выход из
+    /// внешнего блока к следующей ветви.
+    fn shared_case(
+        &mut self,
+        case: &Case,
+        x: &PlaceRef,
+        mode: Mode,
+        dest: Option<&PlaceRef>,
+        frame: usize,
+    ) -> R<()> {
+        let skip_head = self.merge_point();
+        let skip = self.block_frame();
+        self.blocks.push(Vec::new());
+        self.scopes.push(Vec::new());
+        let scope = self.scopes.len() - 1;
+        let hit_head = self.merge_point();
+        let to = self.block_frame();
+        self.blocks.push(Vec::new());
+        for alt in &case.patterns {
+            if !self.live {
+                break;
+            }
+            let a = Alt {
+                case,
+                alt,
+                x,
+                mode,
+                dest,
+                frame,
+                mark: self.facts.len(),
+                hit: Hit::Bind { scope, to },
+            };
+            self.alternative(&a)?;
+            self.facts.truncate(a.mark);
+        }
+        if self.live {
+            self.break_to(skip);
+        }
+        let body = self.blocks.pop().unwrap_or_default();
+        self.finish_loop(&hit_head, body)?;
+        if self.live {
+            self.block(&case.body, dest)?;
+            if self.live {
+                self.break_to(frame);
+            }
+        }
+        self.pop_scope();
+        let body = self.blocks.pop().unwrap_or_default();
+        self.finish_loop(&skip_head, body)
+    }
+
+    /// Альтернатива по порядку: проверки образца, условие ветви и то, что делает удача.
+    fn alternative(&mut self, a: &Alt) -> R<()> {
+        let mut checks = Vec::new();
+        self.checks(a.alt, a.x, &mut checks)?;
+        // вариант места уже известен иначе: альтернатива не подойдёт, и проверять её незачем
+        let impossible = checks.iter().any(|c| match &c.label {
+            ir::CaseLabel::Variant(v) => self.contradicts(&self.ir_place(&c.place), v),
+            ir::CaseLabel::Value(_) => false,
+        });
+        if impossible {
+            return Ok(());
+        }
+        if checks.len() < 2 {
+            return self.with_checks(&checks, 0, a);
+        }
+        // проверки подряд в блоке альтернативы: неудача выходит из блока, а вариант, проверенный
+        // `switch`, известен и после него (`ir-core.md`, «Известный вариант») — глубина IR не
+        // растёт с шириной и глубиной образца
+        let head = self.merge_point();
+        let fail = self.block_frame();
+        self.blocks.push(Vec::new());
+        for c in &checks {
+            self.check_or_leave(c, fail);
+        }
+        let mut binds = Vec::new();
+        self.bindings(a.alt, a.x, &mut binds)?;
+        if let Some(g) = &a.case.guard {
+            for (id, pl) in &binds {
+                self.bind[*id] = Bind::View(pl.clone());
+            }
+            self.scopes.push(Vec::new());
+            let gp = self.cond_place(g)?;
+            self.flush();
+            let entry = self.snap();
+            self.blocks.push(Vec::new());
+            self.break_to(fail);
+            let miss = (self.blocks.pop().unwrap_or_default(), self.snap());
+            self.restore(&entry);
+            let (mut blocks, after) = self.join(vec![(Vec::new(), entry), miss]);
+            let otherwise = blocks.pop().unwrap_or_default();
+            let then = blocks.pop().unwrap_or_default();
+            self.push(ir::Stmt::If {
+                cond: gp,
+                then: ir::Block { stmts: then },
+                otherwise: ir::Block { stmts: otherwise },
+                after,
+            });
+            self.pop_scope();
+        }
+        if self.live {
+            self.seq_body(a, &binds)?;
+        }
+        let body = self.blocks.pop().unwrap_or_default();
+        self.finish_loop(&head, body)
+    }
+
+    /// Проверка образца, неудача которой выходит из блока `fail`.
+    fn check_or_leave(&mut self, c: &Check, fail: usize) {
+        self.flush();
+        let on = self.ir_place(&c.place);
+        let entry = self.snap();
+        let mut all = vec![(Vec::new(), self.snap())];
+        if !c.complete {
+            self.blocks.push(Vec::new());
+            self.break_to(fail);
+            all.push((self.blocks.pop().unwrap_or_default(), self.snap()));
+            self.restore(&entry);
+        }
+        let (mut blocks, after) = self.join(all);
+        let otherwise = if c.complete { None } else { blocks.pop() };
+        let hit = blocks.pop().unwrap_or_default();
+        self.push(ir::Stmt::Switch {
+            on: on.clone(),
+            cases: vec![ir::Case {
+                label: c.label.clone(),
+                body: ir::Block { stmts: hit },
+            }],
+            otherwise: otherwise.map(|b| ir::Block { stmts: b }),
+            after,
+        });
+        if let ir::CaseLabel::Variant(v) = &c.label {
+            self.facts.push(Fact {
+                place: on,
+                variant: v.clone(),
+                active: true,
+            });
+        }
     }
 
     fn checks(&self, p: &Pattern, pl: &PlaceRef, out: &mut Vec<Check>) -> R<()> {
@@ -2340,8 +2667,8 @@ impl<'a> FnLower<'a> {
         Ok(())
     }
 
-    /// Проверки образца по порядку — вложенные `switch`; без совпадения проверка идёт дальше,
-    /// к следующей альтернативе.
+    /// Не больше одной проверки образца — вложенный `switch`; без совпадения проверка идёт
+    /// дальше, к следующей альтернативе.
     fn with_checks(&mut self, checks: &[Check], k: usize, a: &Alt) -> R<()> {
         let Some(c) = checks.get(k) else {
             return self.seq_case(a);
@@ -2350,24 +2677,16 @@ impl<'a> FnLower<'a> {
         let entry = self.snap();
         let on = self.ir_place(&c.place);
         self.blocks.push(Vec::new());
-        match &c.label {
-            ir::CaseLabel::Variant(v) if self.contradicts(&on, v) => {
-                self.push(ir::Stmt::Crash(UNREACHABLE.to_string()));
-                self.live = false;
-            }
-            label => {
-                let n = self.facts.len();
-                if let ir::CaseLabel::Variant(v) = label {
-                    self.facts.push(Fact {
-                        place: on.clone(),
-                        variant: v.clone(),
-                        active: true,
-                    });
-                }
-                self.with_checks(checks, k + 1, a)?;
-                self.facts.truncate(n);
-            }
+        let n = self.facts.len();
+        if let ir::CaseLabel::Variant(v) = &c.label {
+            self.facts.push(Fact {
+                place: on.clone(),
+                variant: v.clone(),
+                active: true,
+            });
         }
+        self.with_checks(checks, k + 1, a)?;
+        self.facts.truncate(n);
         let hit = (self.blocks.pop().unwrap_or_default(), self.snap());
         self.restore(&entry);
         let mut all = vec![hit];
@@ -2409,11 +2728,11 @@ impl<'a> FnLower<'a> {
         self.seq_body(a, &binds)?;
         let hit = (self.blocks.pop().unwrap_or_default(), self.snap());
         self.restore(&entry);
-        let (mut blocks, after) = self.join_forgetting(vec![hit, (Vec::new(), entry)], gp.temp);
+        let (mut blocks, after) = self.join(vec![hit, (Vec::new(), entry)]);
         let otherwise = blocks.pop().unwrap_or_default();
         let hit = blocks.pop().unwrap_or_default();
         self.push(ir::Stmt::If {
-            cond: gp.place,
+            cond: gp,
             then: ir::Block { stmts: hit },
             otherwise: ir::Block { stmts: otherwise },
             after,
@@ -2422,9 +2741,16 @@ impl<'a> FnLower<'a> {
         Ok(())
     }
 
+    /// Удача альтернативы: привязки и тело ветви с выходом из блока `match` или, у общего тела,
+    /// только привязки с выходом к нему.
     fn seq_body(&mut self, a: &Alt, binds: &[(LocalId, PlaceRef)]) -> R<()> {
+        if let Hit::Bind { scope, to } = a.hit {
+            self.establish(binds, a.x, a.mode, scope)?;
+            self.break_to(to);
+            return Ok(());
+        }
         self.scopes.push(Vec::new());
-        let views = self.establish(binds, a.x, a.mode)?;
+        let views = self.establish(binds, a.x, a.mode, self.scopes.len() - 1)?;
         let saved = self.quiet_facts(a.mark, views);
         self.block(&a.case.body, a.dest)?;
         self.restore_facts(a.mark, saved);
@@ -2492,6 +2818,81 @@ fn patch_breaks(stmts: &mut Vec<ir::Stmt>, label: &str, drops: &[Vec<ir::Stmt>],
             _ => {}
         }
         i += 1;
+    }
+}
+
+/// Есть ли внутри блока ветвь `match` из нескольких альтернатив — в телах, условиях,
+/// операндах и номерах элементов.
+fn block_has_alternatives(b: &Block) -> bool {
+    b.stmts.iter().any(stmt_has_alternatives)
+        || b.value.as_deref().is_some_and(expr_has_alternatives)
+}
+
+fn stmt_has_alternatives(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Let(_, e) | StmtKind::LetTuple(_, e) | StmtKind::Expr(e) => {
+            expr_has_alternatives(e)
+        }
+        StmtKind::Assign(place, _, e) => place_has_alternatives(place) || expr_has_alternatives(e),
+        StmtKind::While(_, c, body) => expr_has_alternatives(c) || block_has_alternatives(body),
+        StmtKind::Loop(_, body) => block_has_alternatives(body),
+        StmtKind::Return(e) => e.as_ref().is_some_and(expr_has_alternatives),
+        StmtKind::Break(_) | StmtKind::Continue(_) => false,
+        StmtKind::Assert(e, _) => expr_has_alternatives(e),
+    }
+}
+
+fn steps_have_alternatives(steps: &[Step]) -> bool {
+    steps.iter().any(|s| match s {
+        Step::Elem(i) => expr_has_alternatives(i),
+        Step::Field(_) => false,
+    })
+}
+
+fn place_has_alternatives(p: &Place) -> bool {
+    steps_have_alternatives(&p.path)
+}
+
+fn expr_has_alternatives(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Char(_)
+        | ExprKind::Unit => false,
+        ExprKind::Place(p, _) => place_has_alternatives(p),
+        ExprKind::Part(base, steps, _) => {
+            expr_has_alternatives(base) || steps_have_alternatives(steps)
+        }
+        ExprKind::Unary(_, x) | ExprKind::Convert(_, x) => expr_has_alternatives(x),
+        ExprKind::Binary(first, rest) => {
+            expr_has_alternatives(first) || rest.iter().any(|(_, x)| expr_has_alternatives(x))
+        }
+        ExprKind::And(xs) | ExprKind::Or(xs) | ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
+            xs.iter().any(expr_has_alternatives)
+        }
+        ExprKind::Call(_, args) => args.iter().any(|a| expr_has_alternatives(&a.value)),
+        ExprKind::Record(_, fields) => fields.iter().any(|(_, v)| expr_has_alternatives(v)),
+        ExprKind::Variant(_, _, value) => match value {
+            VariantValue::None => false,
+            VariantValue::One(x) => expr_has_alternatives(x),
+            VariantValue::Fields(fs) => fs.iter().any(|(_, v)| expr_has_alternatives(v)),
+        },
+        ExprKind::If(branches, otherwise) => {
+            branches
+                .iter()
+                .any(|(c, b)| expr_has_alternatives(c) || block_has_alternatives(b))
+                || otherwise.as_ref().is_some_and(block_has_alternatives)
+        }
+        ExprKind::Match(m) => {
+            expr_has_alternatives(&m.value)
+                || m.otherwise.as_ref().is_some_and(block_has_alternatives)
+                || m.cases.iter().any(|c| {
+                    c.patterns.len() > 1
+                        || c.guard.as_ref().is_some_and(expr_has_alternatives)
+                        || block_has_alternatives(&c.body)
+                })
+        }
     }
 }
 

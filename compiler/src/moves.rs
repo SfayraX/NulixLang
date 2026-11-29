@@ -116,22 +116,24 @@ const FAN: usize = 1 << BITS;
 enum Trie {
     /// Состояние по одному номеру; `Node::Full` не хранится.
     Leaf(Node),
-    /// Ветви по очередному разряду номера, от старшего, и сколько ниже перемещённого целиком.
+    /// Ветви по очередному разряду номера, от старшего, и сколько номеров ниже пусто.
     Inner([Option<Rc<Trie>>; FAN], usize),
 }
 
-/// Сколько номеров поддерева перемещено целиком.
-fn moved_in(t: &Option<Rc<Trie>>) -> usize {
+/// Сколько номеров поддерева пусто: перемещено целиком или, у записи, пусто каждое поле
+/// (решение 33) — в IR после слияния у такой записи не остаётся названных частей.
+fn empty_in(t: &Option<Rc<Trie>>) -> usize {
     match t.as_deref() {
         Some(Trie::Leaf(Node::Moved(_))) => 1,
+        Some(Trie::Leaf(Node::Parts(fields))) => usize::from(fields.all_empty()),
         Some(Trie::Inner(_, n)) => *n,
         _ => 0,
     }
 }
 
-/// Узел из ветвей: счёт перемещённого складывается из ветвей.
+/// Узел из ветвей: счёт пустого складывается из ветвей.
 fn inner(children: [Option<Rc<Trie>>; FAN]) -> Rc<Trie> {
-    let n = children.iter().map(moved_in).sum();
+    let n = children.iter().map(empty_in).sum();
     Rc::new(Trie::Inner(children, n))
 }
 
@@ -192,6 +194,8 @@ struct Map {
     /// Разрядов в номере: дерево покрывает номера меньше `FAN^depth`.
     depth: u32,
     root: Option<Rc<Trie>>,
+    /// Сколько полей у записи, чьи поля здесь; у дерева имён — 0.
+    fields: usize,
 }
 
 impl Map {
@@ -223,9 +227,9 @@ impl Map {
         }
     }
 
-    /// Сколько номеров перемещено целиком.
-    fn moved(&self) -> usize {
-        moved_in(&self.root)
+    /// Пусто каждое поле записи (решение 33).
+    fn all_empty(&self) -> bool {
+        self.fields > 0 && empty_in(&self.root) == self.fields
     }
 
     /// Наименьший номер с состоянием и это состояние.
@@ -325,8 +329,9 @@ enum Task {
     Join(Option<Rc<Trie>>, Rc<Trie>),
     /// Собрать верхний узел из стека узлов: отмеченные в нём ветви берутся из стека итогов.
     Inner,
-    /// Собрать состояние записи из итога с вершины стека — дерева полей глубины `depth`.
-    Parts(u32),
+    /// Собрать состояние записи из итога с вершины стека — дерева полей глубины `depth` у записи
+    /// с `fields` полями.
+    Parts(u32, usize),
 }
 
 /// Узел, который собирается: ветви, известные сразу, и отметки ветвей, чьи итоги ещё считаются.
@@ -349,11 +354,12 @@ fn known(p: Option<&Rc<Trie>>, q: Option<&Rc<Trie>>, how: Join) -> Result<Option
     }
 }
 
-fn parts_leaf(depth: u32, root: Option<Rc<Trie>>) -> Option<Rc<Trie>> {
+fn parts_leaf(depth: u32, fields: usize, root: Option<Rc<Trie>>) -> Option<Rc<Trie>> {
     root.map(|root| {
         Rc::new(Trie::Leaf(Node::Parts(Map {
             depth,
             root: Some(root),
+            fields,
         })))
     })
 }
@@ -366,6 +372,7 @@ fn join_maps(a: &Map, b: &Map, how: Join) -> Map {
             return Map {
                 depth: x.depth,
                 root,
+                fields: x.fields,
             }
         }
         Err(task) => {
@@ -389,15 +396,16 @@ fn join_maps(a: &Map, b: &Map, how: Join) -> Map {
                     done.push(Some(inner(node.children)));
                 }
             }
-            Task::Parts(depth) => {
+            Task::Parts(depth, fields) => {
                 let root = done.pop().flatten();
-                done.push(parts_leaf(depth, root));
+                done.push(parts_leaf(depth, fields, root));
             }
         }
     }
     Map {
         depth: x.depth,
         root: done.pop().flatten(),
+        fields: x.fields,
     }
 }
 
@@ -481,9 +489,9 @@ fn descend(
     done: &mut Vec<Option<Rc<Trie>>>,
 ) {
     match known(xs.and_then(|xs| xs.root.as_ref()), ys.root.as_ref(), how) {
-        Ok(root) => done.push(parts_leaf(ys.depth, root)),
+        Ok(root) => done.push(parts_leaf(ys.depth, ys.fields, root)),
         Err(task) => {
-            tasks.push(Task::Parts(ys.depth));
+            tasks.push(Task::Parts(ys.depth, ys.fields));
             tasks.push(task);
         }
     }
@@ -1208,7 +1216,6 @@ impl<'a> Walker<'a> {
     /// частями наполняют то, из чего забраны части (раздел 5, «Использование»).
     fn write_problem(&self, place: &Place) -> Option<String> {
         let mut node = self.state.node(place.base);
-        let mut ty = self.locals[place.base].ty.clone();
         for (k, step) in place.path.iter().enumerate() {
             match node {
                 Node::Full => return None,
@@ -1216,7 +1223,7 @@ impl<'a> Walker<'a> {
                     let text = self.place_text(place.base, &place.path[..k]);
                     return Some(whole_write_message(&text, self.earlier(*m), m.line));
                 }
-                Node::Parts(fields) if self.all_taken(fields, &ty) => {
+                Node::Parts(fields) if fields.all_empty() => {
                     let text = self.place_text(place.base, &place.path[..k]);
                     return Some(format!(
                         "у {} перемещены все поля: его наполняют только записью целиком (решение 33)",
@@ -1228,20 +1235,18 @@ impl<'a> Walker<'a> {
                     Step::Elem(_) => return None,
                 },
             }
-            ty = self.step_type(&ty, step);
         }
         None
     }
 
-    /// У записи перемещены все поля, каждое целиком (решение 33): в IR после слияния у неё не
-    /// остаётся названных частей, а в части пустого места не пишут.
-    fn all_taken(&self, fields: &Map, ty: &Type) -> bool {
+    /// Сколько полей у записи типа `ty`; поля забирают только у записей.
+    fn field_count(&self, ty: &Type) -> usize {
         match ty {
             Type::Named(id) => match &self.p.types[*id].kind {
-                TypeKind::Struct(fs) => fields.moved() == fs.len(),
-                TypeKind::Enum(_) => false,
+                TypeKind::Struct(fs) => fs.len(),
+                TypeKind::Enum(_) => 0,
             },
-            _ => false,
+            _ => 0,
         }
     }
 
@@ -1375,18 +1380,23 @@ impl<'a> Walker<'a> {
     fn mark_moved(&mut self, place: &Place, line: u32) {
         let mut chain: Vec<(Map, usize)> = Vec::new();
         let mut node = self.state.node(place.base).clone();
+        let mut ty = self.locals[place.base].ty.clone();
         for step in &place.path {
             let Step::Field(f) = step else {
                 return;
             };
             let fields = match node {
-                Node::Full => Map::default(),
+                Node::Full => Map {
+                    fields: self.field_count(&ty),
+                    ..Map::default()
+                },
                 Node::Parts(fields) => fields,
                 // путь уже перемещён: перемещать нечего
                 Node::Moved(_) => return,
             };
             node = fields.get(*f).clone();
             chain.push((fields, *f));
+            ty = self.step_type(&ty, step);
         }
         let mut cur = Node::Moved(Moved { line, pass: None });
         while let Some((mut fields, f)) = chain.pop() {
@@ -1402,13 +1412,12 @@ impl<'a> Walker<'a> {
     fn fill(&mut self, place: &Place) {
         let mut chain: Vec<(Map, usize)> = Vec::new();
         let mut node = self.state.node(place.base).clone();
-        let mut ty = self.locals[place.base].ty.clone();
         for step in &place.path {
             match (node, step) {
                 // запись с нарушением: перемещённое целиком, как и запись без всех полей,
                 // наполняется целиком
                 (Node::Moved(_), _) => break,
-                (Node::Parts(fields), _) if self.all_taken(&fields, &ty) => break,
+                (Node::Parts(fields), _) if fields.all_empty() => break,
                 (Node::Parts(fields), Step::Field(f)) => {
                     node = fields.get(*f).clone();
                     chain.push((fields, *f));
@@ -1416,7 +1425,6 @@ impl<'a> Walker<'a> {
                 // ниже целого всё цело; массив держится только целиком
                 (Node::Full, _) | (Node::Parts(_), Step::Elem(_)) => return,
             }
-            ty = self.step_type(&ty, step);
         }
         let mut cur = Node::Full;
         while let Some((mut fields, f)) = chain.pop() {

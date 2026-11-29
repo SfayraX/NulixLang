@@ -3522,6 +3522,21 @@ const MOVES_REJECTED: &[(&str, u32, &str)] = &[
         "у w перемещены все поля: его наполняют только записью целиком (решение 33)",
     ),
     (
+        "struct Pair {\n\ta: T\n\tb: T\n}\nstruct Box2 {\n\tp: Pair\n\tt: T\n}\nfunc f() {\n\tvar q = Box2(p: Pair(a: mk(), b: mk()), t: mk())\n\teat(q.p.a)\n\teat(q.p.b)\n\teat(q.t)\n\tq.t = mk()\n}\n",
+        14,
+        "у q перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
+        "struct Pair {\n\ta: T\n\tb: T\n}\nstruct Box2 {\n\tp: Pair\n\tt: T\n}\nfunc f() {\n\tvar q = Box2(p: Pair(a: mk(), b: mk()), t: mk())\n\teat(q.p.a)\n\teat(q.p.b)\n\tq.p.a = mk()\n}\n",
+        13,
+        "у q.p перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
+        "struct Pair {\n\ta: T\n\tb: T\n}\nstruct Box2 {\n\tp: Pair\n\tt: T\n}\nfunc f(c: bool) {\n\tvar q = Box2(p: Pair(a: mk(), b: mk()), t: mk())\n\teat(q.t)\n\tif c {\n\t\teat(q.p.a)\n\t} else {\n\t\teat(q.p.b)\n\t}\n\tq.t = mk()\n}\n",
+        17,
+        "у q перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
         "func f() {\n\tlet t = mk()\n\teat(t)\n\tsee(t)\n}\n",
         4,
         "t перемещено в строке 3: перемещённое не читают и не отдают, пока не запишут заново (E0382)",
@@ -4252,6 +4267,8 @@ const MOVES_ACCEPTED: &[&str] = &[
     "func f() {\n\tvar w = W(s: mk_s(), t: mk())\n\teat(w.s.a)\n\teat(w.s.b)\n\tw.s.a = mk()\n\tw.s.b = mk()\n\tlet u = w\n}\n",
     // у записи на 20 полей забраны не все: в часть пишут (решение 33)
     "struct Wide {\n\tf0: T\n\tf1: T\n\tf2: T\n\tf3: T\n\tf4: T\n\tf5: T\n\tf6: T\n\tf7: T\n\tf8: T\n\tf9: T\n\tf10: T\n\tf11: T\n\tf12: T\n\tf13: T\n\tf14: T\n\tf15: T\n\tf16: T\n\tf17: T\n\tf18: T\n\tf19: T\n}\nfunc mk_wide() -> Wide {\n\tWide(f0: mk(), f1: mk(), f2: mk(), f3: mk(), f4: mk(), f5: mk(), f6: mk(), f7: mk(), f8: mk(), f9: mk(), f10: mk(), f11: mk(), f12: mk(), f13: mk(), f14: mk(), f15: mk(), f16: mk(), f17: mk(), f18: mk(), f19: mk())\n}\nfunc f() {\n\tvar w = mk_wide()\n\teat(w.f0)\n\teat(w.f1)\n\teat(w.f2)\n\teat(w.f3)\n\teat(w.f4)\n\teat(w.f5)\n\teat(w.f6)\n\teat(w.f7)\n\teat(w.f8)\n\teat(w.f9)\n\teat(w.f10)\n\teat(w.f11)\n\teat(w.f12)\n\teat(w.f13)\n\teat(w.f14)\n\teat(w.f15)\n\teat(w.f16)\n\teat(w.f17)\n\teat(w.f18)\n\tw.f0 = mk()\n\tlet k = w.f0\n}\n",
+    // вложенная запись без всех полей наполняется целиком (решение 33)
+    "struct Pair {\n\ta: T\n\tb: T\n}\nstruct Box2 {\n\tp: Pair\n\tt: T\n}\nfunc f() {\n\tvar q = Box2(p: Pair(a: mk(), b: mk()), t: mk())\n\teat(q.p.a)\n\teat(q.p.b)\n\tq.p = Pair(a: mk(), b: mk())\n\tlet u = q\n}\n",
 ];
 
 #[test]

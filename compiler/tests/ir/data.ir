@@ -394,3 +394,46 @@ func use_rebuild() -> i64 {
   r: i64 = add.i64(copy t, copy t2)
   return copy r
 }
+
+; вариант, проверенный switch, известен и после него, если к слиянию дошла одна ветка case:
+; проверки образца идут подряд (решение архитектора 29 ноября 2026)
+func left_or_zero(n: i64) -> i64 {
+  local d: Dir
+  c: bool = gt.i64(copy n, const 0)
+  if c {
+    d = make Dir.Left(copy n)
+  } else {
+    d = make Dir.Right(copy n)
+  } [held: d]
+  switch d {
+    case Left { }
+    else {
+      return const 0
+    }
+  } [held: d]
+  r: i64 = copy d.Left.0
+  return copy r
+}
+
+; то же в блоке альтернативы: неудача выходит из блока
+func left_in_block(n: i64) -> i64 {
+  local d: Dir
+  c: bool = lt.i64(copy n, const 0)
+  if c {
+    d = make Dir.Right(copy n)
+  } else {
+    d = make Dir.Left(copy n)
+  } [held: d]
+  loop L [held: d] {
+    switch d {
+      case Left { }
+      else {
+        break L
+      }
+    } [held: d]
+    t: i64 = copy d.Left.0
+    r: i64 = add.i64(copy t, const 1)
+    return copy r
+  } [held: d]
+  return const 0
+}

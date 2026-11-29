@@ -1,0 +1,97 @@
+// Где проверяются границы элемента (решение архитектора 29 ноября 2026, уточнение к 9.28): там,
+// где к месту обращаются. Значение простого элемента читается на своём месте, слева направо
+// (9.27); место для представления берёт вызов; к месту, которое образец не читает, не
+// обращаются. Тест `tests/lower.rs` сверяет, чем кончается каждый тест: аварией и какой.
+struct S {
+	v: i64
+}
+
+func two() -> Array[i64, 2] {
+	[1, 2]
+}
+
+func boom() -> i64 {
+	assert false, "boom вызвана"
+	0
+}
+
+func read(s: S, n: i64) -> i64 {
+	s.v + n
+}
+
+func change(mut s: S, n: i64) -> i64 {
+	s.v += n
+	s.v
+}
+
+func leave_first(c: bool, i: i64) -> i64 {
+	let a: Array[S, 1] = [S(v: 1)]
+	read(a[i], if c {
+		return 7
+	} else {
+		0
+	})
+}
+
+func temp_first(c: bool) -> i64 {
+	let p = (two()[5], if c {
+		return 7
+	} else {
+		0
+	})
+	1
+}
+
+func unread(a: Array[i64, 2], i: i64) -> i64 {
+	match a[i] {
+		case _ { 1 }
+	}
+}
+
+func unread_parts(a: Array[(i64, i64), 2], i: i64) -> i64 {
+	let (_, _) = a[i]
+	1
+}
+
+test "представление: вызов после boom" {
+	let a: Array[S, 1] = [S(v: 1)]
+	let i = 5
+	let r = read(a[i], boom())
+}
+
+test "mut: вызов после boom" {
+	var a: Array[S, 1] = [S(v: 1)]
+	let i = 5
+	let r = change(mut a[i], boom())
+}
+
+test "представление: return до вызова" {
+	assert leave_first(true, 5) == 7
+}
+
+test "простой элемент читается до boom" {
+	let a: Array[i64, 1] = [1]
+	let i = 5
+	let r = a[i] + boom()
+}
+
+test "элемент временной читается до boom" {
+	let r = two()[5] + boom()
+}
+
+test "элемент временной читается до return" {
+	assert temp_first(true) == 7
+}
+
+test "составное присваивание читает значение раньше места" {
+	var a: Array[i64, 3] = [1, 2, 3]
+	a[5] -= a[3]
+}
+
+test "образец _ к элементу не обращается" {
+	assert unread([1, 2], 5) == 1
+}
+
+test "кортеж из _ к элементу не обращается" {
+	assert unread_parts([(1, 2), (3, 4)], 5) == 1
+}

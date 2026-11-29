@@ -426,3 +426,179 @@ func simple_take(n: i64) -> i64 {
 test "match take простого — копия" {
 	assert simple_take(0) == 10 and simple_take(3) == 23
 }
+
+// Место типа без вариантов значением блока и инструкцией (решения 14 и 28 `core-check.md`).
+// Таких функций не вызвать, но их перевод проходит проверщик вместе со всей программой.
+struct Void {
+	n: Never
+}
+
+func from_never(n: Never) -> i64 {
+	n
+}
+
+func from_field(v: Void) -> i64 {
+	v.n
+}
+
+func from_element(a: Array[Never, 2], i: i64) -> i64 {
+	a[i]
+}
+
+func pass_never(take n: Never) -> Never {
+	n
+}
+
+func never_branch(c: bool, n: Never) -> i64 {
+	let y: i64 = if c {
+		n
+	} else {
+		1
+	}
+	y
+}
+
+func never_statement(c: bool, n: Never) -> i64 {
+	if c {
+		n
+	}
+	2
+}
+
+// Длинная цепочка else if — блок (решение 10 `core-ir.md`): условия вычисляются, только пока
+// нужны, и перемещения в ветвях сводятся после цепочки.
+func which3(n: i64, mut seen: i64) -> i64 {
+	if count(mut seen, n) {
+		1
+	} else if count(mut seen, n + 3) {
+		2
+	} else if count(mut seen, n + 6) {
+		3
+	} else {
+		4
+	}
+}
+
+test "длинная цепочка else if — условия только пока нужны" {
+	var seen = 0
+	assert which3(9, mut seen) == 1 and seen == 1
+	assert which3(4, mut seen) == 2 and seen == 3
+	assert which3(1, mut seen) == 3 and seen == 6
+	assert which3(-5, mut seen) == 4 and seen == 9
+}
+
+func chain_stmt(n: i64) -> i64 {
+	var r = 0
+	if n == 1 {
+		r = 10
+	} else if n == 2 {
+		r = 20
+	} else if n == 3 {
+		r = 30
+	}
+	r + n
+}
+
+test "длинная цепочка else if без else" {
+	assert chain_stmt(1) == 11 and chain_stmt(3) == 33 and chain_stmt(7) == 7
+}
+
+func give(take b: Box) -> i64 {
+	b.v
+}
+
+func chain_moves(n: i64) -> i64 {
+	let a = Box(v: 1)
+	let b = Box(v: 2)
+	if n == 0 {
+		give(a)
+	} else if n == 1 {
+		give(b)
+	} else if n == 2 {
+		give(a) + give(b)
+	} else {
+		0
+	}
+}
+
+test "длинная цепочка else if с перемещениями" {
+	assert chain_moves(0) == 1 and chain_moves(1) == 2 and chain_moves(2) == 3
+	assert chain_moves(5) == 0
+}
+
+// Проверки образца подряд и общее тело альтернатив (решение 4 `core-ir.md`).
+func grid(p: (i64, i64), mut seen: i64) -> i64 {
+	match p {
+		case (1, 2) if count(mut seen, 9) { 12 }
+		case (1, y) if count(mut seen, y) { 100 + y }
+		case (x, 0), (0, x) { x }
+		else { -1 }
+	}
+}
+
+test "проверки образца подряд и общее тело" {
+	var seen = 0
+	assert grid((1, 2), mut seen) == 12 and seen == 1
+	assert grid((1, 7), mut seen) == 107 and seen == 2
+	assert grid((1, 3), mut seen) == -1 and seen == 3
+	assert grid((5, 0), mut seen) == 5 and seen == 3
+	assert grid((0, 4), mut seen) == 4 and seen == 3
+}
+
+func deep(o: (Pack, Pack)) -> i64 {
+	match o {
+		case (One(a), Two(b: c, n: k)) { size(a) + size(c) + k }
+		else { 0 }
+	}
+}
+
+test "образец из двух вариантов с представлениями" {
+	assert deep((Pack.One(Box(v: 1)), Pack.Two(b: Box(v: 2), n: 3))) == 6
+	assert deep((Pack.Empty, Pack.Two(b: Box(v: 2), n: 3))) == 0
+	assert deep((Pack.One(Box(v: 1)), Pack.Empty)) == 0
+}
+
+enum Pick {
+	L(Box)
+	R(Box)
+	N
+}
+
+func side(take p: Pick, mut seen: i64) -> i64 {
+	match take p {
+		case L(b), R(b) if count(mut seen, size(b)) {
+			give(b)
+		}
+		case L(b) {
+			give(b) + 100
+		}
+		else {
+			-1
+		}
+	}
+}
+
+test "общее тело альтернатив с привязками take и условием" {
+	var seen = 0
+	assert side(Pick.L(Box(v: 7)), mut seen) == 7 and seen == 1
+	assert side(Pick.R(Box(v: 9)), mut seen) == 9 and seen == 2
+	assert side(Pick.L(Box(v: 2)), mut seen) == 102 and seen == 3
+	assert side(Pick.R(Box(v: 2)), mut seen) == -1 and seen == 4
+	assert side(Pick.N, mut seen) == -1 and seen == 4
+}
+
+func views(p: Pick) -> i64 {
+	match p {
+		case L(b), R(b) if size(b) > 0 {
+			size(b)
+		}
+		else {
+			0
+		}
+	}
+}
+
+test "альтернативы с представлениями — по копии тела" {
+	assert views(Pick.L(Box(v: 3))) == 3 and views(Pick.R(Box(v: 4))) == 4
+	assert views(Pick.R(Box(v: 0))) == 0 and views(Pick.N) == 0
+}

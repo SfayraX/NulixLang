@@ -63,6 +63,43 @@ fn semantics_program_passes() {
 }
 
 #[test]
+fn bounds_are_checked_where_the_place_is_used() {
+    // решение архитектора 29 ноября 2026: значение элемента читается на своём месте, место для
+    // представления берёт вызов, а к месту, которое образец не читает, не обращаются
+    let m = compile(include_str!("lower/bounds.nx"));
+    let results = interp::run_tests(&m, Limits::default()).expect("модуль исполняется");
+    let got: Vec<(String, Option<String>)> = results
+        .into_iter()
+        .map(|r| {
+            let stop = r.stop.map(|s| match s {
+                interp::Stop::Crash(msg) => msg,
+                other => format!("{:?}", other),
+            });
+            (r.name, stop)
+        })
+        .collect();
+    let boom = Some("boom вызвана".to_string());
+    let bounds = |i: u32, n: u32| Some(format!("выход за границы: индекс {}, длина {}", i, n));
+    let want = vec![
+        ("представление: вызов после boom", boom.clone()),
+        ("mut: вызов после boom", boom),
+        ("представление: return до вызова", None),
+        ("простой элемент читается до boom", bounds(5, 1)),
+        ("элемент временной читается до boom", bounds(5, 2)),
+        ("элемент временной читается до return", bounds(5, 2)),
+        (
+            "составное присваивание читает значение раньше места",
+            bounds(3, 3),
+        ),
+        ("образец _ к элементу не обращается", None),
+        ("кортеж из _ к элементу не обращается", None),
+    ];
+    let want: Vec<(String, Option<String>)> =
+        want.into_iter().map(|(n, s)| (n.to_string(), s)).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
 fn check_programs_pass() {
     for text in [
         include_str!("check/bodies.nx"),
@@ -499,12 +536,160 @@ fn translation_is_near_linear_when_ir_is() {
         ));
     }
     deep.push_str("}\n");
-    for text in [many, wide, full, deep] {
+    // параметры для чтения: их не ведут, и снимок состояния у каждого if от них не растёт
+    let params: Vec<String> = (0..n).map(|k| format!("p{}: i64", k)).collect();
+    let mut reads = format!("func f({}) -> i64 {{\n\tvar r = 0\n", params.join(", "));
+    for k in 0..n {
+        reads.push_str(&format!("\tif p{} > 0 {{\n\t\tr += 1\n\t}}\n", k));
+    }
+    reads.push_str("\tr\n}\n");
+    // уход из областей просматривает то, что держится, а не все объявленные имена
+    let mut returns = format!("{}func f(c: i64) -> i64 {{\n", PRELUDE);
+    for k in 0..n {
+        returns.push_str(&format!("\tlet x{0} = mk()\n\teat(x{0})\n", k));
+    }
+    for k in 0..n {
+        returns.push_str(&format!("\tif c == {0} {{\n\t\treturn {0}\n\t}}\n", k));
+    }
+    returns.push_str("\t-1\n}\n");
+    // отложенные операнды одной инструкции просматриваются один раз
+    let items: Vec<String> = (0..n).map(|k| format!("x + {}", k)).collect();
+    let array = format!(
+        "func f(x: i64) -> i64 {{\n\tlet a: Array[i64, {}] = [{}]\n\ta[0]\n}}\n",
+        n,
+        items.join(", ")
+    );
+    for text in [many, wide, full, deep, reads, returns, array] {
         let start = std::time::Instant::now();
         compile(&text);
         // с большим запасом: при копии всего состояния на каждой ветви время росло квадратично
         assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
     }
+}
+
+/// Наибольшая вложенность блоков IR в модуле.
+fn ir_depth(m: &Module) -> usize {
+    fn block(b: &nulixc::ir::Block) -> usize {
+        b.stmts.iter().map(stmt).max().unwrap_or(0)
+    }
+    fn stmt(s: &nulixc::ir::Stmt) -> usize {
+        use nulixc::ir::Stmt;
+        match s {
+            Stmt::If {
+                then, otherwise, ..
+            } => 1 + block(then).max(block(otherwise)),
+            Stmt::Switch {
+                cases, otherwise, ..
+            } => {
+                let inner = cases.iter().map(|c| block(&c.body));
+                1 + inner.chain(otherwise.iter().map(block)).max().unwrap_or(0)
+            }
+            Stmt::Loop { body, .. } => 1 + block(body),
+            _ => 0,
+        }
+    }
+    m.decls
+        .iter()
+        .map(|d| match d {
+            nulixc::ir::Decl::Func(f) => block(&f.body),
+            nulixc::ir::Decl::Test(t) => block(&t.body),
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Сколько инструкций в IR модуля, вложенные считая.
+fn ir_size(m: &Module) -> usize {
+    fn block(b: &nulixc::ir::Block) -> usize {
+        b.stmts.iter().map(stmt).sum()
+    }
+    fn stmt(s: &nulixc::ir::Stmt) -> usize {
+        use nulixc::ir::Stmt;
+        1 + match s {
+            Stmt::If {
+                then, otherwise, ..
+            } => block(then) + block(otherwise),
+            Stmt::Switch {
+                cases, otherwise, ..
+            } => {
+                cases.iter().map(|c| block(&c.body)).sum::<usize>()
+                    + otherwise.iter().map(block).sum::<usize>()
+            }
+            Stmt::Loop { body, .. } => block(body),
+            _ => 0,
+        }
+    }
+    m.decls
+        .iter()
+        .map(|d| match d {
+            nulixc::ir::Decl::Func(f) => block(&f.body),
+            nulixc::ir::Decl::Test(t) => block(&t.body),
+            _ => 0,
+        })
+        .sum()
+}
+
+#[test]
+fn ir_depth_follows_source_depth() {
+    // предел вложенности IR зависит от того, насколько перевод углубляет исходник
+    // (`spec/ir-core.md`): ширина образца и длина цепочки else if глубины не добавляют
+    let n = 5000;
+    let parts = vec!["bool"; n].join(", ");
+    let trues = vec!["true"; n].join(", ");
+    let literals = format!(
+        "func f(t: ({})) -> i64 {{\n\tmatch t {{\n\t\tcase ({}) {{ 1 }}\n\t\telse {{ 0 }}\n\t}}\n}}\n",
+        parts, trues
+    );
+    let opts = vec!["Opt"; n].join(", ");
+    let somes: Vec<String> = (0..n).map(|k| format!("Some(a{})", k)).collect();
+    let views = format!(
+        "{}enum Opt {{\n\tNo\n\tSome(T)\n}}\nfunc f(t: ({})) -> i64 {{\n\tmatch t {{\n\t\tcase ({}) {{\n\t\t\tsee(a0)\n\t\t\tsee(a{})\n\t\t\t1\n\t\t}}\n\t\telse {{ 0 }}\n\t}}\n}}\n",
+        PRELUDE,
+        opts,
+        somes.join(", "),
+        n - 1
+    );
+    let mut chain = String::from("func f(x: i64) -> i64 {\n\tif x == 0 {\n\t\t0\n");
+    for k in 1..n {
+        chain.push_str(&format!("\t}} else if x == {0} {{\n\t\t{0}\n", k));
+    }
+    chain.push_str("\t} else {\n\t\t-1\n\t}\n}\n");
+    for (text, most) in [(literals, 3), (views, 4), (chain, 2)] {
+        let m = compile(&text);
+        let depth = ir_depth(&m);
+        assert!(depth <= most, "глубина IR {} больше {}", depth, most);
+    }
+}
+
+#[test]
+fn alternatives_share_one_body() {
+    // у ветви из нескольких альтернатив без представлений тело одно: вложенные match с
+    // альтернативами не множат IR с каждым уровнем
+    let depth = 24;
+    let mut text = String::from("enum E {\n\tA\n\tB\n\tC\n}\nfunc f(e: E) -> i64 {\n\tvar r = 0\n");
+    for k in 0..depth {
+        let tab = "\t".repeat(k + 1);
+        text.push_str(&format!(
+            "{0}match e {{\n{0}\tcase A, B {{\n{0}\t\tr += 1\n",
+            tab
+        ));
+    }
+    for k in (0..depth).rev() {
+        let tab = "\t".repeat(k + 1);
+        text.push_str(&format!("{0}\t}}\n{0}\tcase C {{ }}\n{0}}}\n", tab));
+    }
+    text.push_str("\tr\n}\n");
+    let m = compile(&text);
+    let size = ir_size(&m);
+    assert!(size < 100 * depth, "инструкций IR: {}", size);
+    let got = interp::call(
+        &m,
+        "f",
+        vec![Value::Enum("E".to_string(), 1, Vec::new())],
+        Limits::default(),
+    );
+    assert_eq!(got, Ok(Value::Int(nulixc::ir::Scalar::I64, depth as i128)));
 }
 
 #[test]
