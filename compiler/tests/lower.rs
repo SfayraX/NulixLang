@@ -637,6 +637,35 @@ fn deep_recursion_in_nested_blocks_fits_the_stack() {
 }
 
 #[test]
+fn interpreter_stack_follows_nesting() {
+    // большой стек — только глубокой программе: под пределом адресного пространства
+    // (ulimit -v) стек резервируется целиком и отнял бы место у кучи (находка третьего ревью)
+    let limits = Limits::default();
+    let shallow = compile("func f() -> i64 {\n\tif true {\n\t\t1\n\t} else {\n\t\t2\n\t}\n}\n");
+    let small = interp::stack_for(&shallow, &limits);
+    if cfg!(debug_assertions) {
+        // уровень блока в отладочной сборке стоит около 10 КБ: 1000 вызовов неглубокой функции
+        // требуют и так больше 64 МБ
+        assert!(small < 256 << 20, "{}", small);
+    } else {
+        assert_eq!(small, stack::STACK_BYTES);
+    }
+    let mut text = String::from("func f(n: i64) -> i64 {\n\tvar r = 0\n");
+    for k in 0..200 {
+        text.push_str(&format!("{}if n >= 0 {{\n", "\t".repeat(k + 1)));
+    }
+    text.push_str(&format!("{}r = 1\n", "\t".repeat(201)));
+    for k in (0..200).rev() {
+        text.push_str(&format!("{}}}\n", "\t".repeat(k + 1)));
+    }
+    text.push_str("\tr\n}\n");
+    let deep = interp::stack_for(&compile(&text), &limits);
+    // 1000 вызовов на 200 с лишним уровней по 1,3 КБ — больше 256 МБ
+    assert!(deep > 256 << 20, "{}", deep);
+    assert!(deep <= stack::INTERP_STACK_MAX, "{}", deep);
+}
+
+#[test]
 fn errors_name_the_file_and_line() {
     let text = "func main() {\n\tlet x: bool = 1\n}\n";
     let (code, _, err) = nulixc("run", "e.nx", text);
@@ -798,23 +827,33 @@ fn branches_and_exits_cost_what_they_change() {
 
 #[test]
 fn long_paths_are_lowered_in_linear_time() {
-    // место из n полей строится на месте, а не копией пути на каждом шаге: при копии перевод
-    // этой программы шёл 24 с и брал 5 ГБ памяти
-    let n = 8000;
-    let mut path = format!("{}struct S0 {{\n\ta: T\n\tb: T\n}}\n", PRELUDE);
-    for k in 1..=n {
-        path.push_str(&format!("struct S{} {{\n\ta: S{}\n}}\n", k, k - 1));
-    }
-    path.push_str("func f(c: bool) {\n\tlet v0 = S0(a: mk(), b: mk())\n");
-    for k in 1..=n {
-        path.push_str(&format!("\tlet v{} = S{}(a: v{})\n", k, k, k - 1));
-    }
-    let place = format!("v{}{}", n, ".a".repeat(n));
-    path.push_str(&format!(
-        "\tif c {{\n\t\teat({0}.a)\n\t}}\n\teat({0}.b)\n}}\n",
-        place
-    ));
-    // цепочка типов без значений: `match` без ветвей спускается к `Never` циклом, а не
+    // место из n полей строится на месте, а не копией пути на каждом шаге: вчетверо длинный путь
+    // переводится примерно вчетверо дольше, а при копии — в шестнадцать раз (на 8 000 полях шло
+    // 24 с и брало 5 ГБ памяти). Сравнение с коротким путём не зависит от скорости машины.
+    let path = |n: usize| {
+        let mut text = format!("{}struct S0 {{\n\ta: T\n\tb: T\n}}\n", PRELUDE);
+        for k in 1..=n {
+            text.push_str(&format!("struct S{} {{\n\ta: S{}\n}}\n", k, k - 1));
+        }
+        text.push_str("func f(c: bool) {\n\tlet v0 = S0(a: mk(), b: mk())\n");
+        for k in 1..=n {
+            text.push_str(&format!("\tlet v{} = S{}(a: v{})\n", k, k, k - 1));
+        }
+        let place = format!("v{}{}", n, ".a".repeat(n));
+        text.push_str(&format!(
+            "\tif c {{\n\t\teat({0}.a)\n\t}}\n\teat({0}.b)\n}}\n",
+            place
+        ));
+        text
+    };
+    let (short, long) = (lower_time(&path(2000)), lower_time(&path(8000)));
+    assert!(
+        long < short * 8 + std::time::Duration::from_millis(300),
+        "2 000 полей — {:?}, 8 000 — {:?}",
+        short,
+        long
+    );
+    // цепочка записей без значений: `match` без ветвей спускается к `Never` циклом, а не
     // рекурсией, и место строится на месте
     let m = 50_000;
     let mut chain = String::new();
@@ -825,10 +864,33 @@ fn long_paths_are_lowered_in_linear_time() {
         "struct S{} {{\n\tn: Never\n}}\nfunc f(s: S0) -> i64 {{\n\tmatch s {{\n\t}}\n}}\n",
         m
     ));
-    for text in [path, chain] {
-        let t = lower_time(&text);
-        assert!(t.as_secs() < 30, "{:?}", t);
-    }
+    let t = lower_time(&chain);
+    assert!(t.as_secs() < 30, "{:?}", t);
+}
+
+#[test]
+fn closed_scopes_compact_the_journal() {
+    // временные каждой инструкции приходят и уходят в её области: закрытая область оставляет в
+    // журнале держания только то, что изменила, и `break` не перебирает их. Без сжатия перевод
+    // рос бы как число инструкций, умноженное на число `break`: вчетверо больше того и
+    // другого — в шестнадцать раз дольше, а не вчетверо.
+    let program = |n: usize| {
+        let calls: String = (0..n).map(|_| "\t\tsee(mk())\n").collect();
+        let arms: String = (0..n)
+            .map(|k| format!("\t\t\tcase {} {{\n\t\t\t\tbreak\n\t\t\t}}\n", k))
+            .collect();
+        format!(
+            "{}func f(n: i64) {{\n\tloop {{\n{}\t\tmatch n {{\n{}\t\t\telse {{\n\t\t\t\tbreak\n\t\t\t}}\n\t\t}}\n\t}}\n}}\n",
+            PRELUDE, calls, arms
+        )
+    };
+    let (short, long) = (lower_time(&program(4000)), lower_time(&program(16000)));
+    assert!(
+        long < short * 8 + std::time::Duration::from_millis(300),
+        "4 000 — {:?}, 16 000 — {:?}",
+        short,
+        long
+    );
 }
 
 /// Наибольшая вложенность блоков IR в модуле.

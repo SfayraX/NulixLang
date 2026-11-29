@@ -3139,13 +3139,13 @@ impl<'a> FnLower<'a> {
     }
 }
 
-/// Меняет держание по пути из номеров частей; `counts` — сколько частей у каждого уровня пути.
 /// Ушли ли имена областей с номера `depth` из `len` открытых: те, что заведены в них
 /// последними. После `break`, `continue` и `return` их нет, хотя они и не забыты.
 fn gone_from(vars: &[Var], depth: usize, len: usize) -> impl Fn(VarId) -> bool + '_ {
     move |v| matches!(vars[v].at, Some(at) if at.0 >= depth && at.0 < len)
 }
 
+/// Меняет держание по пути из номеров частей; `counts` — сколько частей у каждого уровня пути.
 fn set_in(h: &mut Held, path: &[usize], counts: &[usize], new: Held) {
     let Some((&k, rest)) = path.split_first() else {
         *h = new;
