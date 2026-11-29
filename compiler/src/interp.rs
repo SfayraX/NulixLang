@@ -86,7 +86,7 @@ fn invalid<T>(message: String) -> Result<T, Stop> {
 /// если модуль нельзя исполнять совсем: другая версия IR, имя объявлено дважды.
 pub fn run_tests(m: &Module, limits: Limits) -> Result<Vec<TestResult>, Stop> {
     let m = m.clone();
-    crate::stack::run(move || {
+    crate::stack::run_with(crate::stack::INTERP_STACK_BYTES, move || {
         let prog = Program::new(&m)?;
         let mut results = Vec::new();
         for d in &m.decls {
@@ -108,7 +108,7 @@ pub fn run_tests(m: &Module, limits: Limits) -> Result<Vec<TestResult>, Stop> {
 pub fn call(m: &Module, func: &str, args: Vec<Value>, limits: Limits) -> Result<Value, Stop> {
     let m = m.clone();
     let func = func.to_string();
-    crate::stack::run(move || {
+    crate::stack::run_with(crate::stack::INTERP_STACK_BYTES, move || {
         let prog = Program::new(&m)?;
         let mut machine = Machine::new(&prog, limits);
         machine.call_with_values(&func, args)

@@ -3537,6 +3537,16 @@ const MOVES_REJECTED: &[(&str, u32, &str)] = &[
         "у q перемещены все поля: его наполняют только записью целиком (решение 33)",
     ),
     (
+        "struct Pair {\n\ta: T\n\tb: T\n}\nstruct Box2 {\n\tp: Pair\n\tt: T\n}\nfunc f(c: bool, d: bool) {\n\tvar q = Box2(p: Pair(a: mk(), b: mk()), t: mk())\n\teat(q.p.a)\n\teat(q.p.b)\n\teat(q.t)\n\tif c {\n\t\tif d {\n\t\t\tq = Box2(p: Pair(a: mk(), b: mk()), t: mk())\n\t\t}\n\t}\n\tq.t = mk()\n}\n",
+        19,
+        "у q перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
+        "struct Pair {\n\ta: T\n\tb: T\n}\nfunc f(c: bool) {\n\tvar r = Pair(a: mk(), b: mk())\n\teat(r.a)\n\tif c {\n\t\tr.b = mk()\n\t}\n\teat(r.b)\n\tr.a = mk()\n}\n",
+        12,
+        "у r перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
         "func f() {\n\tlet t = mk()\n\teat(t)\n\tsee(t)\n}\n",
         4,
         "t перемещено в строке 3: перемещённое не читают и не отдают, пока не запишут заново (E0382)",
@@ -4298,8 +4308,9 @@ type Emptied = &'static [(usize, &'static [usize])];
 
 #[test]
 fn loops_name_what_their_body_may_leave_empty() {
-    // Body::loops: места, которые при входе в цикл есть, а в начале прохода могут быть пусты, —
-    // имя и номера полей (spec/core-ir.md, решение 2)
+    // Body::loops: места, которые в начале прохода могут быть пусты, а при входе в цикл есть или
+    // тоже могут быть пусты, но тело их касается, — имя и номера полей (spec/core-ir.md,
+    // решение 2)
     let cases: &[(&str, Emptied)] = &[
         // наполнено к следующему проходу на каждом пути
         (
@@ -4316,14 +4327,16 @@ fn loops_name_what_their_body_may_leave_empty() {
             "func f(c: bool) {\n\tvar s = mk_s()\n\tloop {\n\t\ts.a = mk()\n\t\teat(s.a)\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
             &[(1, &[0])],
         ),
-        // пусто уже при входе — не названо, и тогда, когда тело забирает его снова
+        // пусто уже при входе: не названо, если тело его не касается
         (
             "func f(c: bool) {\n\tvar t = mk()\n\teat(t)\n\tloop {\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
             &[],
         ),
+        // и названо, если тело его пишет и забирает: перевод может держать его на входе, когда
+        // знает больше проверки владения (решение 5 spec/core-ir.md)
         (
             "func f(c: bool) {\n\tvar t = mk()\n\teat(t)\n\tloop {\n\t\tt = mk()\n\t\teat(t)\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
-            &[],
+            &[(1, &[])],
         ),
     ];
     for (body, want) in cases {

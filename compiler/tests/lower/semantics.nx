@@ -602,3 +602,257 @@ test "альтернативы с представлениями — по коп
 	assert views(Pick.L(Box(v: 3))) == 3 and views(Pick.R(Box(v: 4))) == 4
 	assert views(Pick.R(Box(v: 0))) == 0 and views(Pick.N) == 0
 }
+
+// Вложенный match с условиями по тому же месту: альтернатива с другим вариантом не подойдёт
+// никогда, пока у внешней ветви есть представления, и её не проверяют (решение 5 `core-ir.md`).
+func inner_guard(p: Pack) -> i64 {
+	match p {
+		case One(b) {
+			match p {
+				case Empty if size(b) > 0 { size(b) + 1000 }
+				case One(c) if size(c) > 100 { 1 }
+				else { size(b) }
+			}
+		}
+		else { -1 }
+	}
+}
+
+test "вложенный match с условиями по тому же месту" {
+	assert inner_guard(Pack.One(Box(v: 5))) == 5
+	assert inner_guard(Pack.One(Box(v: 500))) == 1
+	assert inner_guard(Pack.Empty) == -1
+}
+
+// То же, когда внешняя альтернатива проверяет несколько мест подряд: вариант, проверенный
+// подряд, тоже известен вложенному match.
+func inner2(t: (Pack, i64)) -> i64 {
+	match t {
+		case (One(b), 1) {
+			match t {
+				case (Empty, _) if size(b) > 0 { 1000 }
+				case (One(c), _) if size(c) > 100 { 1 }
+				else { size(b) }
+			}
+		}
+		else { -1 }
+	}
+}
+
+test "вложенный match после проверок подряд" {
+	assert inner2((Pack.One(Box(v: 5)), 1)) == 5
+	assert inner2((Pack.One(Box(v: 500)), 1)) == 1
+	assert inner2((Pack.One(Box(v: 5)), 2)) == -1
+}
+
+// Временная непростого типа в условии while уничтожается и на выходе по ложному условию.
+func positive(b: Box, n: i64) -> bool {
+	b.v + n > 0
+}
+
+func count_down(n: i64) -> i64 {
+	var k = n
+	var steps = 0
+	while positive(Box(v: 0), k) {
+		k -= 1
+		steps += 1
+	}
+	steps
+}
+
+test "условие while с временной непростого типа" {
+	assert count_down(3) == 3 and count_down(-1) == 0
+}
+
+// Значение, которое return забирает целиком на одном пути, на других путях уничтожается
+// (находка ревью части 5): области общие для всех путей, а держание у каждого своё.
+enum AB {
+	A
+	B
+}
+
+func give_back(c: bool) -> Box {
+	let t = Box(v: 1)
+	if c {
+		return t
+	}
+	Box(v: 2)
+}
+
+func give_take(take t: Box, c: bool) -> Box {
+	if c {
+		return t
+	}
+	Box(v: 3)
+}
+
+func give_match(e: AB) -> Box {
+	let t = Box(v: 4)
+	match e {
+		case A {
+			return t
+		}
+		case B { }
+	}
+	Box(v: 5)
+}
+
+func give_loop(n: i64) -> Box {
+	let t = Box(v: 6)
+	var i = 0
+	while i < n {
+		i += 1
+		if i == 2 {
+			return t
+		}
+	}
+	Box(v: 7)
+}
+
+test "return забирает значение только на своём пути" {
+	assert size(give_back(true)) == 1 and size(give_back(false)) == 2
+	assert size(give_take(Box(v: 9), true)) == 9 and size(give_take(Box(v: 9), false)) == 3
+	assert size(give_match(AB.A)) == 4 and size(give_match(AB.B)) == 5
+	assert size(give_loop(5)) == 6 and size(give_loop(1)) == 7
+}
+
+// Ветвь, которую перевод заменяет аварией (решение 5), для проверки владения достижима: место,
+// которое она забирает, цикл после неё уничтожает до себя, если перевод его держит
+// (находка ревью части 5).
+enum Two {
+	A(Box)
+	B(Box)
+}
+
+func before_loop(e: Two, c: bool) -> i64 {
+	var x = Box(v: 1)
+	var n = 0
+	match e {
+		case A(a) {
+			match e {
+				case B(_) {
+					n = give(x)
+				}
+				else { }
+			}
+			var i = 0
+			while i < 2 {
+				i += 1
+				x = Box(v: 10)
+				if c {
+					n += give(x)
+				}
+			}
+		}
+		else { }
+	}
+	n
+}
+
+func before_loop_guard(e: Two, c: bool) -> i64 {
+	var x = Box(v: 1)
+	var n = 0
+	match e {
+		case A(a) {
+			match e {
+				case B(_) if c {
+					n = give(x)
+				}
+				else { }
+			}
+			var i = 0
+			while i < 2 {
+				i += 1
+				x = Box(v: 10)
+				if c {
+					n += give(x)
+				}
+			}
+		}
+		else { }
+	}
+	n
+}
+
+test "место, забранное недостижимой ветвью, и цикл после неё" {
+	assert before_loop(Two.A(Box(v: 0)), true) == 20
+	assert before_loop(Two.A(Box(v: 0)), false) == 0
+	assert before_loop(Two.B(Box(v: 0)), true) == 0
+	assert before_loop_guard(Two.A(Box(v: 0)), true) == 20
+	assert before_loop_guard(Two.A(Box(v: 0)), false) == 0
+}
+
+// поле забрано до if, а в ветви записано заново, другое забрано и записано тоже: переменная
+// меняется в ветви не раз, и после слияния держится то, что на обоих путях
+struct Duo {
+	a: Box
+	b: Box
+}
+
+func refill_both(c: bool) -> i64 {
+	var d = Duo(a: Box(v: 1), b: Box(v: 2))
+	var n = give(d.a)
+	if c {
+		d.a = Box(v: 3)
+		n += give(d.b)
+		d.b = Box(v: 4)
+	}
+	n + give(d.b)
+}
+
+test "переменная меняется в ветви не раз" {
+	assert refill_both(true) == 7
+	assert refill_both(false) == 3
+}
+
+// второе поле забрано на одном пути: другой путь уничтожает его до слияния, а первое держится
+func later_part(c: bool) -> i64 {
+	let d = Duo(a: Box(v: 1), b: Box(v: 2))
+	var n = 0
+	if c {
+		n = give(d.b)
+	}
+	n + give(d.a)
+}
+
+test "второе поле забрано на одном пути" {
+	assert later_part(true) == 3
+	assert later_part(false) == 1
+}
+
+// у каждого варианта нет значений, и путь к Never идёт через запись: switch по варианту стоит
+// на самом сравниваемом, а не на части, к которой спускались
+struct Hole {
+	n: Never
+}
+
+enum Wrapped {
+	W(Hole)
+	V(a: i64, h: Hole)
+}
+
+func no_wrapped(w: Wrapped) -> i64 {
+	match w {
+	}
+}
+
+// то же перед break внутри блока: блок ещё открыт, и в журнале у переменной несколько изменений
+func refill_and_leave(c: bool) -> i64 {
+	var d = Duo(a: Box(v: 1), b: Box(v: 2))
+	var n = give(d.a)
+	loop {
+		if c {
+			d.a = Box(v: 3)
+			n += give(d.b)
+			d.b = Box(v: 4)
+			break
+		}
+		break
+	}
+	n + give(d.b)
+}
+
+test "переменная меняется не раз перед break" {
+	assert refill_and_leave(true) == 7
+	assert refill_and_leave(false) == 3
+}

@@ -151,9 +151,139 @@ struct Var {
     at: Option<(usize, u64)>,
 }
 
-/// Что держат переменные: только те, где что-то есть. Снимок и слияние стоят столько, сколько
-/// переменных держат значение, а не сколько их заведено.
+/// Что держат переменные: только те, где что-то есть.
 type HeldMap = BTreeMap<VarId, Held>;
+
+/// Изменённые переменные и что они держат теперь, по возрастанию номеров; `None` — ничего.
+type Changes = Vec<(VarId, Option<Held>)>;
+
+/// Что держат переменные, с журналом изменений. Снимок ветви стоит столько, сколько в ней
+/// изменилось, возврат к началу ветвления — откат журнала, а слияние смотрит только на
+/// изменённое: ветвление не перебирает всё, что держится (раздел 6 `core-ir.md`).
+#[derive(Debug, Default)]
+struct Holding {
+    map: HeldMap,
+    /// Прежнее значение у каждого изменения, по порядку.
+    log: Vec<(VarId, Option<Held>)>,
+    /// Положения журнала, к которым ещё вернутся или от которых считают изменения: начала
+    /// ветвлений и циклов. Выше верхнего журнал можно сжимать.
+    pins: Vec<usize>,
+    /// Пометки переменных при просмотре журнала: номер просмотра, в котором переменная уже
+    /// встретилась.
+    seen: Vec<u32>,
+    pass: u32,
+}
+
+impl Holding {
+    fn get(&self, v: &VarId) -> Option<&Held> {
+        self.map.get(v)
+    }
+
+    fn map(&self) -> &HeldMap {
+        &self.map
+    }
+
+    fn insert(&mut self, v: VarId, h: Held) {
+        self.set(v, Some(h));
+    }
+
+    fn remove(&mut self, v: &VarId) {
+        self.set(*v, None);
+    }
+
+    fn set(&mut self, v: VarId, h: Option<Held>) {
+        if self.map.get(&v) == h.as_ref() {
+            return;
+        }
+        let old = match h {
+            Some(h) => self.map.insert(v, h),
+            None => self.map.remove(&v),
+        };
+        self.log.push((v, old));
+    }
+
+    /// Положение журнала сейчас.
+    fn at(&self) -> usize {
+        self.log.len()
+    }
+
+    /// Положение журнала, к которому вернутся: до `unpin` журнал ниже него не сжимается.
+    fn pin(&mut self) -> usize {
+        let at = self.log.len();
+        self.pins.push(at);
+        at
+    }
+
+    fn unpin(&mut self, at: usize) {
+        if let Some(k) = self.pins.iter().rposition(|&p| p == at) {
+            self.pins.truncate(k);
+        }
+    }
+
+    /// Сжимает журнал с положения `from`, но не ниже закреплённого: остаётся по одному
+    /// изменению у каждой переменной, чьё значение теперь не то, что было там. Возврат к `from`
+    /// и раньше не меняется, а положений между ним и концом никто не ждёт.
+    fn compact(&mut self, from: usize) {
+        let from = from.max(self.pins.last().copied().unwrap_or(0));
+        if from + 1 >= self.log.len() {
+            return;
+        }
+        let tail = self.log.split_off(from);
+        // первое изменение переменной хранит её значение в `from`
+        let mut first: BTreeMap<VarId, Option<Held>> = BTreeMap::new();
+        for (v, old) in tail {
+            first.entry(v).or_insert(old);
+        }
+        for (v, old) in first {
+            if self.map.get(&v) != old.as_ref() {
+                self.log.push((v, old));
+            }
+        }
+    }
+
+    fn undo(&mut self, at: usize) {
+        while self.log.len() > at {
+            let Some((v, old)) = self.log.pop() else {
+                break;
+            };
+            match old {
+                Some(h) => {
+                    self.map.insert(v, h);
+                }
+                None => {
+                    self.map.remove(&v);
+                }
+            }
+        }
+    }
+
+    /// Что держится теперь не так, как в положении `at`, и что держится там теперь; у
+    /// переменных, для которых `gone` верно, теперь ничего. Просмотр линеен по журналу с `at`.
+    fn changes(&mut self, at: usize, gone: impl Fn(VarId) -> bool) -> Changes {
+        self.pass = self.pass.wrapping_add(1);
+        if self.pass == 0 {
+            self.seen.iter_mut().for_each(|p| *p = 0);
+            self.pass = 1;
+        }
+        let mut out = Vec::new();
+        for (v, old) in self.log.get(at..).unwrap_or_default() {
+            if self.seen.len() <= *v {
+                self.seen.resize(*v + 1, 0);
+            }
+            if self.seen[*v] == self.pass {
+                continue;
+            }
+            self.seen[*v] = self.pass;
+            // первое изменение переменной после `at` хранит её значение в `at`
+            let now = if gone(*v) { None } else { self.map.get(v) };
+            if now != old.as_ref() {
+                out.push((*v, now.cloned()));
+            }
+        }
+        out.sort_unstable_by_key(|e| e.0);
+        out
+    }
+}
 
 /// Шаг пути внутри переменной: сегменты IR и номер части — у поля записи и элемента кортежа. У
 /// значения варианта и элемента массива номера нет: они внутри значения, которое держится
@@ -202,10 +332,27 @@ enum Val {
     Array(Vec<Opnd>),
 }
 
-/// Снимок: что держит каждая переменная и достижима ли точка.
+/// Начало ветвления: положение журнала держания и достижима ли точка.
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    at: usize,
+    live: bool,
+}
+
+impl Mark {
+    /// Ветвь, которая ничего не меняет.
+    fn same(&self) -> Snap {
+        Snap {
+            changes: Vec::new(),
+            live: self.live,
+        }
+    }
+}
+
+/// Конец ветви: что изменилось в держании с начала ветвления и достижима ли точка.
 #[derive(Debug, Clone)]
 struct Snap {
-    held: HeldMap,
+    changes: Changes,
     live: bool,
 }
 
@@ -223,8 +370,10 @@ struct LoopFrame {
     depth: usize,
     /// Что держится в начале прохода; у блока, которым служит `match`, прохода нет.
     head: Option<HeldMap>,
-    /// Что держится у каждого `break`, в порядке записи.
-    breaks: Vec<HeldMap>,
+    /// Положение журнала держания в начале прохода, у блока — у входа в него.
+    at: usize,
+    /// Что изменилось с `at` у каждого `break`, в порядке записи.
+    breaks: Vec<Changes>,
     id: Option<LoopId>,
 }
 
@@ -276,7 +425,7 @@ struct FnLower<'a> {
     body: &'a Body,
     never: bool,
     vars: Vec<Var>,
-    held: HeldMap,
+    held: Holding,
     bind: Vec<Bind>,
     /// Переменная IR локального имени, если она уже заведена: одна на имя.
     lvar: Vec<Option<VarId>>,
@@ -290,6 +439,9 @@ struct FnLower<'a> {
     /// временную, чтобы порядок вычисления остался как в исходнике.
     frames: Vec<Frame>,
     scopes: Vec<Vec<VarId>>,
+    /// Положение журнала держания у открытия каждой области: при закрытии журнал с него
+    /// сжимается.
+    scope_at: Vec<usize>,
     /// Сколько раз переменные попадали в области: порядок для `Var::at`.
     entered: u64,
     loops: Vec<LoopFrame>,
@@ -304,7 +456,7 @@ impl<'a> FnLower<'a> {
             body,
             never: false,
             vars: Vec::new(),
-            held: HeldMap::new(),
+            held: Holding::default(),
             bind: vec![Bind::None; body.locals.len()],
             lvar: vec![None; body.locals.len()],
             names: Vec::new(),
@@ -314,6 +466,7 @@ impl<'a> FnLower<'a> {
             blocks: Vec::new(),
             frames: Vec::new(),
             scopes: Vec::new(),
+            scope_at: Vec::new(),
             entered: 0,
             loops: Vec::new(),
             facts: Vec::new(),
@@ -366,7 +519,7 @@ impl<'a> FnLower<'a> {
     // ───────── объявления ─────────
 
     fn func(&mut self, f: &Func) -> R<ir::Func> {
-        self.scopes.push(Vec::new());
+        self.push_scope();
         let mut params = Vec::new();
         for (k, param) in f.params.iter().enumerate() {
             let v = self.local_var(k);
@@ -397,7 +550,7 @@ impl<'a> FnLower<'a> {
     }
 
     fn test(&mut self, t: &Test) -> R<ir::Test> {
-        self.scopes.push(Vec::new());
+        self.push_scope();
         self.blocks.push(Vec::new());
         self.body_block(true)?;
         let body = self.blocks.pop().unwrap_or_default();
@@ -411,7 +564,7 @@ impl<'a> FnLower<'a> {
     /// результатом `()` — возврат: всё, что держится, уничтожается.
     fn body_block(&mut self, unit: bool) -> R<()> {
         let b = &self.body.block;
-        self.scopes.push(Vec::new());
+        self.push_scope();
         for s in &b.stmts {
             if !self.live {
                 break;
@@ -431,6 +584,7 @@ impl<'a> FnLower<'a> {
             self.leave_scopes(0);
         }
         self.scopes.clear();
+        self.scope_at.clear();
         Ok(())
     }
 
@@ -508,7 +662,13 @@ impl<'a> FnLower<'a> {
 
     /// Часть записи или кортежа по номеру.
     fn child(&self, pl: &PlaceRef, k: usize) -> R<PlaceRef> {
-        let (seg, ty) = match &pl.ty {
+        let (step, ty) = self.child_step(&pl.ty, k)?;
+        Ok(self.step(pl, step, ty))
+    }
+
+    /// Шаг к части `k` записи или кортежа типа `ty` и тип части.
+    fn child_step(&self, ty: &Type, k: usize) -> R<(PStep, Type)> {
+        let (seg, ty) = match ty {
             Type::Named(id) => match &self.p.types[*id].kind {
                 TypeKind::Struct(fields) => match fields.get(k) {
                     Some(f) => (ir::Seg::Field(f.name.clone()), f.ty.clone()),
@@ -523,8 +683,7 @@ impl<'a> FnLower<'a> {
             _ => return bug("часть не у записи и не у кортежа"),
         };
         // номер части после шага варианта или элемента не читается: `tracked` там кончается
-        Ok(self.step(
-            pl,
+        Ok((
             PStep {
                 segs: vec![seg],
                 child: Some(k),
@@ -532,6 +691,22 @@ impl<'a> FnLower<'a> {
             },
             ty,
         ))
+    }
+
+    /// Шаг к части `k` на месте: путь не копируется, и место из n шагов строится за O(n).
+    fn push_child(&self, pl: &mut PlaceRef, k: usize) -> R<()> {
+        let (step, ty) = self.child_step(&pl.ty, k)?;
+        pl.steps.push(step);
+        pl.ty = ty;
+        Ok(())
+    }
+
+    /// Шаг к элементу на месте.
+    fn push_elem(&self, pl: &mut PlaceRef, index: ir::Index) -> R<()> {
+        let (step, ty) = self.elem_step(&pl.ty, index)?;
+        pl.steps.push(step);
+        pl.ty = ty;
+        Ok(())
     }
 
     /// Место на шаг глубже. Тип места выше не копируется: у кортежа на много частей он велик.
@@ -548,7 +723,13 @@ impl<'a> FnLower<'a> {
 
     /// Значение варианта `k` с номером части `j`: безымянное значение или поле.
     fn variant_part(&self, pl: &PlaceRef, k: usize, j: usize) -> R<PlaceRef> {
-        let Type::Named(id) = &pl.ty else {
+        let (step, ty) = self.variant_step(&pl.ty, k, j)?;
+        Ok(self.step(pl, step, ty))
+    }
+
+    /// Шаг к части `j` значения варианта `k` перечисления типа `ty` и тип части.
+    fn variant_step(&self, ty: &Type, k: usize, j: usize) -> R<(PStep, Type)> {
+        let Type::Named(id) = ty else {
             return bug("вариант не у перечисления");
         };
         let TypeKind::Enum(variants) = &self.p.types[*id].kind else {
@@ -565,8 +746,7 @@ impl<'a> FnLower<'a> {
             },
             _ => return bug("у варианта нет такой части"),
         };
-        Ok(self.step(
-            pl,
+        Ok((
             PStep {
                 segs: vec![ir::Seg::Field(v.name.clone()), seg],
                 child: None,
@@ -576,16 +756,16 @@ impl<'a> FnLower<'a> {
         ))
     }
 
-    fn elem(&self, pl: &PlaceRef, index: ir::Index) -> R<PlaceRef> {
-        let Type::Array(item, n) = &pl.ty else {
+    /// Шаг к элементу массива типа `ty` и тип элемента.
+    fn elem_step(&self, ty: &Type, index: ir::Index) -> R<(PStep, Type)> {
+        let Type::Array(item, n) = ty else {
             return bug("элемент не у массива");
         };
         let check = match &index {
             ir::Index::Lit(k) => *k >= *n,
             ir::Index::Var(_) => true,
         };
-        Ok(self.step(
-            pl,
+        Ok((
             PStep {
                 segs: vec![ir::Seg::Elem(index)],
                 child: None,
@@ -614,13 +794,13 @@ impl<'a> FnLower<'a> {
             _ => return bug("имя без переменной"),
         };
         for step in &place.path {
-            pl = match step {
-                Step::Field(k) => self.child(&pl, *k)?,
+            match step {
+                Step::Field(k) => self.push_child(&mut pl, *k)?,
                 Step::Elem(e) => {
                     let index = self.index(e)?;
-                    self.elem(&pl, index)?
+                    self.push_elem(&mut pl, index)?
                 }
-            };
+            }
         }
         Ok(pl)
     }
@@ -717,7 +897,7 @@ impl<'a> FnLower<'a> {
                 None => break,
             };
         }
-        let mut h = self.held.remove(&pl.base).unwrap_or(Held::Empty);
+        let mut h = self.held.get(&pl.base).cloned().unwrap_or(Held::Empty);
         set_in(&mut h, &path, &counts, new);
         self.put(pl.base, h);
     }
@@ -741,47 +921,75 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    fn snap(&self) -> Snap {
-        Snap {
-            held: self.held.clone(),
+    /// Начало ветвления; его закрывает `join`.
+    fn mark(&mut self) -> Mark {
+        Mark {
+            at: self.held.pin(),
             live: self.live,
         }
     }
 
-    fn restore(&mut self, s: &Snap) {
-        self.held = s.held.clone();
-        self.live = s.live;
-    }
-
-    fn set_state(&mut self, held: &HeldMap) {
-        self.held = held.clone();
-    }
-
-    /// Что держится на всех путях. После слияния держится ровно записанное: запись без
-    /// названных частей — пустое место.
-    fn meet(&self, states: &[&HeldMap]) -> HeldMap {
-        let mut out = HeldMap::new();
-        let Some((first, rest)) = states.split_first() else {
-            return out;
+    /// Конец ветви, начатой в `m`. Что держит недостижимая точка, слиянию не нужно.
+    fn snap(&mut self, m: &Mark) -> Snap {
+        let changes = if self.live {
+            self.held.changes(m.at, |_| false)
+        } else {
+            Vec::new()
         };
-        for (&v, h) in first.iter() {
+        Snap {
+            changes,
+            live: self.live,
+        }
+    }
+
+    /// Назад к началу ветвления.
+    fn restore(&mut self, m: &Mark) {
+        self.held.undo(m.at);
+        self.live = m.live;
+    }
+
+    /// Что держится на всех путях, там, где это не то, что держится сейчас; путь задан тем, что
+    /// в нём изменилось с этого состояния. После слияния держится ровно записанное: запись без
+    /// названных частей — пустое место.
+    fn meet(&self, paths: &[&[(VarId, Option<Held>)]]) -> Changes {
+        let mut all: Vec<(VarId, Option<&Held>)> = paths
+            .iter()
+            .flat_map(|c| c.iter().map(|(v, h)| (*v, h.as_ref())))
+            .collect();
+        // устойчиво: внутри переменной — в порядке путей
+        all.sort_by_key(|e| e.0);
+        let mut out = Vec::new();
+        for group in all.chunk_by(|a, b| a.0 == b.0) {
+            let v = group[0].0;
             let ty = &self.vars[v].ty;
-            let mut acc = h.clone();
-            for s in rest {
-                acc = match s.get(&v) {
-                    Some(g) => self.meet_held(&acc, g, ty),
-                    None => Held::Empty,
-                };
+            let now = self.held.get(&v);
+            // пути, где переменная не менялась, держат то же, что сейчас
+            let same = (group.len() < paths.len()).then_some(now);
+            let mut values = group.iter().map(|e| e.1).chain(same);
+            let mut acc = values.next().flatten().cloned().unwrap_or(Held::Empty);
+            for h in values {
                 if acc == Held::Empty {
                     break;
                 }
+                acc = match h {
+                    Some(g) => self.meet_held(&acc, g, ty),
+                    None => Held::Empty,
+                };
             }
             let acc = self.after_merge(acc, ty);
-            if acc != Held::Empty {
-                out.insert(v, acc);
+            let acc = (acc != Held::Empty).then_some(acc);
+            if acc.as_ref() != now {
+                out.push((v, acc));
             }
         }
         out
+    }
+
+    /// Записывает итог слияния.
+    fn apply(&mut self, merged: Changes) {
+        for (v, h) in merged {
+            self.held.set(v, h);
+        }
     }
 
     fn meet_held(&self, a: &Held, b: &Held, ty: &Type) -> Held {
@@ -828,20 +1036,101 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    /// Места, которые держатся здесь, а в `keep` — нет: их уничтожают до перехода.
-    fn surplus(&self, have: &HeldMap, keep: &HeldMap) -> Vec<PlaceRef> {
+    /// Места, которые держит путь, а итог слияния — нет: их уничтожают в конце пути. Путь и
+    /// итог заданы тем, что в них не так, как держится сейчас, а `common` — лишнее у того, что
+    /// путь не менял. Порядок — по номерам переменных.
+    fn surplus(
+        &self,
+        path: &[(VarId, Option<Held>)],
+        merged: &[(VarId, Option<Held>)],
+        common: &[(VarId, Vec<PlaceRef>)],
+    ) -> Vec<PlaceRef> {
+        let empty = Held::Empty;
         let mut out = Vec::new();
-        for (&v, h) in have {
-            if !self.vars[v].owned {
+        let (mut i, mut j) = (0, 0);
+        loop {
+            let a = path.get(i).map(|e| e.0);
+            let b = common.get(j).map(|e| e.0);
+            let changed = match (a, b) {
+                (None, None) => break,
+                (Some(x), Some(y)) => x <= y,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+            };
+            if !changed {
+                out.extend(common[j].1.iter().cloned());
+                j += 1;
                 continue;
             }
-            let g = keep.get(&v).cloned().unwrap_or(Held::Empty);
-            self.surplus_in(h, &g, &self.var_place(v), &mut out);
+            let (v, h) = &path[i];
+            i += 1;
+            if b == Some(*v) {
+                j += 1;
+            }
+            if !self.vars[*v].owned {
+                continue;
+            }
+            let keep = match merged.binary_search_by_key(v, |e| e.0) {
+                Ok(k) => merged[k].1.as_ref(),
+                Err(_) => self.held.get(v),
+            };
+            self.surplus_in(
+                h.as_ref().unwrap_or(&empty),
+                keep.unwrap_or(&empty),
+                &mut self.var_place(*v),
+                &mut out,
+            );
         }
         out
     }
 
-    fn surplus_in(&self, have: &Held, keep: &Held, pl: &PlaceRef, out: &mut Vec<PlaceRef>) {
+    /// Лишнее у переменных, чьё держание слияние меняет, на путях, которые их не меняли: то,
+    /// что держится сейчас, а после слияния — нет.
+    fn common_surplus(&self, merged: &[(VarId, Option<Held>)]) -> Vec<(VarId, Vec<PlaceRef>)> {
+        let empty = Held::Empty;
+        let mut out = Vec::new();
+        for (v, m) in merged {
+            let Some(now) = self.held.get(v) else {
+                continue;
+            };
+            if !self.vars[*v].owned {
+                continue;
+            }
+            let mut pls = Vec::new();
+            self.surplus_in(
+                now,
+                m.as_ref().unwrap_or(&empty),
+                &mut self.var_place(*v),
+                &mut pls,
+            );
+            if !pls.is_empty() {
+                out.push((*v, pls));
+            }
+        }
+        out
+    }
+
+    /// Места, которые держатся сейчас, а в `head` — нет; изменилось только то, что изменено с
+    /// положения журнала `at`, где держалось `head`. Имена областей с номера `depth` уже ушли.
+    fn surplus_since(&mut self, at: usize, depth: usize, head: &HeldMap) -> Vec<PlaceRef> {
+        let empty = Held::Empty;
+        let mut out = Vec::new();
+        let gone = gone_from(&self.vars, depth, self.scopes.len());
+        for (v, h) in self.held.changes(at, gone) {
+            let Some(h) = h else {
+                continue;
+            };
+            if !self.vars[v].owned {
+                continue;
+            }
+            let keep = head.get(&v).unwrap_or(&empty);
+            self.surplus_in(&h, keep, &mut self.var_place(v), &mut out);
+        }
+        out
+    }
+
+    /// Обход частей идёт по одному месту: шаг добавляется перед частью и снимается после неё.
+    fn surplus_in(&self, have: &Held, keep: &Held, pl: &mut PlaceRef, out: &mut Vec<PlaceRef>) {
         match (have, keep) {
             (_, Held::Full) | (Held::Empty, _) => {}
             (h, Held::Empty) => {
@@ -851,13 +1140,19 @@ impl<'a> FnLower<'a> {
             }
             (h, Held::Parts(ks)) => {
                 for (j, kj) in ks.iter().enumerate() {
+                    let full = Held::Full;
+                    let empty = Held::Empty;
                     let hj = match h {
-                        Held::Full => Held::Full,
-                        Held::Parts(hs) => hs.get(j).cloned().unwrap_or(Held::Empty),
-                        Held::Empty => Held::Empty,
+                        Held::Full => &full,
+                        Held::Parts(hs) => hs.get(j).unwrap_or(&empty),
+                        Held::Empty => &empty,
                     };
-                    if let Ok(c) = self.child(pl, j) {
-                        self.surplus_in(&hj, kj, &c, out);
+                    if let Ok((step, ty)) = self.child_step(&pl.ty, j) {
+                        let up = std::mem::replace(&mut pl.ty, ty);
+                        pl.steps.push(step);
+                        self.surplus_in(hj, kj, pl, out);
+                        pl.steps.pop();
+                        pl.ty = up;
                     }
                 }
             }
@@ -869,20 +1164,25 @@ impl<'a> FnLower<'a> {
         let mut out = Vec::new();
         for (&v, h) in held {
             if self.vars[v].owned {
-                self.list(h, &self.var_place(v), &mut out);
+                self.list(h, &mut self.var_place(v), &mut out);
             }
         }
         ir::State { held: out }
     }
 
-    fn list(&self, h: &Held, pl: &PlaceRef, out: &mut Vec<ir::Place>) {
+    /// Обход частей идёт по одному месту: шаг добавляется перед частью и снимается после неё.
+    fn list(&self, h: &Held, pl: &mut PlaceRef, out: &mut Vec<ir::Place>) {
         match h {
             Held::Empty => {}
             Held::Full => out.push(self.ir_place(pl)),
             Held::Parts(cs) => {
                 for (j, c) in cs.iter().enumerate() {
-                    if let Ok(child) = self.child(pl, j) {
-                        self.list(c, &child, out);
+                    if let Ok((step, ty)) = self.child_step(&pl.ty, j) {
+                        let up = std::mem::replace(&mut pl.ty, ty);
+                        pl.steps.push(step);
+                        self.list(c, pl, out);
+                        pl.steps.pop();
+                        pl.ty = up;
                     }
                 }
             }
@@ -1085,66 +1385,88 @@ impl<'a> FnLower<'a> {
         for &v in &vars {
             self.held.remove(&v);
         }
+        // временные и имена области пришли и ушли: в журнале остаётся то, что она изменила
+        if let Some(at) = self.scope_at.pop() {
+            self.held.compact(at);
+        }
     }
 
-    /// Переносит переменную из областей от `depth` в область `depth - 1`, если она есть.
-    fn reattach(&mut self, v: VarId, depth: usize) {
-        if let Some((k, _)) = self.vars[v].at {
-            if k >= depth {
-                if let Some(scope) = self.scopes.get_mut(k) {
-                    scope.retain(|&x| x != v);
-                }
-                self.vars[v].at = None;
-            }
-        }
-        if let Some(k) = depth.checked_sub(1) {
-            self.enter(v, k);
-        }
+    fn push_scope(&mut self) {
+        self.scopes.push(Vec::new());
+        self.scope_at.push(self.held.at());
     }
 
     /// Уходит из областей от `depth` и глубже — `break`, `continue`, `return`: непростое, что в
-    /// них держится, уничтожается, остальное забывается. Сами области закроются, когда перевод
-    /// дойдёт до их конца; путь к тому времени уже недостижим.
+    /// них держится, уничтожается. Простое не забывается: путь здесь кончается, а `break`
+    /// записывает имена этих областей ушедшими (`gone_from`). Сами области закроются, когда
+    /// перевод дойдёт до их конца.
     fn leave_scopes(&mut self, depth: usize) {
-        // в порядке, обратном объявлению: области изнутри наружу, в области — с конца
-        let mut vars: Vec<((usize, u64), VarId)> = self
-            .held
-            .keys()
-            .filter_map(|&v| match self.vars[v].at {
-                Some(at) if at.0 >= depth && at.0 < self.scopes.len() => Some((at, v)),
-                _ => None,
-            })
-            .collect();
-        vars.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
-        for &(_, v) in &vars {
-            let pl = self.var_place(v);
-            if self.vars[v].owned && self.owns(&self.get(v), &pl.ty) {
-                self.drop_place(&pl);
+        // уходит то, что держится и заведено в покидаемых областях; просматривается меньшее из
+        // двух — имена этих областей или всё, что держится
+        let len = self.scopes.len();
+        let named: usize = self.scopes.iter().skip(depth).map(Vec::len).sum();
+        let pick = |v: VarId, h: Option<&Held>| match (self.vars[v].at, h) {
+            (Some(at), Some(h)) if at.0 >= depth && at.0 < len => {
+                let var = &self.vars[v];
+                (var.owned && self.owns(h, &var.ty)).then_some((at, v))
             }
-        }
-        for &(_, v) in &vars {
-            self.held.remove(&v);
-        }
-    }
-
-    /// Уничтожает то, что держится сейчас, а в `keep` — нет.
-    fn drop_to(&mut self, keep: &HeldMap) {
-        let have = self.held.clone();
-        for pl in self.surplus(&have, keep) {
+            _ => None,
+        };
+        let mut drops: Vec<((usize, u64), VarId)> = if named < self.held.map().len() {
+            self.scopes
+                .iter()
+                .skip(depth)
+                .flatten()
+                .filter_map(|&v| pick(v, self.held.get(&v)))
+                .collect()
+        } else {
+            self.held
+                .map()
+                .iter()
+                .filter_map(|(&v, h)| pick(v, Some(h)))
+                .collect()
+        };
+        // в порядке, обратном объявлению: области изнутри наружу, в области — с конца; имя,
+        // заведённое в область не раз, уходит один раз
+        drops.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
+        drops.dedup();
+        for (_, v) in drops {
+            let pl = self.var_place(v);
             self.drop_place(&pl);
         }
     }
 
-    /// Слияние ветвей: у каждой достижимой — уничтожение того, чего нет на остальных; итог —
-    /// блоки и состояние после слияния, если оно достижимо.
+    /// Уничтожает то, что держится сейчас, а в начале прохода цикла с кадром `k` — нет.
+    fn drop_to_head(&mut self, k: usize) {
+        let Some(f) = self.loops.get_mut(k) else {
+            return;
+        };
+        let (at, depth) = (f.at, f.depth);
+        let Some(head) = f.head.take() else {
+            return;
+        };
+        let pls = self.surplus_since(at, depth, &head);
+        if let Some(f) = self.loops.get_mut(k) {
+            f.head = Some(head);
+        }
+        for pl in pls {
+            self.drop_place(&pl);
+        }
+    }
+
+    /// Слияние ветвей, начатых в `entry`: у каждой достижимой — уничтожение того, чего нет на
+    /// остальных; итог — блоки и состояние после слияния, если оно достижимо.
     fn join(
         &mut self,
+        entry: &Mark,
         branches: Vec<(Vec<ir::Stmt>, Snap)>,
     ) -> (Vec<Vec<ir::Stmt>>, Option<ir::State>) {
-        let live: Vec<&HeldMap> = branches
+        self.restore(entry);
+        self.held.unpin(entry.at);
+        let live: Vec<&[(VarId, Option<Held>)]> = branches
             .iter()
             .filter(|b| b.1.live)
-            .map(|b| &b.1.held)
+            .map(|b| b.1.changes.as_slice())
             .collect();
         if live.is_empty() {
             self.live = false;
@@ -1152,27 +1474,26 @@ impl<'a> FnLower<'a> {
             return (blocks, None);
         }
         let merged = self.meet(&live);
+        let common = self.common_surplus(&merged);
         let mut blocks = Vec::new();
-        for (block, snap) in branches {
+        for (mut block, snap) in branches {
             if snap.live {
-                self.restore(&snap);
-                self.blocks.push(block);
-                self.drop_to(&merged);
-                blocks.push(self.blocks.pop().unwrap_or_default());
-            } else {
-                blocks.push(block);
+                for pl in self.surplus(&snap.changes, &merged, &common) {
+                    block.push(ir::Stmt::Drop(self.ir_place(&pl)));
+                }
             }
+            blocks.push(block);
         }
-        self.set_state(&merged);
+        self.apply(merged);
         self.live = true;
-        let state = self.state(&merged);
+        let state = self.state(self.held.map());
         (blocks, Some(state))
     }
 
     // ───────── блоки и инструкции ─────────
 
     fn block(&mut self, b: &Block, dest: Option<&PlaceRef>) -> R<()> {
-        self.scopes.push(Vec::new());
+        self.push_scope();
         for s in &b.stmts {
             if !self.live {
                 break;
@@ -1193,7 +1514,7 @@ impl<'a> FnLower<'a> {
 
     fn stmt(&mut self, s: &Stmt) -> R<()> {
         // временные инструкции — в её области
-        self.scopes.push(Vec::new());
+        self.push_scope();
         match &s.kind {
             StmtKind::Let(id, e) => self.let_(*id, e)?,
             StmtKind::LetTuple(pattern, e) => self.let_tuple(pattern, e)?,
@@ -1394,9 +1715,10 @@ impl<'a> FnLower<'a> {
         Ok(())
     }
 
-    /// Результат переживает уничтожение всего остального: переменная, которую он забирает
-    /// целиком, выходит из областей, а часть значения или копия из непростого сначала кладётся
-    /// во временную вне областей.
+    /// Результат переживает уничтожение всего остального: переменную, которую он забирает
+    /// целиком, уход из областей на этом пути уже не видит, а часть значения или копия из
+    /// непростого сначала кладётся во временную вне областей. Области не меняются: они общие
+    /// для всех путей, а держание — у каждого пути своё.
     fn keep_result(&mut self, o: Opnd) -> Opnd {
         let (pl, whole) = match &o {
             Opnd::Copy(pl) => (pl.clone(), false),
@@ -1408,7 +1730,7 @@ impl<'a> FnLower<'a> {
             return o;
         }
         if whole {
-            self.reattach(v, 0);
+            self.held.remove(&v);
             return o;
         }
         let t = self.new_temp(&pl.ty, None);
@@ -1423,16 +1745,16 @@ impl<'a> FnLower<'a> {
             None => format!("assert в строке {}", line),
         };
         self.flush();
-        let entry = self.snap();
-        let then = (Vec::new(), entry.clone());
+        let entry = self.mark();
+        let then = (Vec::new(), entry.same());
         let otherwise = (
             vec![ir::Stmt::Crash(text)],
             Snap {
-                held: entry.held.clone(),
+                changes: Vec::new(),
                 live: false,
             },
         );
-        let (mut blocks, after) = self.join(vec![then, otherwise]);
+        let (mut blocks, after) = self.join(&entry, vec![then, otherwise]);
         let otherwise = blocks.pop().unwrap_or_default();
         let then = blocks.pop().unwrap_or_default();
         self.push(ir::Stmt::If {
@@ -1488,6 +1810,7 @@ impl<'a> FnLower<'a> {
             label: label.clone(),
             depth: self.scopes.len(),
             head: Some(head.clone()),
+            at: self.held.pin(),
             breaks: Vec::new(),
             id: Some(id),
         });
@@ -1495,14 +1818,14 @@ impl<'a> FnLower<'a> {
         self.blocks.push(Vec::new());
         if let Some(c) = cond {
             // условие `while` — в начале прохода; ложное — выход
-            self.scopes.push(Vec::new());
+            self.push_scope();
             let place = self.cond_place(c)?;
             self.flush();
-            let entry = self.snap();
+            let entry = self.mark();
             self.blocks.push(Vec::new());
             self.break_to(frame);
-            let exit = (self.blocks.pop().unwrap_or_default(), self.snap());
-            let (mut blocks, after) = self.join(vec![(Vec::new(), entry), exit]);
+            let exit = (self.blocks.pop().unwrap_or_default(), self.snap(&entry));
+            let (mut blocks, after) = self.join(&entry, vec![(Vec::new(), entry.same()), exit]);
             let otherwise = blocks.pop().unwrap_or_default();
             let then = blocks.pop().unwrap_or_default();
             self.push(ir::Stmt::If {
@@ -1516,7 +1839,7 @@ impl<'a> FnLower<'a> {
         self.block(body, None)?;
         if self.live {
             // конец тела — следующий проход
-            self.drop_to(&head);
+            self.drop_to_head(frame);
             self.live = false;
         }
         let body = self.blocks.pop().unwrap_or_default();
@@ -1526,10 +1849,17 @@ impl<'a> FnLower<'a> {
     /// Точка слияния — начало прохода цикла: держится ровно то, что будет записано, а запись,
     /// из которой забрано всё, пуста.
     fn merge_point(&mut self) -> HeldMap {
-        let now = self.held.clone();
-        let head = self.meet(&[&now]);
-        self.set_state(&head);
-        head
+        let fix: Changes = self
+            .held
+            .map()
+            .iter()
+            .filter_map(|(&v, h)| {
+                let n = self.after_merge(h.clone(), &self.vars[v].ty);
+                (n != *h).then(|| (v, (n != Held::Empty).then_some(n)))
+            })
+            .collect();
+        self.apply(fix);
+        self.held.map().clone()
     }
 
     /// Закрывает цикл с верхнего кадра. Состояние после цикла — то, что держится у всех
@@ -1540,18 +1870,21 @@ impl<'a> FnLower<'a> {
             None => return bug("нет цикла"),
         };
         let head_state = self.state(head);
-        let breaks: Vec<&HeldMap> = frame.breaks.iter().collect();
+        // назад к началу прохода: `break` помнят, что изменилось с него
+        self.held.undo(frame.at);
+        self.held.unpin(frame.at);
+        let breaks: Vec<&[(VarId, Option<Held>)]> =
+            frame.breaks.iter().map(|b| b.as_slice()).collect();
         let after = if breaks.is_empty() {
             None
         } else {
-            Some(self.meet(&breaks))
-        };
-        if let Some(a) = &after {
+            let merged = self.meet(&breaks);
+            let common = self.common_surplus(&merged);
             let drops: Vec<Vec<ir::Stmt>> = frame
                 .breaks
                 .iter()
                 .map(|b| {
-                    self.surplus(b, a)
+                    self.surplus(b, &merged, &common)
                         .iter()
                         .map(|pl| ir::Stmt::Drop(self.ir_place(pl)))
                         .collect()
@@ -1559,21 +1892,16 @@ impl<'a> FnLower<'a> {
                 .collect();
             let mut k = 0;
             patch_breaks(&mut body, &frame.label, &drops, &mut k);
-        }
-        let after_state = after.as_ref().map(|a| self.state(a));
+            self.apply(merged);
+            Some(self.state(self.held.map()))
+        };
+        self.live = after.is_some();
         self.push(ir::Stmt::Loop {
             label: frame.label,
             head: head_state,
             body: ir::Block { stmts: body },
-            after: after_state,
+            after,
         });
-        match after {
-            Some(a) => {
-                self.set_state(&a);
-                self.live = true;
-            }
-            None => self.live = false,
-        }
         Ok(())
     }
 
@@ -1583,7 +1911,7 @@ impl<'a> FnLower<'a> {
             _ => return bug("перемещённое в цикле имя без переменной"),
         };
         for &k in &fp.fields {
-            pl = self.child(&pl, k)?;
+            self.push_child(&mut pl, k)?;
         }
         Ok(pl)
     }
@@ -1596,9 +1924,12 @@ impl<'a> FnLower<'a> {
             None => return,
         };
         self.leave_scopes(depth);
-        let held = self.held.clone();
-        if let Some(f) = self.loops.get_mut(k) {
-            f.breaks.push(held);
+        if let Some(at) = self.loops.get(k).map(|f| f.at) {
+            let gone = gone_from(&self.vars, depth, self.scopes.len());
+            let changes = self.held.changes(at, gone);
+            if let Some(f) = self.loops.get_mut(k) {
+                f.breaks.push(changes);
+            }
         }
         self.emit(ir::Stmt::Break(label));
         self.live = false;
@@ -1612,14 +1943,12 @@ impl<'a> FnLower<'a> {
             self.break_to(k);
             return Ok(());
         }
-        let (depth, label, head) = {
+        let (depth, label) = {
             let f = &self.loops[k];
-            (f.depth, f.label.clone(), f.head.clone())
+            (f.depth, f.label.clone())
         };
         self.leave_scopes(depth);
-        if let Some(h) = head {
-            self.drop_to(&h);
-        }
+        self.drop_to_head(k);
         self.emit(ir::Stmt::Continue(label));
         self.live = false;
         Ok(())
@@ -1644,13 +1973,13 @@ impl<'a> FnLower<'a> {
                 let t = self.in_temp(o, &base.ty)?;
                 let mut pl = self.var_place(t);
                 for step in steps {
-                    pl = match step {
-                        Step::Field(k) => self.child(&pl, *k)?,
+                    match step {
+                        Step::Field(k) => self.push_child(&mut pl, *k)?,
                         Step::Elem(i) => {
                             let index = self.index(i)?;
-                            self.elem(&pl, index)?
+                            self.push_elem(&mut pl, index)?
                         }
-                    };
+                    }
                 }
                 Ok(use_of(*u, pl))
             }
@@ -1889,21 +2218,21 @@ impl<'a> FnLower<'a> {
         self.assign_val(dest, val);
         for part in rest {
             self.flush();
-            let entry = self.snap();
+            let entry = self.mark();
             self.blocks.push(Vec::new());
             if is_and {
                 let val = self.rhs(part)?;
                 self.assign_val(dest, val);
             }
-            let then = (self.blocks.pop().unwrap_or_default(), self.snap());
+            let then = (self.blocks.pop().unwrap_or_default(), self.snap(&entry));
             self.restore(&entry);
             self.blocks.push(Vec::new());
             if !is_and {
                 let val = self.rhs(part)?;
                 self.assign_val(dest, val);
             }
-            let otherwise = (self.blocks.pop().unwrap_or_default(), self.snap());
-            let (mut blocks, after) = self.join(vec![then, otherwise]);
+            let otherwise = (self.blocks.pop().unwrap_or_default(), self.snap(&entry));
+            let (mut blocks, after) = self.join(&entry, vec![then, otherwise]);
             let otherwise = blocks.pop().unwrap_or_default();
             let then = blocks.pop().unwrap_or_default();
             self.push(ir::Stmt::If {
@@ -1947,18 +2276,18 @@ impl<'a> FnLower<'a> {
                 break;
             }
             // временные условия — до конца проверки ветви
-            self.scopes.push(Vec::new());
+            self.push_scope();
             let c = self.cond_place(cond)?;
             self.flush();
-            let entry = self.snap();
+            let entry = self.mark();
             self.blocks.push(Vec::new());
             self.block(block, dest)?;
             if self.live {
                 self.break_to(frame);
             }
-            let then = (self.blocks.pop().unwrap_or_default(), self.snap());
+            let then = (self.blocks.pop().unwrap_or_default(), self.snap(&entry));
             self.restore(&entry);
-            let (mut blocks, after) = self.join(vec![then, (Vec::new(), entry)]);
+            let (mut blocks, after) = self.join(&entry, vec![then, (Vec::new(), entry.same())]);
             let rest = blocks.pop().unwrap_or_default();
             let then = blocks.pop().unwrap_or_default();
             self.push(ir::Stmt::If {
@@ -1988,6 +2317,7 @@ impl<'a> FnLower<'a> {
             label,
             depth: self.scopes.len(),
             head: None,
+            at: self.held.pin(),
             breaks: Vec::new(),
             id: None,
         });
@@ -2006,10 +2336,10 @@ impl<'a> FnLower<'a> {
         };
         let c = self.cond_place(cond)?;
         self.flush();
-        let entry = self.snap();
+        let entry = self.mark();
         self.blocks.push(Vec::new());
         self.block(block, dest)?;
-        let then = (self.blocks.pop().unwrap_or_default(), self.snap());
+        let then = (self.blocks.pop().unwrap_or_default(), self.snap(&entry));
         self.restore(&entry);
         self.blocks.push(Vec::new());
         if k + 1 < branches.len() {
@@ -2017,8 +2347,8 @@ impl<'a> FnLower<'a> {
         } else if let Some(o) = otherwise {
             self.block(o, dest)?;
         }
-        let other = (self.blocks.pop().unwrap_or_default(), self.snap());
-        let (mut blocks, after) = self.join(vec![then, other]);
+        let other = (self.blocks.pop().unwrap_or_default(), self.snap(&entry));
+        let (mut blocks, after) = self.join(&entry, vec![then, other]);
         let otherwise = blocks.pop().unwrap_or_default();
         let then = blocks.pop().unwrap_or_default();
         self.push(ir::Stmt::If {
@@ -2131,7 +2461,7 @@ impl<'a> FnLower<'a> {
         mode: Mode,
         dest: Option<&PlaceRef>,
     ) -> R<()> {
-        let entry = self.snap();
+        let entry = self.mark();
         let mut labels = Vec::new();
         let mut branches = Vec::new();
         let mut otherwise: Option<(Vec<ir::Stmt>, Snap)> = None;
@@ -2159,7 +2489,7 @@ impl<'a> FnLower<'a> {
                         self.facts.truncate(mark);
                     }
                 }
-                let b = (self.blocks.pop().unwrap_or_default(), self.snap());
+                let b = (self.blocks.pop().unwrap_or_default(), self.snap(&entry));
                 match label {
                     Some(label) => {
                         labels.push(label);
@@ -2173,7 +2503,7 @@ impl<'a> FnLower<'a> {
             self.restore(&entry);
             self.blocks.push(Vec::new());
             self.else_body(o, x, mode, dest)?;
-            otherwise = Some((self.blocks.pop().unwrap_or_default(), self.snap()));
+            otherwise = Some((self.blocks.pop().unwrap_or_default(), self.snap(&entry)));
         }
         // варианты без значений в исходнике не пишут, а switch покрывает все
         if otherwise.is_none() {
@@ -2195,18 +2525,17 @@ impl<'a> FnLower<'a> {
                         let part = self.uninhabited_part(x, k)?;
                         self.absurd(&part)?;
                         labels.push(ir::CaseLabel::Variant(vs[k].name.clone()));
-                        branches.push((self.blocks.pop().unwrap_or_default(), self.snap()));
+                        branches.push((self.blocks.pop().unwrap_or_default(), self.snap(&entry)));
                     }
                 }
             }
         }
-        self.restore(&entry);
         let has_else = otherwise.is_some();
         let mut all = branches;
         if let Some(o) = otherwise {
             all.push(o);
         }
-        let (mut blocks, after) = self.join(all);
+        let (mut blocks, after) = self.join(&entry, all);
         let else_block = if has_else { blocks.pop() } else { None };
         let cases = labels
             .into_iter()
@@ -2227,7 +2556,13 @@ impl<'a> FnLower<'a> {
 
     /// Часть варианта `k` без значений: по ней `switch` без веток доказывает, что сюда не дойти.
     fn uninhabited_part(&self, x: &PlaceRef, k: usize) -> R<PlaceRef> {
-        let Type::Named(id) = &x.ty else {
+        let (step, ty) = self.uninhabited_step(&x.ty, k)?;
+        Ok(self.step(x, step, ty))
+    }
+
+    /// Шаг к части без значений у варианта `k` перечисления типа `ty` и тип части.
+    fn uninhabited_step(&self, ty: &Type, k: usize) -> R<(PStep, Type)> {
+        let Type::Named(id) = ty else {
             return bug("вариант не у перечисления");
         };
         let TypeKind::Enum(vs) = &self.p.types[*id].kind else {
@@ -2235,9 +2570,9 @@ impl<'a> FnLower<'a> {
         };
         match &vs[k].payload {
             Payload::None => bug("у варианта без значения значения есть"),
-            Payload::One(_) => self.variant_part(x, k, 0),
+            Payload::One(_) => self.variant_step(ty, k, 0),
             Payload::Fields(fs) => match fs.iter().position(|f| !self.p.has_values(&f.ty)) {
-                Some(j) => self.variant_part(x, k, j),
+                Some(j) => self.variant_step(ty, k, j),
                 None => bug("у варианта значения есть"),
             },
         }
@@ -2246,62 +2581,108 @@ impl<'a> FnLower<'a> {
     /// Сюда не дойти: у значения в месте нет значений. Это доказывает `switch` без веток по
     /// перечислению без вариантов внутри.
     fn absurd(&mut self, pl: &PlaceRef) -> R<()> {
+        let mut pl = pl.clone();
+        self.absurd_in(&mut pl)
+    }
+
+    /// Обход идёт по одному месту: шаг добавляется перед частью и снимается после неё, и место
+    /// из n шагов не строится заново на каждом. Спуск к единственной части без значений идёт
+    /// циклом: цепочка типов длиной не ограничена, и стека на неё не хватило бы.
+    fn absurd_in(&mut self, pl: &mut PlaceRef) -> R<()> {
         self.flush();
-        match &pl.ty {
-            Type::Never => {
-                self.push(ir::Stmt::Switch {
-                    on: self.ir_place(pl),
-                    cases: Vec::new(),
-                    otherwise: None,
-                    after: None,
-                });
-            }
-            Type::Named(id) => match &self.p.types[*id].kind {
-                TypeKind::Enum(vs) => {
-                    let mut cases = Vec::new();
-                    for (k, v) in vs.iter().enumerate() {
-                        let part = self.uninhabited_part(pl, k)?;
-                        self.blocks.push(Vec::new());
-                        self.absurd(&part)?;
-                        cases.push(ir::Case {
-                            label: ir::CaseLabel::Variant(v.name.clone()),
-                            body: ir::Block {
-                                stmts: self.blocks.pop().unwrap_or_default(),
-                            },
-                        });
+        enum Way {
+            Never,
+            Variants(Vec<String>),
+            Part(PStep, Type),
+        }
+        let mut ups: Vec<Type> = Vec::new();
+        let done = loop {
+            let way = match &pl.ty {
+                Type::Never => Way::Never,
+                Type::Named(id) => match &self.p.types[*id].kind {
+                    TypeKind::Enum(vs) => {
+                        Way::Variants(vs.iter().map(|v| v.name.clone()).collect())
                     }
+                    TypeKind::Struct(fields) => {
+                        match fields.iter().position(|f| !self.p.has_values(&f.ty)) {
+                            Some(k) => match self.child_step(&pl.ty, k) {
+                                Ok((step, ty)) => Way::Part(step, ty),
+                                Err(e) => break Err(e),
+                            },
+                            None => break bug("у записи значения есть"),
+                        }
+                    }
+                },
+                Type::Tuple(items) => match items.iter().position(|t| !self.p.has_values(t)) {
+                    Some(k) => match self.child_step(&pl.ty, k) {
+                        Ok((step, ty)) => Way::Part(step, ty),
+                        Err(e) => break Err(e),
+                    },
+                    None => break bug("у кортежа значения есть"),
+                },
+                Type::Array(_, n) if *n > 0 => match self.elem_step(&pl.ty, ir::Index::Lit(0)) {
+                    Ok((step, ty)) => Way::Part(step, ty),
+                    Err(e) => break Err(e),
+                },
+                _ => break bug("у типа значения есть"),
+            };
+            match way {
+                Way::Part(step, ty) => {
+                    ups.push(std::mem::replace(&mut pl.ty, ty));
+                    pl.steps.push(step);
+                }
+                Way::Never => {
                     self.push(ir::Stmt::Switch {
                         on: self.ir_place(pl),
-                        cases,
+                        cases: Vec::new(),
                         otherwise: None,
                         after: None,
                     });
+                    break Ok(());
                 }
-                TypeKind::Struct(fields) => {
-                    match fields.iter().position(|f| !self.p.has_values(&f.ty)) {
-                        Some(k) => {
-                            let c = self.child(pl, k)?;
-                            self.absurd(&c)?;
-                        }
-                        None => return bug("у записи значения есть"),
-                    }
-                }
-            },
-            Type::Tuple(items) => match items.iter().position(|t| !self.p.has_values(t)) {
-                Some(k) => {
-                    let c = self.child(pl, k)?;
-                    self.absurd(&c)?;
-                }
-                None => return bug("у кортежа значения есть"),
-            },
-            Type::Array(_, n) if *n > 0 => {
-                let e = self.elem(pl, ir::Index::Lit(0))?;
-                self.absurd(&e)?;
+                Way::Variants(names) => break self.absurd_variants(pl, names),
             }
-            _ => return bug("у типа значения есть"),
+        };
+        while let Some(up) = ups.pop() {
+            pl.steps.pop();
+            pl.ty = up;
         }
+        done?;
         self.live = false;
         Ok(())
+    }
+
+    /// `switch` по перечислению, у каждого варианта которого значений нет.
+    fn absurd_variants(&mut self, pl: &mut PlaceRef, names: Vec<String>) -> R<()> {
+        let mut cases = Vec::new();
+        for (k, name) in names.into_iter().enumerate() {
+            let (step, ty) = self.uninhabited_step(&pl.ty, k)?;
+            self.blocks.push(Vec::new());
+            self.absurd_at(pl, step, ty)?;
+            cases.push(ir::Case {
+                label: ir::CaseLabel::Variant(name),
+                body: ir::Block {
+                    stmts: self.blocks.pop().unwrap_or_default(),
+                },
+            });
+        }
+        self.push(ir::Stmt::Switch {
+            on: self.ir_place(pl),
+            cases,
+            otherwise: None,
+            after: None,
+        });
+        Ok(())
+    }
+
+    /// `absurd_in` у части места на шаг глубже; место возвращается к себе.
+    fn absurd_at(&mut self, pl: &mut PlaceRef, step: PStep, ty: Type) -> R<()> {
+        let up = std::mem::replace(&mut pl.ty, ty);
+        pl.steps.push(step);
+        let r = self.absurd_in(pl);
+        pl.steps.pop();
+        pl.ty = up;
+        r
     }
 
     /// Ветвь `match` по одной альтернативе: привязки, тело и значение в `dest`.
@@ -2319,7 +2700,7 @@ impl<'a> FnLower<'a> {
     ) -> R<()> {
         let mut binds = Vec::new();
         self.bindings(alt, x, &mut binds)?;
-        self.scopes.push(Vec::new());
+        self.push_scope();
         let views = self.establish(&binds, x, mode, self.scopes.len() - 1)?;
         let saved = self.quiet_facts(mark, views);
         self.block(&case.body, dest)?;
@@ -2355,7 +2736,7 @@ impl<'a> FnLower<'a> {
     }
 
     fn else_body(&mut self, b: &Block, x: &PlaceRef, mode: Mode, dest: Option<&PlaceRef>) -> R<()> {
-        self.scopes.push(Vec::new());
+        self.push_scope();
         // `match take` забирает сравниваемое целиком и в ветви else (решение 9)
         if mode == Mode::Take && self.owns(&self.held_at(x), &x.ty) {
             self.drop_place(x);
@@ -2501,7 +2882,7 @@ impl<'a> FnLower<'a> {
         let skip_head = self.merge_point();
         let skip = self.block_frame();
         self.blocks.push(Vec::new());
-        self.scopes.push(Vec::new());
+        self.push_scope();
         let scope = self.scopes.len() - 1;
         let hit_head = self.merge_point();
         let to = self.block_frame();
@@ -2569,15 +2950,14 @@ impl<'a> FnLower<'a> {
             for (id, pl) in &binds {
                 self.bind[*id] = Bind::View(pl.clone());
             }
-            self.scopes.push(Vec::new());
+            self.push_scope();
             let gp = self.cond_place(g)?;
             self.flush();
-            let entry = self.snap();
+            let entry = self.mark();
             self.blocks.push(Vec::new());
             self.break_to(fail);
-            let miss = (self.blocks.pop().unwrap_or_default(), self.snap());
-            self.restore(&entry);
-            let (mut blocks, after) = self.join(vec![(Vec::new(), entry), miss]);
+            let miss = (self.blocks.pop().unwrap_or_default(), self.snap(&entry));
+            let (mut blocks, after) = self.join(&entry, vec![(Vec::new(), entry.same()), miss]);
             let otherwise = blocks.pop().unwrap_or_default();
             let then = blocks.pop().unwrap_or_default();
             self.push(ir::Stmt::If {
@@ -2599,15 +2979,14 @@ impl<'a> FnLower<'a> {
     fn check_or_leave(&mut self, c: &Check, fail: usize) {
         self.flush();
         let on = self.ir_place(&c.place);
-        let entry = self.snap();
-        let mut all = vec![(Vec::new(), self.snap())];
+        let entry = self.mark();
+        let mut all = vec![(Vec::new(), entry.same())];
         if !c.complete {
             self.blocks.push(Vec::new());
             self.break_to(fail);
-            all.push((self.blocks.pop().unwrap_or_default(), self.snap()));
-            self.restore(&entry);
+            all.push((self.blocks.pop().unwrap_or_default(), self.snap(&entry)));
         }
-        let (mut blocks, after) = self.join(all);
+        let (mut blocks, after) = self.join(&entry, all);
         let otherwise = if c.complete { None } else { blocks.pop() };
         let hit = blocks.pop().unwrap_or_default();
         self.push(ir::Stmt::Switch {
@@ -2674,7 +3053,7 @@ impl<'a> FnLower<'a> {
             return self.seq_case(a);
         };
         self.flush();
-        let entry = self.snap();
+        let entry = self.mark();
         let on = self.ir_place(&c.place);
         self.blocks.push(Vec::new());
         let n = self.facts.len();
@@ -2687,13 +3066,12 @@ impl<'a> FnLower<'a> {
         }
         self.with_checks(checks, k + 1, a)?;
         self.facts.truncate(n);
-        let hit = (self.blocks.pop().unwrap_or_default(), self.snap());
-        self.restore(&entry);
+        let hit = (self.blocks.pop().unwrap_or_default(), self.snap(&entry));
         let mut all = vec![hit];
         if !c.complete {
-            all.push((Vec::new(), entry));
+            all.push((Vec::new(), entry.same()));
         }
-        let (mut blocks, after) = self.join(all);
+        let (mut blocks, after) = self.join(&entry, all);
         let otherwise = if c.complete { None } else { blocks.pop() };
         let hit = blocks.pop().unwrap_or_default();
         self.push(ir::Stmt::Switch {
@@ -2720,15 +3098,14 @@ impl<'a> FnLower<'a> {
             self.bind[*id] = Bind::View(pl.clone());
         }
         // имена и временные условия
-        self.scopes.push(Vec::new());
+        self.push_scope();
         let gp = self.cond_place(g)?;
         self.flush();
-        let entry = self.snap();
+        let entry = self.mark();
         self.blocks.push(Vec::new());
         self.seq_body(a, &binds)?;
-        let hit = (self.blocks.pop().unwrap_or_default(), self.snap());
-        self.restore(&entry);
-        let (mut blocks, after) = self.join(vec![hit, (Vec::new(), entry)]);
+        let hit = (self.blocks.pop().unwrap_or_default(), self.snap(&entry));
+        let (mut blocks, after) = self.join(&entry, vec![hit, (Vec::new(), entry.same())]);
         let otherwise = blocks.pop().unwrap_or_default();
         let hit = blocks.pop().unwrap_or_default();
         self.push(ir::Stmt::If {
@@ -2749,7 +3126,7 @@ impl<'a> FnLower<'a> {
             self.break_to(to);
             return Ok(());
         }
-        self.scopes.push(Vec::new());
+        self.push_scope();
         let views = self.establish(binds, a.x, a.mode, self.scopes.len() - 1)?;
         let saved = self.quiet_facts(a.mark, views);
         self.block(&a.case.body, a.dest)?;
@@ -2763,6 +3140,12 @@ impl<'a> FnLower<'a> {
 }
 
 /// Меняет держание по пути из номеров частей; `counts` — сколько частей у каждого уровня пути.
+/// Ушли ли имена областей с номера `depth` из `len` открытых: те, что заведены в них
+/// последними. После `break`, `continue` и `return` их нет, хотя они и не забыты.
+fn gone_from(vars: &[Var], depth: usize, len: usize) -> impl Fn(VarId) -> bool + '_ {
+    move |v| matches!(vars[v].at, Some(at) if at.0 >= depth && at.0 < len)
+}
+
 fn set_in(h: &mut Held, path: &[usize], counts: &[usize], new: Held) {
     let Some((&k, rest)) = path.split_first() else {
         *h = new;

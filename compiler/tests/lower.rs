@@ -65,7 +65,8 @@ fn semantics_program_passes() {
 #[test]
 fn bounds_are_checked_where_the_place_is_used() {
     // решение архитектора 29 ноября 2026: значение элемента читается на своём месте, место для
-    // представления берёт вызов, а к месту, которое образец не читает, не обращаются
+    // представления берёт вызов, к месту, которое образец не читает, не обращаются, а
+    // привязка-представление обращается к нему там, где её используют
     let m = compile(include_str!("lower/bounds.nx"));
     let results = interp::run_tests(&m, Limits::default()).expect("модуль исполняется");
     let got: Vec<(String, Option<String>)> = results
@@ -82,7 +83,7 @@ fn bounds_are_checked_where_the_place_is_used() {
     let bounds = |i: u32, n: u32| Some(format!("выход за границы: индекс {}, длина {}", i, n));
     let want = vec![
         ("представление: вызов после boom", boom.clone()),
-        ("mut: вызов после boom", boom),
+        ("mut: вызов после boom", boom.clone()),
         ("представление: return до вызова", None),
         ("простой элемент читается до boom", bounds(5, 1)),
         ("элемент временной читается до boom", bounds(5, 2)),
@@ -93,6 +94,15 @@ fn bounds_are_checked_where_the_place_is_used() {
         ),
         ("образец _ к элементу не обращается", None),
         ("кортеж из _ к элементу не обращается", None),
+        ("привязка копией читает элемент сразу", bounds(5, 2)),
+        (
+            "привязка-представление без использования к элементу не обращается",
+            None,
+        ),
+        (
+            "привязка-представление: к элементу обращается вызов, после boom",
+            boom,
+        ),
     ];
     let want: Vec<(String, Option<String>)> =
         want.into_iter().map(|(n, s)| (n.to_string(), s)).collect();
@@ -241,6 +251,119 @@ fn match_with_guards_is_a_block_loop() {
     break L0
   } [held: t0]
   return copy t0
+}
+"
+    );
+}
+
+#[test]
+fn exits_forget_inner_names_and_drop_in_reverse() {
+    // выход из цикла забывает имена его тела; return уничтожает в порядке, обратном объявлению
+    // (10.4); цепочка из двух условий остаётся вложенными if (решение 10)
+    let text = format!(
+        "{}func f(c: bool, n: i64) -> i64 {{\n\tlet a = mk()\n\tlet b = mk()\n\tvar s = 0\n\tloop {{\n\t\tlet k = s + 1\n\t\tif k > n {{\n\t\t\tbreak\n\t\t}}\n\t\ts = k\n\t}}\n\tif c {{\n\t\treturn s\n\t}}\n\tsee(a)\n\tif n == 0 {{\n\t\t1\n\t}} else if n == 1 {{\n\t\t2\n\t}} else {{\n\t\ts\n\t}}\n}}\n",
+        PRELUDE
+    );
+    assert_eq!(
+        func_ir(&text, "f"),
+        "func f(c: bool, n: i64) -> i64 {
+  a: T = call mk()
+  b: T = call mk()
+  s: i64 = const 0
+  loop L0 [held: a, b, s] {
+    k: i64 = add.i64(copy s, const 1)
+    t0: bool = gt.i64(copy k, copy n)
+    if t0 {
+      break L0
+    } else { } [held: a, b, s, k]
+    s = copy k
+  } [held: a, b, s]
+  if c {
+    drop b
+    drop a
+    return copy s
+  } else { } [held: a, b, s]
+  call see(borrow a)
+  local t1: i64
+  t2: bool = eq.i64(copy n, const 0)
+  if t2 {
+    t1 = const 1
+  } else {
+    t3: bool = eq.i64(copy n, const 1)
+    if t3 {
+      t1 = const 2
+    } else {
+      t1 = copy s
+    } [held: a, b, s, t1]
+  } [held: a, b, s, t1]
+  drop b
+  drop a
+  return copy t1
+}
+"
+    );
+}
+
+#[test]
+fn alternatives_of_a_flat_match_copy_a_body_without_alternatives() {
+    // в одном switch альтернативы получают по копии тела, если в нём нет своих альтернатив
+    // (решение 4)
+    let text = "enum Dir {
+\tNorth
+\tSouth
+\tEast
+\tWest
+}
+func f(d: Dir) -> i64 {
+\tmatch d {
+\t\tcase North, South { 1 }
+\t\tcase East { 2 }
+\t\tcase West { 3 }
+\t}
+}
+";
+    assert_eq!(
+        func_ir(text, "f"),
+        "func f(d: Dir) -> i64 {
+  local t0: i64
+  switch d {
+    case North {
+      t0 = const 1
+    }
+    case South {
+      t0 = const 1
+    }
+    case East {
+      t0 = const 2
+    }
+    case West {
+      t0 = const 3
+    }
+  } [held: t0]
+  return copy t0
+}
+"
+    );
+}
+
+#[test]
+fn simple_parts_are_forgotten_not_dropped() {
+    // после слияния простое, что держалось только на одном пути, забывается, а не уничтожается
+    // (правило 1 `spec/ir-core.md`)
+    let text = format!(
+        "{}struct P {{\n\ta: T\n\tn: i64\n}}\nfunc eat_p(take p: P) {{\n}}\nfunc f(c: bool) {{\n\tlet p = P(a: mk(), n: 1)\n\tif c {{\n\t\teat(p.a)\n\t}} else {{\n\t\teat_p(p)\n\t}}\n}}\n",
+        PRELUDE
+    );
+    assert_eq!(
+        func_ir(&text, "f"),
+        "func f(c: bool) {
+  t0: T = call mk()
+  p: P = make P(a: move t0, n: const 1)
+  if c {
+    call eat(move p.a)
+  } else {
+    call eat_p(move p)
+  } [held:]
 }
 "
     );
@@ -473,6 +596,47 @@ fn run_command_executes_main() {
 }
 
 #[test]
+fn deep_recursion_in_nested_blocks_fits_the_stack() {
+    // интерпретатор рекурсивен и по вызовам, и по вложенности блоков: глубину вызовов
+    // ограничивает он сам (1000), а стека Rust должно хватать на неё при любой законной
+    // вложенности; на стеке 64 МБ эта программа роняла nulixc (находка 8 второго ревью)
+    let program = |depth: usize, calls: usize| {
+        let mut text = String::from("func f(n: i64) -> i64 {\n\tvar r = 0\n");
+        for k in 0..depth {
+            text.push_str(&format!("{}if n >= 0 {{\n", "\t".repeat(k + 1)));
+        }
+        let tab = "\t".repeat(depth + 1);
+        text.push_str(&format!(
+            "{0}if n > 0 {{\n{0}\tr = f(n - 1) + 1\n{0}}}\n",
+            tab
+        ));
+        for k in (0..depth).rev() {
+            text.push_str(&format!("{}}}\n", "\t".repeat(k + 1)));
+        }
+        text.push_str(&format!(
+            "\tr\n}}\ntest \"t\" {{\n\tassert f({0}) == {0}\n}}\n",
+            calls
+        ));
+        text
+    };
+    let (code, out, err) = nulixc("test", "r.nx", &program(20, 990));
+    assert_eq!((code, err.as_str()), (0, ""), "{}", out);
+    assert!(
+        out.ends_with("тестов: 1, прошли: 1, не прошли: 0\n"),
+        "{}",
+        out
+    );
+    // глубже предела — авария интерпретатора, а не падение
+    let (code, out, _) = nulixc("test", "r.nx", &program(2, 1000));
+    assert_eq!(code, 1);
+    assert!(
+        out.starts_with("не прошёл: t — авария: переполнение стека: глубина вызовов больше 1000"),
+        "{}",
+        out
+    );
+}
+
+#[test]
 fn errors_name_the_file_and_line() {
     let text = "func main() {\n\tlet x: bool = 1\n}\n";
     let (code, _, err) = nulixc("run", "e.nx", text);
@@ -491,8 +655,8 @@ fn errors_name_the_file_and_line() {
 
 #[test]
 fn translation_is_near_linear_when_ir_is() {
-    // снимок состояния стоит столько, сколько переменных держат значение, а не сколько их
-    // заведено; у этих программ и IR растёт линейно
+    // снимок ветви стоит столько, сколько в ней изменилось; у этих программ и IR растёт
+    // линейно
     let n = 20_000;
     let mut many = format!("{}func f(c: bool) {{\n", PRELUDE);
     for k in 0..n {
@@ -543,7 +707,8 @@ fn translation_is_near_linear_when_ir_is() {
         reads.push_str(&format!("\tif p{} > 0 {{\n\t\tr += 1\n\t}}\n", k));
     }
     reads.push_str("\tr\n}\n");
-    // уход из областей просматривает то, что держится, а не все объявленные имена
+    // уход из областей просматривает меньшее из двух: имена покидаемых областей или то, что
+    // держится
     let mut returns = format!("{}func f(c: i64) -> i64 {{\n", PRELUDE);
     for k in 0..n {
         returns.push_str(&format!("\tlet x{0} = mk()\n\teat(x{0})\n", k));
@@ -564,6 +729,105 @@ fn translation_is_near_linear_when_ir_is() {
         compile(&text);
         // с большим запасом: при копии всего состояния на каждой ветви время росло квадратично
         assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    }
+}
+
+/// Время одного перевода: без разбора, проверки исходника и проверщика IR.
+fn lower_time(text: &str) -> std::time::Duration {
+    let text = text.to_string();
+    let program = stack::run(move || {
+        let file = match parse_file(&text) {
+            Ok(f) => f,
+            Err(e) => panic!("разбор, строка {}: {}", e.line, e.message),
+        };
+        match check(&file) {
+            Ok(p) => p,
+            Err(e) => panic!("проверка, строка {}: {}", e.line, e.message),
+        }
+    });
+    let start = std::time::Instant::now();
+    if let Err(e) = lower(&program) {
+        panic!("перевод: {}", e.message);
+    }
+    start.elapsed()
+}
+
+#[test]
+fn branches_and_exits_cost_what_they_change() {
+    // H простых имён держатся, затем N веток, break или continue: IR растёт как N + H, и
+    // перевод тоже — ветвь и выход стоят того, что в них изменилось, а не всего, что держится.
+    // Сравнение с теми же программами без имён не зависит от скорости машины; при копии
+    // всего держания на каждой ветви перевод с именами был в сотни раз дольше.
+    let shapes = |h: usize| {
+        let n = 8000;
+        let lets: String = (0..h).map(|k| format!("\tlet x{0} = {0}\n", k)).collect();
+        let arms = |tabs: &str, body: &str| -> String {
+            (0..n)
+                .map(|k| format!("{0}case {1} {{\n{0}\t{2}\n{0}}}\n", tabs, k, body))
+                .collect()
+        };
+        vec![
+            format!(
+                "func f(n: i64) -> i64 {{\n{}\tvar r = 0\n\tmatch n {{\n{}\t\telse {{\n\t\t}}\n\t}}\n\tr\n}}\n",
+                lets,
+                arms("\t\t", "r = 1")
+            ),
+            format!(
+                "func f(n: i64) -> i64 {{\n{}\tloop {{\n\t\tmatch n {{\n{}\t\t\telse {{\n\t\t\t\tbreak\n\t\t\t}}\n\t\t}}\n\t}}\n\t0\n}}\n",
+                lets,
+                arms("\t\t\t", "break")
+            ),
+            format!(
+                "func f(n: i64) -> i64 {{\n{}\tvar i = 0\n\twhile i < 3 {{\n\t\ti += 1\n\t\tmatch n {{\n{}\t\t\telse {{\n\t\t\t}}\n\t\t}}\n\t}}\n\ti\n}}\n",
+                lets,
+                arms("\t\t\t", "continue")
+            ),
+        ]
+    };
+    for (with, without) in shapes(2000).iter().zip(shapes(0)) {
+        let a = lower_time(with);
+        let b = lower_time(&without);
+        assert!(
+            a < b * 5 + std::time::Duration::from_secs(1),
+            "с именами {:?}, без них {:?}",
+            a,
+            b
+        );
+    }
+}
+
+#[test]
+fn long_paths_are_lowered_in_linear_time() {
+    // место из n полей строится на месте, а не копией пути на каждом шаге: при копии перевод
+    // этой программы шёл 24 с и брал 5 ГБ памяти
+    let n = 8000;
+    let mut path = format!("{}struct S0 {{\n\ta: T\n\tb: T\n}}\n", PRELUDE);
+    for k in 1..=n {
+        path.push_str(&format!("struct S{} {{\n\ta: S{}\n}}\n", k, k - 1));
+    }
+    path.push_str("func f(c: bool) {\n\tlet v0 = S0(a: mk(), b: mk())\n");
+    for k in 1..=n {
+        path.push_str(&format!("\tlet v{} = S{}(a: v{})\n", k, k, k - 1));
+    }
+    let place = format!("v{}{}", n, ".a".repeat(n));
+    path.push_str(&format!(
+        "\tif c {{\n\t\teat({0}.a)\n\t}}\n\teat({0}.b)\n}}\n",
+        place
+    ));
+    // цепочка типов без значений: `match` без ветвей спускается к `Never` циклом, а не
+    // рекурсией, и место строится на месте
+    let m = 50_000;
+    let mut chain = String::new();
+    for k in 0..m {
+        chain.push_str(&format!("struct S{} {{\n\tn: S{}\n}}\n", k, k + 1));
+    }
+    chain.push_str(&format!(
+        "struct S{} {{\n\tn: Never\n}}\nfunc f(s: S0) -> i64 {{\n\tmatch s {{\n\t}}\n}}\n",
+        m
+    ));
+    for text in [path, chain] {
+        let t = lower_time(&text);
+        assert!(t.as_secs() < 30, "{:?}", t);
     }
 }
 
