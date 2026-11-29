@@ -276,6 +276,8 @@ ui.none	expr
 ui.lazy	expr	
 catch err	expr	f() catch err { }
 match take	expr	match take x { }
+match mut	expr	match mut x { }
+match a[i] { case x { … } }	expr	match a[i] { case x { } }
 end имя	decl	func имя() { } end имя
 func match() { … } end match	-	сейчас не разбирается — открытый вопрос 16.38
 impl Интерфейс for Тип	decl	impl Интерфейс for Тип { }
