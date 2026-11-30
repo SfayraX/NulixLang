@@ -2141,7 +2141,9 @@ impl<'a> FnLower<'a> {
 
     /// Аргументы вызова по режимам параметров. Место, отданное как `mut`, дальше в вызове не
     /// читается (правило 6 проверщика), поэтому при `borrow mut` копии в том же вызове
-    /// кладутся во временные до него.
+    /// кладутся во временные до него. Перемещения перед последней такой копией кладутся туда
+    /// же: иначе копия читала бы место раньше, чем его забирает аргумент левее, и порядок
+    /// чтения разошёлся бы с исходником.
     fn call_args(&mut self, args: &[Arg]) -> R<Vec<Opnd>> {
         self.frames.push(Frame::default());
         for a in args {
@@ -2150,14 +2152,22 @@ impl<'a> FnLower<'a> {
         }
         let mut ops = self.pop_frame();
         if ops.iter().any(|o| matches!(o, Opnd::BorrowMut(_))) {
-            for o in ops.iter_mut() {
+            let last = ops
+                .iter()
+                .rposition(|o| matches!(o, Opnd::Copy(pl) if !self.vars[pl.base].temp));
+            for o in ops.iter_mut().take(last.map_or(0, |k| k + 1)) {
                 let pl = match o {
-                    Opnd::Copy(pl) if !self.vars[pl.base].temp => pl.clone(),
+                    Opnd::Copy(pl) | Opnd::Move(pl) if !self.vars[pl.base].temp => pl.clone(),
                     _ => continue,
                 };
                 let t = self.temp(&pl.ty);
-                self.define(t, Val::Use(Opnd::Copy(pl)));
-                *o = Opnd::Copy(self.var_place(t));
+                let moved = matches!(o, Opnd::Move(_));
+                self.define(t, Val::Use(o.clone()));
+                *o = if moved {
+                    Opnd::Move(self.var_place(t))
+                } else {
+                    Opnd::Copy(self.var_place(t))
+                };
             }
         }
         Ok(ops)

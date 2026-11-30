@@ -218,6 +218,29 @@ fn place_emptied_by_a_loop_is_dropped_before_it() {
 }
 
 #[test]
+fn arguments_keep_source_order_in_a_call_with_mut() {
+    // при `borrow mut` копия аргумента идёт во временную до вызова (правило 6), и перемещение
+    // левее неё — тоже: иначе `n` читалось бы раньше, чем забирается `t`. Перемещение правее
+    // последней копии остаётся в вызове (находка повторной проверки 30 ноября 2026)
+    let text = format!(
+        "{}func g(take a: T, n: i64, mut m: i64, take b: T) {{\n}}\nfunc f() {{\n\tlet t = mk()\n\tlet u = mk()\n\tvar n = 1\n\tg(t, n, mut n, u)\n}}\n",
+        PRELUDE
+    );
+    assert_eq!(
+        func_ir(&text, "f"),
+        "func f() {
+  t: T = call mk()
+  u: T = call mk()
+  n: i64 = const 1
+  t0: T = move t
+  t1: i64 = copy n
+  call g(move t0, copy t1, borrow mut n, move u)
+}
+"
+    );
+}
+
+#[test]
 fn match_with_guards_is_a_block_loop() {
     // условия ветвей проверяются по порядку; удачная ветвь выходит из цикла-блока, а
     // привязка ветви в условии — само сравниваемое и заводится, когда условие истинно
