@@ -1,5 +1,8 @@
 # место фрагмента: пункт, раздел (текст вне пунктов) или «-» (шапка) <TAB> фрагмент; файл создаёт tools/grammar/spans.py из spec/nulix.md
 -	tools/spec/numbers.py
+4.9	size_of
+4.9	align_of
+4.9	@layout(c)
 7.31	media.camera()
 8.7	ui
 8.7	view
@@ -86,6 +89,7 @@
 9.58	limit stack
 9.58	extern … trust …
 9.59	without crash
+10.26	@packed
 11.6	if
 11.6	switch
 11.6	loop
@@ -121,6 +125,7 @@
 11.16	extern
 11.16	asm
 11.16	gpu
+11.16	atomic
 11.17	Result
 11.17	try
 11.22	dom
@@ -131,6 +136,7 @@
 11.36	MIN % -1
 11.36	sdiv
 11.36	udiv
+11.36	block
 11.44	@gpu(vertex)
 11.44	@gpu(fragment)
 11.44	@gpu(compute)
@@ -812,6 +818,7 @@
 16.44	MIN / -1
 16.44	MIN
 16.47	raw
+16.47	atomic
 16.48	raw
 16.49	nulix test
 16.51	&
@@ -843,7 +850,7 @@
 16.53	size_of
 16.53	align_of
 16.53	raw
-16.53	@layout(c)
+16.53	size_of
 17.5	[T, U, uses E]
 17.11	ui
 17.12	[life s]
