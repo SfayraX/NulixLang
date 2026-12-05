@@ -18,6 +18,9 @@
 //! Попутно у каждого использования места и части временного значения ставится, что с ним
 //! делается: копия, перемещение или заимствование (`core::Use`). Это читает перевод в IR.
 //!
+//! Для сверки с проверщиком IR тело можно пройти без остановки (`check_lenient`): нарушения
+//! ведут себя как при поиске состояния цикла, первое запоминается, разметка стоит во всём теле.
+//!
 //! Рекурсия идёт по вложенности дерева, и её ограничивает предел вложенности разборщика.
 //! Длину пути из полей разборщик не ограничивает (`spec/grammar.md`, раздел 3), поэтому путь,
 //! слияние и сравнение состояний обходятся без рекурсии, а уничтожение спускается рекурсией
@@ -38,12 +41,25 @@ type R<T> = Result<T, CheckError>;
 
 /// Проверяет владение в теле и ставит у использований мест, что с ними делается.
 pub fn check(p: &Program, body: &mut Body) -> R<()> {
+    walk(p, body, false).map(|_| ())
+}
+
+/// То же, но без остановки на нарушениях: тело проходится целиком, как при поиске состояния
+/// цикла, — перемещение с нарушением не выполняется, — и отдаётся первое нарушение. Разметка
+/// использований стоит во всём теле. Только для сверки с проверщиком IR
+/// (`check::check_lenient`): тело с нарушением не исполняют.
+pub fn check_lenient(p: &Program, body: &mut Body) -> Option<CheckError> {
+    walk(p, body, true).unwrap_or_else(Some)
+}
+
+fn walk(p: &Program, body: &mut Body, lenient: bool) -> R<Option<CheckError>> {
     let Body {
         locals,
         block,
         loops,
     } = body;
     let mut w = Walker::new(p, locals);
+    w.lenient = lenient;
     w.block(block)?;
     // что тело каждого цикла может оставить пустым к следующему проходу — для перевода в IR
     for (id, emptied) in w.emptied {
@@ -51,7 +67,7 @@ pub fn check(p: &Program, body: &mut Body) -> R<()> {
             info.emptied = emptied;
         }
     }
-    Ok(())
+    Ok(w.first)
 }
 
 // ───────── состояние ─────────
@@ -760,6 +776,10 @@ struct Walker<'a> {
     /// Идёт поиск состояния в начале цикла: нарушения не сообщаются, перемещение с нарушением
     /// не выполняется.
     quiet: bool,
+    /// Обход без остановки на нарушениях (`check_lenient`): нарушение запоминается в `first`,
+    /// и обход идёт дальше, как при поиске состояния цикла.
+    lenient: bool,
+    first: Option<CheckError>,
     /// Для каждого цикла — места, которые есть при входе, а в начале прохода могут быть пусты.
     emptied: HashMap<LoopId, Vec<FieldPath>>,
 }
@@ -778,6 +798,8 @@ impl<'a> Walker<'a> {
             freezes: Vec::new(),
             guards: Vec::new(),
             quiet: false,
+            lenient: false,
+            first: None,
             emptied: HashMap::new(),
         }
     }
@@ -787,10 +809,15 @@ impl<'a> Walker<'a> {
         m.pass.is_some_and(|id| self.passes.contains(&id))
     }
 
-    /// Нарушение: ошибка, а пока ищется состояние цикла — ничего. Перемещение с нарушением
-    /// вызвавший после этого не выполняет.
-    fn violation(&self, line: u32, message: String) -> R<()> {
+    /// Нарушение: ошибка, а пока ищется состояние цикла — ничего; без остановки — первое
+    /// запоминается. Перемещение с нарушением вызвавший после этого не выполняет.
+    fn violation(&mut self, line: u32, message: String) -> R<()> {
         if self.quiet {
+            Ok(())
+        } else if self.lenient {
+            if self.first.is_none() {
+                self.first = Some(CheckError { line, message });
+            }
             Ok(())
         } else {
             Err(CheckError { line, message })
