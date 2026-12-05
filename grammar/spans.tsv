@@ -838,6 +838,12 @@
 16.51	align_of
 16.52	quantum
 16.52	Drop
+16.53	raw
+16.53	@packed
+16.53	size_of
+16.53	align_of
+16.53	raw
+16.53	@layout(c)
 17.5	[T, U, uses E]
 17.11	ui
 17.12	[life s]
