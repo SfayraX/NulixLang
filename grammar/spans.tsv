@@ -126,6 +126,9 @@
 11.22	media
 11.30	modules.load[Editor](url)
 11.30	any Editor
+11.36	MIN % -1
+11.36	sdiv
+11.36	udiv
 11.44	@gpu(vertex)
 11.44	@gpu(fragment)
 11.44	@gpu(compute)
