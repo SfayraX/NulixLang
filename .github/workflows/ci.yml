@@ -44,6 +44,30 @@ jobs:
           rustup default ${{ matrix.rust }}
       - run: cargo test
 
+  # Проверка исходника и проверщик IR согласны на программах генераторов (tools/moves):
+  # принятое переводится и исполняется, отвергнутое отвергает и проверщик
+  paths:
+    name: Сверка двух путей проверки владения (Rust 1.97.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Rust 1.97.0
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal
+          rustup default 1.97.0
+      - name: Программы генераторов
+        run: |
+          MV_ROOT=/tmp/nulix_moves python3 tools/moves/gen_moves.py 3000 6 --tests
+          python3 tools/moves/gen_calls.py /tmp/nulix_calls 4000 3
+      - name: Сверка
+        working-directory: compiler
+        run: |
+          MV_DIR=/tmp/nulix_moves/nx cargo test --release --test moves_paths -- --ignored --nocapture
+          MV_DIR=/tmp/nulix_calls/nx cargo test --release --test moves_paths -- --ignored --nocapture
+
   grammar:
     name: Грамматика, эталоны, номера спецификации
     runs-on: ubuntu-latest
