@@ -796,6 +796,13 @@
 16.40	move
 16.41	without crash
 16.41	xs.get(0)
+16.44	idiv
+16.44	MIN % -1
+16.44	sdiv
+16.44	MIN / -1
+16.44	MIN
+16.47	raw
+16.48	raw
 17.5	[T, U, uses E]
 17.11	ui
 17.12	[life s]
