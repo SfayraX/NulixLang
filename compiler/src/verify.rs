@@ -615,7 +615,8 @@ struct LoopFrame {
     after: Option<St>,
 }
 
-/// Известный вариант места: внутри ветки `case`, пока место не могло быть переписано.
+/// Известный вариант места: внутри ветки `case` и после `switch`, к слиянию которого дошла
+/// одна эта ветка, — до конца блока, пока место не могло быть переписано.
 struct Fact {
     place: Place,
     variant: usize,
@@ -1003,7 +1004,7 @@ impl<'d, 'm> Body<'d, 'm> {
                         }
                         None => {
                             return self.fail(format!(
-                                "{}: вариант в {} здесь неизвестен — значение варианта берут в его ветке case, пока место не переписано",
+                                "{}: вариант в {} здесь неизвестен — значение варианта берут в его ветке case или после switch, к слиянию которого дошла одна она, пока место не переписано",
                                 text,
                                 ir_text::place(&prefix)
                             ))
@@ -1434,6 +1435,8 @@ impl<'d, 'm> Body<'d, 'm> {
 
     /// Блок; результат — достижим ли его конец. После безусловного выхода инструкций нет.
     fn block(&mut self, st: &mut St, b: &Block) -> R<bool> {
+        // варианты, ставшие известными после switch в этом блоке, известны до его конца
+        let mark = self.facts.len();
         let n = b.stmts.len();
         for (i, s) in b.stmts.iter().enumerate() {
             self.path.push((i + 1).to_string());
@@ -1447,9 +1450,11 @@ impl<'d, 'm> Body<'d, 'm> {
                             .to_string(),
                     );
                 }
+                self.facts.truncate(mark);
                 return Ok(false);
             }
         }
+        self.facts.truncate(mark);
         Ok(true)
     }
 
@@ -1812,6 +1817,8 @@ impl<'d, 'm> Body<'d, 'm> {
         let saved = self.flags();
         let mut known = None;
         let mut ends = Vec::new();
+        // у каждой дошедшей до слияния ветки — её вариант, если он известен и в её конце
+        let mut kept: Vec<Option<usize>> = Vec::new();
         for (c, (label, vi)) in cases.iter().zip(labels) {
             self.set_flags(&saved);
             let mark = self.facts.len();
@@ -1824,9 +1831,11 @@ impl<'d, 'm> Body<'d, 'm> {
             }
             let mut s = st.clone();
             let reach = self.nested(label.clone(), &mut s, &c.body)?;
+            let own = vi.filter(|_| self.facts.get(mark).is_some_and(|f| f.live));
             self.facts.truncate(mark);
             if reach {
                 ends.push((label, s));
+                kept.push(own);
                 Self::merge_flags(&mut known, self.flags());
             }
         }
@@ -1835,11 +1844,22 @@ impl<'d, 'm> Body<'d, 'm> {
             let mut s = st.clone();
             if self.nested("else".to_string(), &mut s, b)? {
                 ends.push(("else".to_string(), s));
+                kept.push(None);
                 Self::merge_flags(&mut known, self.flags());
             }
         }
         self.set_flags(&known.unwrap_or(saved));
-        self.join(st, after, ends, "switch")
+        let reach = self.join(st, after, ends, "switch")?;
+        // до слияния дошла одна ветка `case V`, и место в ней не переписано: вариант известен
+        // и после switch, до конца блока
+        if let [Some(vi)] = kept.as_slice() {
+            self.facts.push(Fact {
+                place: on.clone(),
+                variant: *vi,
+                live: true,
+            });
+        }
+        Ok(reach)
     }
 
     fn lp(

@@ -1,17 +1,18 @@
 //! Проверка явного ядра в исходнике: дерево разбора превращается в проверенное дерево `core`.
 //!
 //! Правила — `spec/core-check.md`. Проверка останавливается на первой ошибке и называет её
-//! строку. Она не зависит ни от проверщика IR, ни от интерпретатора.
+//! строку. Она не зависит ни от проверщика IR, ни от интерпретатора. Для сверки с проверщиком
+//! IR есть `check_lenient`: нарушения владения она не останавливает, а отдаёт первое из них.
 //!
-//! Сейчас проверяются шаги 1–3 раздела 9 `spec/core-check.md`. Шаг 1 — файл, объявления и
+//! Проверяются шаги 1–4 раздела 9 `spec/core-check.md`. Шаг 1 — файл, объявления и
 //! сигнатуры: заголовок `@file`, конструкции вне шага 2, имена объявлений, типы полей, вариантов,
 //! параметров и результатов, `impl Copy for T {}`, типы, которые содержат сами себя, метки `end`
 //! у объявлений и имена тестов. Шаг 2 — выражения и инструкции в телах: локальные имена без
 //! затенения, типы и литералы, операции, вызовы и режимы аргументов, места для записи, `if`,
 //! циклы и их метки, `return`, `break`, `continue`, `assert`, недостижимый код и `Never`. Шаг 3
 //! — `match`: образцы, имена из них, альтернативы, условия ветвей, режим `mut`, полнота и
-//! недостижимые ветви; полноту и недостижимое считает `patterns.rs`. Владение — шаг 4 — пока
-//! не проверяется.
+//! недостижимые ветви; полноту и недостижимое считает `patterns.rs`. Шаг 4 — владение — считает
+//! `moves.rs`, у каждого тела после его имён и типов.
 //!
 //! Порядок: сначала все объявления по порядку файла — их форма и имена; затем типы полей,
 //! вариантов, параметров и результатов; затем `impl Copy`; затем типы, которые содержат сами
@@ -26,8 +27,9 @@
 use crate::ast;
 use crate::core::{
     Arg, BinOp, Block, Body, Case, Expr, ExprKind, Field, Func, FuncId, Local, LocalId, LocalKind,
-    LoopId, Match, Param, Pattern, PatternKind, Payload, Place, Program, Step, Stmt, StmtKind,
-    Test, TuplePattern, Type, TypeDecl, TypeId, TypeKind, UnOp, Use, Variant, VariantValue,
+    LoopId, LoopInfo, Match, Param, Pattern, PatternKind, Payload, Place, Program, Step, Stmt,
+    StmtKind, Test, TuplePattern, Type, TypeDecl, TypeId, TypeKind, UnOp, Use, Variant,
+    VariantValue,
 };
 use crate::ir::{Mode, Scalar};
 use crate::patterns;
@@ -79,7 +81,23 @@ fn builtin_type(name: &str) -> bool {
 
 /// Проверяет файл и отдаёт проверенную программу или первую ошибку.
 pub fn check(file: &ast::File) -> R<Program> {
-    let mut c = Checker::default();
+    check_file(file, false).map(|(program, _)| program)
+}
+
+/// То же, но нарушения владения не останавливают проверку: первое из них отдаётся рядом с
+/// программой, а разметка использований (`core::Use`) стоит во всех телах. Остальные ошибки —
+/// как у `check`. Только для сверки проверки владения с проверщиком IR: программу с нарушением
+/// переводят, чтобы посмотреть, отвергнет ли перевод проверщик, но не исполняют для дела
+/// (`compiler/tests/moves_paths.rs`).
+pub fn check_lenient(file: &ast::File) -> R<(Program, Option<CheckError>)> {
+    check_file(file, true)
+}
+
+fn check_file(file: &ast::File, lenient: bool) -> R<(Program, Option<CheckError>)> {
+    let mut c = Checker {
+        lenient,
+        ..Checker::default()
+    };
     c.header(file)?;
     if let Some(import) = file.imports.first() {
         return outside(import.line, "импорт");
@@ -98,7 +116,7 @@ pub fn check(file: &ast::File) -> R<Program> {
     c.inhabited(&order);
     c.copy_parts()?;
     c.bodies()?;
-    Ok(c.program)
+    Ok((c.program, c.first))
 }
 
 /// Что объявлено под именем пакета.
@@ -142,6 +160,10 @@ struct Checker<'a> {
     copy_lines: HashMap<TypeId, u32>,
     /// Имена тестов и строки, где они объявлены.
     tests: HashMap<String, u32>,
+    /// Не останавливаться на нарушениях владения (`check_lenient`).
+    lenient: bool,
+    /// Первое нарушение владения при проверке без остановки.
+    first: Option<CheckError>,
 }
 
 impl<'a> Checker<'a> {
@@ -1086,9 +1108,10 @@ impl<'a> Checker<'a> {
                         let mut body = Body {
                             locals: b.locals,
                             block,
+                            loops: vec![LoopInfo::default(); b.loop_count],
                         };
                         // владение — после имён и типов тела, до следующего тела (раздел 7)
-                        crate::moves::check(&self.program, &mut body)?;
+                        ownership(&self.program, &mut body, self.lenient, &mut self.first)?;
                         funcs[id] = body;
                     }
                     BodyOf::Test(k) => {
@@ -1097,8 +1120,9 @@ impl<'a> Checker<'a> {
                         let mut body = Body {
                             locals: b.locals,
                             block,
+                            loops: vec![LoopInfo::default(); b.loop_count],
                         };
-                        crate::moves::check(&self.program, &mut body)?;
+                        ownership(&self.program, &mut body, self.lenient, &mut self.first)?;
                         tests[k] = body;
                     }
                 }
@@ -1111,6 +1135,25 @@ impl<'a> Checker<'a> {
             t.body = body;
         }
         Ok(())
+    }
+}
+
+/// Владение тела (`moves.rs`): ошибка или, при проверке без остановки, первое нарушение —
+/// в `first`.
+fn ownership(
+    program: &Program,
+    body: &mut Body,
+    lenient: bool,
+    first: &mut Option<CheckError>,
+) -> R<()> {
+    if lenient {
+        let found = crate::moves::check_lenient(program, body);
+        if first.is_none() {
+            *first = found;
+        }
+        Ok(())
+    } else {
+        crate::moves::check(program, body)
     }
 }
 

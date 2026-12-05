@@ -82,11 +82,69 @@ fn invalid<T>(message: String) -> Result<T, Stop> {
 
 // ───────── входы ─────────
 
+/// Стек потока интерпретатора. Рекурсия идёт по вызовам и по вложенности блоков в каждом вызове,
+/// а уровень блока стоит до 1,3 КБ стека в выпускной сборке и около 10 КБ в отладочной
+/// (`ir-core.md`, «Тесты и пределы»). Стек берётся по программе: глубина вызовов на наибольшую
+/// вложенность блоков, с запасом, но не меньше `STACK_BYTES` и не больше `INTERP_STACK_MAX`.
+/// Под пределом адресного пространства (`ulimit -v`) стек резервируется сразу целиком, и
+/// программе без глубокой вложенности большой стек отнял бы место у кучи.
+pub fn stack_for(m: &Module, limits: &Limits) -> usize {
+    let per_level: usize = if cfg!(debug_assertions) {
+        16 * 1024
+    } else {
+        2 * 1024
+    };
+    let levels = block_depth(m) + 8;
+    limits
+        .depth
+        .saturating_mul(levels)
+        .saturating_mul(per_level)
+        .saturating_add(16 * 1024 * 1024)
+        .clamp(crate::stack::STACK_BYTES, crate::stack::INTERP_STACK_MAX)
+}
+
+/// Наибольшая вложенность блоков у функций и тестов модуля; обход без рекурсии.
+fn block_depth(m: &Module) -> usize {
+    let mut work: Vec<(&Block, usize)> = Vec::new();
+    for d in &m.decls {
+        match d {
+            Decl::Func(f) => work.push((&f.body, 1)),
+            Decl::Test(t) => work.push((&t.body, 1)),
+            Decl::Struct(_) | Decl::Enum(_) => {}
+        }
+    }
+    let mut best = 0;
+    while let Some((b, depth)) = work.pop() {
+        best = best.max(depth);
+        for s in &b.stmts {
+            match s {
+                Stmt::If {
+                    then, otherwise, ..
+                } => {
+                    work.push((then, depth + 1));
+                    work.push((otherwise, depth + 1));
+                }
+                Stmt::Switch {
+                    cases, otherwise, ..
+                } => {
+                    work.extend(cases.iter().map(|c| (&c.body, depth + 1)));
+                    if let Some(o) = otherwise {
+                        work.push((o, depth + 1));
+                    }
+                }
+                Stmt::Loop { body, .. } => work.push((body, depth + 1)),
+                _ => {}
+            }
+        }
+    }
+    best
+}
+
 /// Выполняет тесты модуля по порядку, каждый отдельно и со своим бюджетом шагов. Ошибка —
 /// если модуль нельзя исполнять совсем: другая версия IR, имя объявлено дважды.
 pub fn run_tests(m: &Module, limits: Limits) -> Result<Vec<TestResult>, Stop> {
     let m = m.clone();
-    crate::stack::run(move || {
+    crate::stack::run_with(stack_for(&m, &limits), move || {
         let prog = Program::new(&m)?;
         let mut results = Vec::new();
         for d in &m.decls {
@@ -108,7 +166,7 @@ pub fn run_tests(m: &Module, limits: Limits) -> Result<Vec<TestResult>, Stop> {
 pub fn call(m: &Module, func: &str, args: Vec<Value>, limits: Limits) -> Result<Value, Stop> {
     let m = m.clone();
     let func = func.to_string();
-    crate::stack::run(move || {
+    crate::stack::run_with(stack_for(&m, &limits), move || {
         let prog = Program::new(&m)?;
         let mut machine = Machine::new(&prog, limits);
         machine.call_with_values(&func, args)

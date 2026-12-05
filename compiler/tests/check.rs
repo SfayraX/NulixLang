@@ -22,11 +22,54 @@ fn run(text: &str) -> Result<Program, (u32, String)> {
     check(&file).map_err(|e| (e.line, e.message))
 }
 
-fn accepted(text: &str) -> Program {
+/// Программа принята проверкой исходника.
+fn checked(text: &str) -> Program {
     match run(text) {
         Ok(program) => program,
         Err((line, message)) => panic!("отвергнуто, строка {}: {}\n{}", line, message, text),
     }
+}
+
+/// Программа принята, её перевод в IR принимает проверщик, текст IR читается обратно тем же
+/// модулем, а тесты программы проходят в интерпретаторе (раздел 8: в части 5 правильные
+/// программы проходят перевод, проверщик и интерпретатор).
+fn accepted(text: &str) -> Program {
+    let program = checked(text);
+    let module = match nulixc::lower::lower(&program) {
+        Ok(module) => module,
+        Err(e) => panic!("перевод: {}\n{}", e.message, text),
+    };
+    if let Err(e) = nulixc::verify::verify(&module) {
+        panic!(
+            "проверщик отверг перевод: {}: {}\n{}\n{}",
+            e.at,
+            e.message,
+            text,
+            nulixc::ir_text::print(&module)
+        );
+    }
+    // текст IR читается обратно тем же модулем
+    let text_ir = nulixc::ir_text::print(&module);
+    assert!(
+        nulixc::ir_text::parse(&text_ir).ok().as_ref() == Some(&module),
+        "текст IR читается не тем модулем\n{}",
+        text_ir
+    );
+    match nulixc::interp::run_tests(&module, nulixc::interp::Limits::default()) {
+        Ok(results) => {
+            for r in results {
+                assert!(
+                    r.stop.is_none(),
+                    "тест {:?}: {:?}\n{}",
+                    r.name,
+                    r.stop,
+                    text
+                );
+            }
+        }
+        Err(stop) => panic!("модуль не исполняется: {:?}\n{}", stop, text),
+    }
+    program
 }
 
 fn rejected(text: &str, line: u32, message: &str) {
@@ -3306,7 +3349,8 @@ fn wide_matches_are_checked_in_near_linear_time() {
     tuple.push_str("\t\telse { 0 }\n\t}\n}\n");
     for text in [enum_all, pairs, full, tuple] {
         let start = std::time::Instant::now();
-        accepted(&text);
+        // только проверка: время перевода держит tests/lower.rs
+        checked(&text);
         // с большим запасом: на этих match квадратичная проверка шла минутами
         assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }
@@ -3461,6 +3505,46 @@ const MOVES_REJECTED: &[(&str, u32, &str)] = &[
         "func f(c: bool) {\n\tvar s = mk_s()\n\teat(s.a)\n\tif c {\n\t\ts.b = mk()\n\t}\n\tsee_s(s)\n}\n",
         7,
         "из s перемещено s.a в строке 3: целиком s не используют, пока s.a не записано заново (E0382)",
+    ),
+    (
+        "func f() {\n\tvar w = W(s: mk_s(), t: mk())\n\teat_s(w.s)\n\teat(w.t)\n\tw.t = mk()\n}\n",
+        5,
+        "у w перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
+        "func f(c: bool) {\n\tvar w = W(s: mk_s(), t: mk())\n\tif c {\n\t\teat_s(w.s)\n\t} else {\n\t\teat(w.t)\n\t}\n\tw.s = mk_s()\n}\n",
+        8,
+        "у w перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
+        "struct Wide {\n\tf0: T\n\tf1: T\n\tf2: T\n\tf3: T\n\tf4: T\n\tf5: T\n\tf6: T\n\tf7: T\n\tf8: T\n\tf9: T\n\tf10: T\n\tf11: T\n\tf12: T\n\tf13: T\n\tf14: T\n\tf15: T\n\tf16: T\n\tf17: T\n\tf18: T\n\tf19: T\n}\nfunc mk_wide() -> Wide {\n\tWide(f0: mk(), f1: mk(), f2: mk(), f3: mk(), f4: mk(), f5: mk(), f6: mk(), f7: mk(), f8: mk(), f9: mk(), f10: mk(), f11: mk(), f12: mk(), f13: mk(), f14: mk(), f15: mk(), f16: mk(), f17: mk(), f18: mk(), f19: mk())\n}\nfunc f() {\n\tvar w = mk_wide()\n\teat(w.f0)\n\teat(w.f1)\n\teat(w.f2)\n\teat(w.f3)\n\teat(w.f4)\n\teat(w.f5)\n\teat(w.f6)\n\teat(w.f7)\n\teat(w.f8)\n\teat(w.f9)\n\teat(w.f10)\n\teat(w.f11)\n\teat(w.f12)\n\teat(w.f13)\n\teat(w.f14)\n\teat(w.f15)\n\teat(w.f16)\n\teat(w.f17)\n\teat(w.f18)\n\teat(w.f19)\n\tw.f0 = mk()\n}\n",
+        48,
+        "у w перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
+        "struct Pair {\n\ta: T\n\tb: T\n}\nstruct Box2 {\n\tp: Pair\n\tt: T\n}\nfunc f() {\n\tvar q = Box2(p: Pair(a: mk(), b: mk()), t: mk())\n\teat(q.p.a)\n\teat(q.p.b)\n\teat(q.t)\n\tq.t = mk()\n}\n",
+        14,
+        "у q перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
+        "struct Pair {\n\ta: T\n\tb: T\n}\nstruct Box2 {\n\tp: Pair\n\tt: T\n}\nfunc f() {\n\tvar q = Box2(p: Pair(a: mk(), b: mk()), t: mk())\n\teat(q.p.a)\n\teat(q.p.b)\n\tq.p.a = mk()\n}\n",
+        13,
+        "у q.p перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
+        "struct Pair {\n\ta: T\n\tb: T\n}\nstruct Box2 {\n\tp: Pair\n\tt: T\n}\nfunc f(c: bool) {\n\tvar q = Box2(p: Pair(a: mk(), b: mk()), t: mk())\n\teat(q.t)\n\tif c {\n\t\teat(q.p.a)\n\t} else {\n\t\teat(q.p.b)\n\t}\n\tq.t = mk()\n}\n",
+        17,
+        "у q перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
+        "struct Pair {\n\ta: T\n\tb: T\n}\nstruct Box2 {\n\tp: Pair\n\tt: T\n}\nfunc f(c: bool, d: bool) {\n\tvar q = Box2(p: Pair(a: mk(), b: mk()), t: mk())\n\teat(q.p.a)\n\teat(q.p.b)\n\teat(q.t)\n\tif c {\n\t\tif d {\n\t\t\tq = Box2(p: Pair(a: mk(), b: mk()), t: mk())\n\t\t}\n\t}\n\tq.t = mk()\n}\n",
+        19,
+        "у q перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
+    (
+        "struct Pair {\n\ta: T\n\tb: T\n}\nfunc f(c: bool) {\n\tvar r = Pair(a: mk(), b: mk())\n\teat(r.a)\n\tif c {\n\t\tr.b = mk()\n\t}\n\teat(r.b)\n\tr.a = mk()\n}\n",
+        12,
+        "у r перемещены все поля: его наполняют только записью целиком (решение 33)",
     ),
     (
         "func f() {\n\tlet t = mk()\n\teat(t)\n\tsee(t)\n}\n",
@@ -3820,6 +3904,11 @@ const MOVES_REJECTED: &[(&str, u32, &str)] = &[
         "t перемещено в прошлом проходе цикла, в строке 7: к следующему проходу его записывают заново (E0382)",
     ),
     (
+        "func f(c: bool) {\n\tvar t = mk()\n\tvar u = mk()\n\tloop {\n\t\teat(t)\n\t\tloop {\n\t\t\tu = mk()\n\t\t\teat(u)\n\t\t\tsee(t)\n\t\t\tt = mk()\n\t\t\tif c {\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+        9,
+        "t перемещено в строке 5: перемещённое не читают и не отдают, пока не запишут заново (E0382)",
+    ),
+    (
         "func f(c: bool) {\n\tvar s = mk_s()\n\teat(s.b)\n\tloop {\n\t\tsee(s.a)\n\t\twhile c {\n\t\t\teat(s.a)\n\t\t}\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
         5,
         "s.a перемещено в прошлом проходе цикла, в строке 7: к следующему проходу его записывают заново (E0382)",
@@ -4073,6 +4162,11 @@ const MOVES_REJECTED: &[(&str, u32, &str)] = &[
         5,
         "s перемещено целиком в строке 4: его наполняют только записью целиком (E0382)",
     ),
+    (
+        "func f(c: bool) {\n\tvar w = W(s: mk_s(), t: mk())\n\tloop {\n\t\teat_s(w.s)\n\t\teat(w.t)\n\t\tw.t = mk()\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+        6,
+        "у w перемещены все поля: его наполняют только записью целиком (решение 33)",
+    ),
 ];
 
 /// Правильные случаи на тех же объявлениях: каждый принимается.
@@ -4177,6 +4271,14 @@ const MOVES_ACCEPTED: &[&str] = &[
     "func f(c: bool) {\n\tlet e = mk_e()\n\tmatch e {\n\t\tcase A(t) if (if c {\n\t\t\tlet v = mk()\n\t\t\tok(v)\n\t\t} else {\n\t\t\tfalse\n\t\t}) {}\n\t\telse {}\n\t}\n}\n",
     // одно место дважды отдаётся одному вызову для чтения
     "func f() {\n\tlet t = mk()\n\tread_read(t, t)\n}\n",
+    // запись без всех полей наполняется целиком (решение 33)
+    "func f(c: bool) {\n\tvar w = W(s: mk_s(), t: mk())\n\teat_s(w.s)\n\teat(w.t)\n\tif c {\n\t\tsee(mk())\n\t}\n\tw = W(s: mk_s(), t: mk())\n\tlet u = w\n}\n",
+    // у вложенной записи остаётся простое поле: её наполняют частями (решение 33)
+    "func f() {\n\tvar w = W(s: mk_s(), t: mk())\n\teat(w.s.a)\n\teat(w.s.b)\n\tw.s.a = mk()\n\tw.s.b = mk()\n\tlet u = w\n}\n",
+    // у записи на 20 полей забраны не все: в часть пишут (решение 33)
+    "struct Wide {\n\tf0: T\n\tf1: T\n\tf2: T\n\tf3: T\n\tf4: T\n\tf5: T\n\tf6: T\n\tf7: T\n\tf8: T\n\tf9: T\n\tf10: T\n\tf11: T\n\tf12: T\n\tf13: T\n\tf14: T\n\tf15: T\n\tf16: T\n\tf17: T\n\tf18: T\n\tf19: T\n}\nfunc mk_wide() -> Wide {\n\tWide(f0: mk(), f1: mk(), f2: mk(), f3: mk(), f4: mk(), f5: mk(), f6: mk(), f7: mk(), f8: mk(), f9: mk(), f10: mk(), f11: mk(), f12: mk(), f13: mk(), f14: mk(), f15: mk(), f16: mk(), f17: mk(), f18: mk(), f19: mk())\n}\nfunc f() {\n\tvar w = mk_wide()\n\teat(w.f0)\n\teat(w.f1)\n\teat(w.f2)\n\teat(w.f3)\n\teat(w.f4)\n\teat(w.f5)\n\teat(w.f6)\n\teat(w.f7)\n\teat(w.f8)\n\teat(w.f9)\n\teat(w.f10)\n\teat(w.f11)\n\teat(w.f12)\n\teat(w.f13)\n\teat(w.f14)\n\teat(w.f15)\n\teat(w.f16)\n\teat(w.f17)\n\teat(w.f18)\n\tw.f0 = mk()\n\tlet k = w.f0\n}\n",
+    // вложенная запись без всех полей наполняется целиком (решение 33)
+    "struct Pair {\n\ta: T\n\tb: T\n}\nstruct Box2 {\n\tp: Pair\n\tt: T\n}\nfunc f() {\n\tvar q = Box2(p: Pair(a: mk(), b: mk()), t: mk())\n\teat(q.p.a)\n\teat(q.p.b)\n\tq.p = Pair(a: mk(), b: mk())\n\tlet u = q\n}\n",
 ];
 
 #[test]
@@ -4198,6 +4300,55 @@ fn wrong_ownership_is_rejected() {
 fn right_ownership_is_accepted() {
     for body in MOVES_ACCEPTED {
         accepted(&format!("{}{}", MOVES_PRELUDE, body));
+    }
+}
+
+/// Места из `LoopInfo::emptied`: номер имени и номера полей.
+type Emptied = &'static [(usize, &'static [usize])];
+
+#[test]
+fn loops_name_what_their_body_may_leave_empty() {
+    // Body::loops: места, которые в начале прохода могут быть пусты, а при входе в цикл есть или
+    // тоже могут быть пусты, но тело их касается, — имя и номера полей (spec/core-ir.md,
+    // решение 2)
+    let cases: &[(&str, Emptied)] = &[
+        // наполнено к следующему проходу на каждом пути
+        (
+            "func f(c: bool) {\n\tvar t = mk()\n\tloop {\n\t\teat(t)\n\t\tt = mk()\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+            &[],
+        ),
+        // забрано в теле и не наполнено к следующему проходу
+        (
+            "func f(c: bool) {\n\tvar t = mk()\n\twhile c {\n\t\tt = mk()\n\t\teat(t)\n\t}\n}\n",
+            &[(1, &[])],
+        ),
+        // поле записи: имя и номер поля
+        (
+            "func f(c: bool) {\n\tvar s = mk_s()\n\tloop {\n\t\ts.a = mk()\n\t\teat(s.a)\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+            &[(1, &[0])],
+        ),
+        // пусто уже при входе: не названо, если тело его не касается
+        (
+            "func f(c: bool) {\n\tvar t = mk()\n\teat(t)\n\tloop {\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+            &[],
+        ),
+        // и названо, если тело его пишет и забирает: перевод может держать его на входе, когда
+        // знает больше проверки владения (решение 5 spec/core-ir.md)
+        (
+            "func f(c: bool) {\n\tvar t = mk()\n\teat(t)\n\tloop {\n\t\tt = mk()\n\t\teat(t)\n\t\tif c {\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+            &[(1, &[])],
+        ),
+    ];
+    for (body, want) in cases {
+        let p = accepted(&format!("{}{}", MOVES_PRELUDE, body));
+        let f = p.funcs.iter().find(|f| f.name == "f").expect("нет f");
+        let got: Vec<(usize, Vec<usize>)> = f.body.loops[0]
+            .emptied
+            .iter()
+            .map(|fp| (fp.base, fp.fields.clone()))
+            .collect();
+        let want: Vec<(usize, Vec<usize>)> = want.iter().map(|(b, fs)| (*b, fs.to_vec())).collect();
+        assert_eq!(got, want, "{}", body);
     }
 }
 
@@ -4592,7 +4743,9 @@ fn ownership_is_checked_in_near_linear_time() {
     fields.push_str("}\n");
     for text in [many, wide, deep, fields] {
         let start = std::time::Instant::now();
-        stack::run_scoped(|| accepted(&text));
+        // только проверка: время перевода держит tests/lower.rs, а у записи на 20 000 полей
+        // состояния IR после каждой ветви называют все оставшиеся поля (spec/core-ir.md)
+        stack::run_scoped(|| checked(&text));
         // с большим запасом: при копии всего состояния на каждой ветви время росло квадратично —
         // 3000 имён и ветвей шли 0,6 с в выпускной сборке, а 20 000 полей с ветвями — 3,9 с
         assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
@@ -4613,7 +4766,8 @@ fn long_field_paths_do_not_grow_the_stack() {
         ));
     }
     text.push_str(&format!(
-        "struct C{} {{\n\ta: U\n}}\nfunc eat(take u: U) {{\n}}\n",
+        // простое поле b не даёт забрать из последней записи все поля (решение 33)
+        "struct C{} {{\n\ta: U\n\tb: i64\n}}\nfunc eat(take u: U) {{\n}}\n",
         n
     ));
     let deep = format!("x{}.a", ".next".repeat(n));
@@ -4633,7 +4787,8 @@ fn long_field_paths_do_not_grow_the_stack() {
         "func both(take x: C0, c: bool) {{\n\teat({0})\n\tloop {{\n\t\tif c {{\n\t\t\teat({1})\n\t\t\t{1} = U(v: 0)\n\t\t}}\n\t\tif c {{\n\t\t\tbreak\n\t\t}}\n\t}}\n}}\n",
         deep, near
     ));
-    let program = stack::run_scoped(|| accepted(&text));
+    // только проверка: состояния IR называли бы каждое поле на пути из 5 000 полей
+    let program = stack::run_scoped(|| checked(&text));
     let mut funcs = program.funcs.clone();
     for func in &mut funcs {
         let name = func.name.clone();

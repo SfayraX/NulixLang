@@ -18,6 +18,9 @@
 //! Попутно у каждого использования места и части временного значения ставится, что с ним
 //! делается: копия, перемещение или заимствование (`core::Use`). Это читает перевод в IR.
 //!
+//! Для сверки с проверщиком IR тело можно пройти без остановки (`check_lenient`): нарушения
+//! ведут себя как при поиске состояния цикла, первое запоминается, разметка стоит во всём теле.
+//!
 //! Рекурсия идёт по вложенности дерева, и её ограничивает предел вложенности разборщика.
 //! Длину пути из полей разборщик не ограничивает (`spec/grammar.md`, раздел 3), поэтому путь,
 //! слияние и сравнение состояний обходятся без рекурсии, а уничтожение спускается рекурсией
@@ -28,8 +31,8 @@ use std::rc::Rc;
 
 use crate::check::CheckError;
 use crate::core::{
-    Arg, Block, Body, Expr, ExprKind, FuncId, Local, LocalId, LocalKind, LoopId, Match, Pattern,
-    PatternKind, Place, Program, Step, Stmt, StmtKind, TuplePattern, Type, TypeKind, Use,
+    Arg, Block, Body, Expr, ExprKind, FieldPath, FuncId, Local, LocalId, LocalKind, LoopId, Match,
+    Pattern, PatternKind, Place, Program, Step, Stmt, StmtKind, TuplePattern, Type, TypeKind, Use,
     VariantValue,
 };
 use crate::ir::Mode;
@@ -38,9 +41,33 @@ type R<T> = Result<T, CheckError>;
 
 /// Проверяет владение в теле и ставит у использований мест, что с ними делается.
 pub fn check(p: &Program, body: &mut Body) -> R<()> {
-    let Body { locals, block } = body;
+    walk(p, body, false).map(|_| ())
+}
+
+/// То же, но без остановки на нарушениях: тело проходится целиком, как при поиске состояния
+/// цикла, — перемещение с нарушением не выполняется, — и отдаётся первое нарушение. Разметка
+/// использований стоит во всём теле. Только для сверки с проверщиком IR
+/// (`check::check_lenient`): тело с нарушением не исполняют.
+pub fn check_lenient(p: &Program, body: &mut Body) -> Option<CheckError> {
+    walk(p, body, true).unwrap_or_else(Some)
+}
+
+fn walk(p: &Program, body: &mut Body, lenient: bool) -> R<Option<CheckError>> {
+    let Body {
+        locals,
+        block,
+        loops,
+    } = body;
     let mut w = Walker::new(p, locals);
-    w.block(block)
+    w.lenient = lenient;
+    w.block(block)?;
+    // что тело каждого цикла может оставить пустым к следующему проходу — для перевода в IR
+    for (id, emptied) in w.emptied {
+        if let Some(info) = loops.get_mut(id) {
+            info.emptied = emptied;
+        }
+    }
+    Ok(w.first)
 }
 
 // ───────── состояние ─────────
@@ -105,8 +132,25 @@ const FAN: usize = 1 << BITS;
 enum Trie {
     /// Состояние по одному номеру; `Node::Full` не хранится.
     Leaf(Node),
-    /// Ветви по очередному разряду номера, от старшего.
-    Inner([Option<Rc<Trie>>; FAN]),
+    /// Ветви по очередному разряду номера, от старшего, и сколько номеров ниже пусто.
+    Inner([Option<Rc<Trie>>; FAN], usize),
+}
+
+/// Сколько номеров поддерева пусто: перемещено целиком или, у записи, пусто каждое поле
+/// (решение 33) — в IR после слияния у такой записи не остаётся названных частей.
+fn empty_in(t: &Option<Rc<Trie>>) -> usize {
+    match t.as_deref() {
+        Some(Trie::Leaf(Node::Moved(_))) => 1,
+        Some(Trie::Leaf(Node::Parts(fields))) => usize::from(fields.all_empty()),
+        Some(Trie::Inner(_, n)) => *n,
+        _ => 0,
+    }
+}
+
+/// Узел из ветвей: счёт пустого складывается из ветвей.
+fn inner(children: [Option<Rc<Trie>>; FAN]) -> Rc<Trie> {
+    let n = children.iter().map(empty_in).sum();
+    Rc::new(Trie::Inner(children, n))
 }
 
 impl Trie {
@@ -117,7 +161,7 @@ impl Trie {
             Rc::strong_count(t) == 1 && !matches!(&**t, Trie::Leaf(Node::Full | Node::Moved(_)))
         };
         match self {
-            Trie::Inner(children) => {
+            Trie::Inner(children, _) => {
                 for child in children.iter_mut() {
                     if child.as_ref().is_some_and(last) {
                         out.extend(child.take());
@@ -166,6 +210,8 @@ struct Map {
     /// Разрядов в номере: дерево покрывает номера меньше `FAN^depth`.
     depth: u32,
     root: Option<Rc<Trie>>,
+    /// Сколько полей у записи, чьи поля здесь; у дерева имён — 0.
+    fields: usize,
 }
 
 impl Map {
@@ -184,7 +230,7 @@ impl Map {
         for level in (0..self.depth).rev() {
             let digit = (id >> (level * BITS)) & (FAN - 1);
             t = match &**t {
-                Trie::Inner(children) => match &children[digit] {
+                Trie::Inner(children, _) => match &children[digit] {
                     Some(c) => c,
                     None => return &FULL,
                 },
@@ -193,8 +239,13 @@ impl Map {
         }
         match &**t {
             Trie::Leaf(node) => node,
-            Trie::Inner(_) => &FULL,
+            Trie::Inner(..) => &FULL,
         }
+    }
+
+    /// Пусто каждое поле записи (решение 33).
+    fn all_empty(&self) -> bool {
+        self.fields > 0 && empty_in(&self.root) == self.fields
     }
 
     /// Наименьший номер с состоянием и это состояние.
@@ -202,7 +253,7 @@ impl Map {
         let mut t = self.root.as_ref()?;
         let mut id = 0;
         for _ in 0..self.depth {
-            let Trie::Inner(children) = &**t else {
+            let Trie::Inner(children, _) = &**t else {
                 return None;
             };
             let (digit, child) = children
@@ -214,7 +265,7 @@ impl Map {
         }
         match &**t {
             Trie::Leaf(node) => Some((id, node)),
-            Trie::Inner(_) => None,
+            Trie::Inner(..) => None,
         }
     }
 
@@ -224,7 +275,7 @@ impl Map {
             if let Some(root) = self.root.take() {
                 let mut children: [Option<Rc<Trie>>; FAN] = Default::default();
                 children[0] = Some(root);
-                self.root = Some(Rc::new(Trie::Inner(children)));
+                self.root = Some(inner(children));
             }
             self.depth += 1;
         }
@@ -257,14 +308,14 @@ fn put(t: Option<&Rc<Trie>>, id: usize, level: u32, node: Node) -> Option<Rc<Tri
     }
     let digit = (id >> ((level - 1) * BITS)) & (FAN - 1);
     let mut children: [Option<Rc<Trie>>; FAN] = match t.map(|t| &**t) {
-        Some(Trie::Inner(c)) => c.clone(),
+        Some(Trie::Inner(c, _)) => c.clone(),
         _ => Default::default(),
     };
     children[digit] = put(children[digit].as_ref(), id, level - 1, node);
     if children.iter().all(Option::is_none) {
         None
     } else {
-        Some(Rc::new(Trie::Inner(children)))
+        Some(inner(children))
     }
 }
 
@@ -294,8 +345,9 @@ enum Task {
     Join(Option<Rc<Trie>>, Rc<Trie>),
     /// Собрать верхний узел из стека узлов: отмеченные в нём ветви берутся из стека итогов.
     Inner,
-    /// Собрать состояние записи из итога с вершины стека — дерева полей глубины `depth`.
-    Parts(u32),
+    /// Собрать состояние записи из итога с вершины стека — дерева полей глубины `depth` у записи
+    /// с `fields` полями.
+    Parts(u32, usize),
 }
 
 /// Узел, который собирается: ветви, известные сразу, и отметки ветвей, чьи итоги ещё считаются.
@@ -318,11 +370,12 @@ fn known(p: Option<&Rc<Trie>>, q: Option<&Rc<Trie>>, how: Join) -> Result<Option
     }
 }
 
-fn parts_leaf(depth: u32, root: Option<Rc<Trie>>) -> Option<Rc<Trie>> {
+fn parts_leaf(depth: u32, fields: usize, root: Option<Rc<Trie>>) -> Option<Rc<Trie>> {
     root.map(|root| {
         Rc::new(Trie::Leaf(Node::Parts(Map {
             depth,
             root: Some(root),
+            fields,
         })))
     })
 }
@@ -335,6 +388,7 @@ fn join_maps(a: &Map, b: &Map, how: Join) -> Map {
             return Map {
                 depth: x.depth,
                 root,
+                fields: x.fields,
             }
         }
         Err(task) => {
@@ -355,18 +409,19 @@ fn join_maps(a: &Map, b: &Map, how: Join) -> Map {
                             node.children[k] = done.pop().flatten();
                         }
                     }
-                    done.push(Some(Rc::new(Trie::Inner(node.children))));
+                    done.push(Some(inner(node.children)));
                 }
             }
-            Task::Parts(depth) => {
+            Task::Parts(depth, fields) => {
                 let root = done.pop().flatten();
-                done.push(parts_leaf(depth, root));
+                done.push(parts_leaf(depth, fields, root));
             }
         }
     }
     Map {
         depth: x.depth,
         root: done.pop().flatten(),
+        fields: x.fields,
     }
 }
 
@@ -381,8 +436,8 @@ fn join_step(
     let (a, b) = match (p.as_deref(), &*q) {
         (Some(Trie::Leaf(a)), Trie::Leaf(b)) => return join_node(a, b, how, tasks, done),
         (None, Trie::Leaf(b)) => return join_node(&FULL, b, how, tasks, done),
-        (Some(Trie::Inner(a)), Trie::Inner(b)) => (Some(a), b),
-        (None, Trie::Inner(b)) => (None, b),
+        (Some(Trie::Inner(a, _)), Trie::Inner(b, _)) => (Some(a), b),
+        (None, Trie::Inner(b, _)) => (None, b),
         // у деревьев одной глубины листья на одном уровне
         _ => return done.push(p.clone()),
     };
@@ -450,9 +505,9 @@ fn descend(
     done: &mut Vec<Option<Rc<Trie>>>,
 ) {
     match known(xs.and_then(|xs| xs.root.as_ref()), ys.root.as_ref(), how) {
-        Ok(root) => done.push(parts_leaf(ys.depth, root)),
+        Ok(root) => done.push(parts_leaf(ys.depth, ys.fields, root)),
         Err(task) => {
-            tasks.push(Task::Parts(ys.depth));
+            tasks.push(Task::Parts(ys.depth, ys.fields));
             tasks.push(task);
         }
     }
@@ -504,7 +559,7 @@ fn same_maps(a: &Map, b: &Map) -> bool {
     }
     while let Some((x, y)) = pairs.pop() {
         match (&*x, &*y) {
-            (Trie::Inner(a), Trie::Inner(b)) => {
+            (Trie::Inner(a, _), Trie::Inner(b, _)) => {
                 for (u, v) in a.iter().zip(b) {
                     if !same_step(u.as_ref(), v.as_ref(), &mut pairs) {
                         return false;
@@ -542,6 +597,79 @@ fn same_step(
         }
         _ => false,
     }
+}
+
+/// Места, перемещённые в `head`, но не в `entry`, и места, перемещённые и там, и там, которые тело
+/// забирает (а забрать может, только прежде записав): каждое — имя и номера полей. Второе нужно,
+/// когда перевод знает больше проверки: ветвь, которую решение 5 `core-ir.md` заменяет аварией,
+/// для проверки владения достижима, и место, которое она забирает, перевод на входе в цикл
+/// держит. Тело забирает место, когда его лист в `head` новый: нетронутое поддерево у `entry` и
+/// `head` общее, а у места, которое тело только пишет, в `head` остаётся лист входа. Обход идёт
+/// без рекурсии и пропускает общие поддеревья. Пути копятся в одном списке шагов, где у каждого
+/// шага есть номер шага выше, и собираются только у найденных мест.
+fn emptied(entry: &Map, head: &Map) -> Vec<FieldPath> {
+    // шаг пути и номер шага выше; у имени шага выше нет
+    let mut trail: Vec<(usize, Option<usize>)> = Vec::new();
+    let path = |trail: &[(usize, Option<usize>)], at: usize| {
+        let mut steps = Vec::new();
+        let mut cur = Some(at);
+        while let Some(k) = cur {
+            steps.push(trail[k].0);
+            cur = trail[k].1;
+        }
+        steps.reverse();
+        FieldPath {
+            base: steps[0],
+            fields: steps[1..].to_vec(),
+        }
+    };
+    let mut out = Vec::new();
+    let mut maps = vec![(entry.clone(), head.clone(), None::<usize>)];
+    while let Some((e, h, up)) = maps.pop() {
+        let (e, h) = aligned(&e, &h);
+        let mut nodes = vec![(e.root, h.root, 0usize)];
+        while let Some((x, y, id)) = nodes.pop() {
+            let Some(y) = y else {
+                continue;
+            };
+            if x.as_ref().is_some_and(|x| Rc::ptr_eq(x, &y)) {
+                continue;
+            }
+            match &*y {
+                Trie::Inner(ys, _) => {
+                    for (k, c) in ys.iter().enumerate() {
+                        let xk = match x.as_deref() {
+                            Some(Trie::Inner(xs, _)) => xs[k].clone(),
+                            _ => None,
+                        };
+                        nodes.push((xk, c.clone(), (id << BITS) | k));
+                    }
+                }
+                Trie::Leaf(now) => {
+                    let before = match x.as_deref() {
+                        Some(Trie::Leaf(n)) => n,
+                        _ => &FULL,
+                    };
+                    if matches!(now, Node::Full) {
+                        continue;
+                    }
+                    trail.push((id, up));
+                    let at = trail.len() - 1;
+                    match (before, now) {
+                        (_, Node::Parts(ys)) => {
+                            let xs = match before {
+                                Node::Parts(xs) => xs.clone(),
+                                _ => Map::default(),
+                            };
+                            maps.push((xs, ys.clone(), Some(at)));
+                        }
+                        _ => out.push(path(&trail, at)),
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Первое по номеру перемещённое поле в записи, из которой перемещены поля, — путь к нему.
@@ -648,6 +776,12 @@ struct Walker<'a> {
     /// Идёт поиск состояния в начале цикла: нарушения не сообщаются, перемещение с нарушением
     /// не выполняется.
     quiet: bool,
+    /// Обход без остановки на нарушениях (`check_lenient`): нарушение запоминается в `first`,
+    /// и обход идёт дальше, как при поиске состояния цикла.
+    lenient: bool,
+    first: Option<CheckError>,
+    /// Для каждого цикла — места, которые есть при входе, а в начале прохода могут быть пусты.
+    emptied: HashMap<LoopId, Vec<FieldPath>>,
 }
 
 impl<'a> Walker<'a> {
@@ -664,6 +798,9 @@ impl<'a> Walker<'a> {
             freezes: Vec::new(),
             guards: Vec::new(),
             quiet: false,
+            lenient: false,
+            first: None,
+            emptied: HashMap::new(),
         }
     }
 
@@ -672,10 +809,15 @@ impl<'a> Walker<'a> {
         m.pass.is_some_and(|id| self.passes.contains(&id))
     }
 
-    /// Нарушение: ошибка, а пока ищется состояние цикла — ничего. Перемещение с нарушением
-    /// вызвавший после этого не выполняет.
-    fn violation(&self, line: u32, message: String) -> R<()> {
+    /// Нарушение: ошибка, а пока ищется состояние цикла — ничего; без остановки — первое
+    /// запоминается. Перемещение с нарушением вызвавший после этого не выполняет.
+    fn violation(&mut self, line: u32, message: String) -> R<()> {
         if self.quiet {
+            Ok(())
+        } else if self.lenient {
+            if self.first.is_none() {
+                self.first = Some(CheckError { line, message });
+            }
             Ok(())
         } else {
             Err(CheckError { line, message })
@@ -816,6 +958,9 @@ impl<'a> Walker<'a> {
         };
         self.quiet = !loud;
         self.state = if loud {
+            if entry.live && head.live {
+                self.emptied.insert(id, emptied(&entry.moved, &head.moved));
+            }
             self.pass(id, cond, body, &head)?.1
         } else {
             exit
@@ -1110,6 +1255,13 @@ impl<'a> Walker<'a> {
                     let text = self.place_text(place.base, &place.path[..k]);
                     return Some(whole_write_message(&text, self.earlier(*m), m.line));
                 }
+                Node::Parts(fields) if fields.all_empty() => {
+                    let text = self.place_text(place.base, &place.path[..k]);
+                    return Some(format!(
+                        "у {} перемещены все поля: его наполняют только записью целиком (решение 33)",
+                        text
+                    ));
+                }
                 Node::Parts(fields) => match step {
                     Step::Field(f) => node = fields.get(*f),
                     Step::Elem(_) => return None,
@@ -1117,6 +1269,17 @@ impl<'a> Walker<'a> {
             }
         }
         None
+    }
+
+    /// Сколько полей у записи типа `ty`; поля забирают только у записей.
+    fn field_count(&self, ty: &Type) -> usize {
+        match ty {
+            Type::Named(id) => match &self.p.types[*id].kind {
+                TypeKind::Struct(fs) => fs.len(),
+                TypeKind::Enum(_) => 0,
+            },
+            _ => 0,
+        }
     }
 
     /// Условие ветви не забирает мест, объявленных вне его (решение 31), и не меняет
@@ -1249,18 +1412,23 @@ impl<'a> Walker<'a> {
     fn mark_moved(&mut self, place: &Place, line: u32) {
         let mut chain: Vec<(Map, usize)> = Vec::new();
         let mut node = self.state.node(place.base).clone();
+        let mut ty = self.locals[place.base].ty.clone();
         for step in &place.path {
             let Step::Field(f) = step else {
                 return;
             };
             let fields = match node {
-                Node::Full => Map::default(),
+                Node::Full => Map {
+                    fields: self.field_count(&ty),
+                    ..Map::default()
+                },
                 Node::Parts(fields) => fields,
                 // путь уже перемещён: перемещать нечего
                 Node::Moved(_) => return,
             };
             node = fields.get(*f).clone();
             chain.push((fields, *f));
+            ty = self.step_type(&ty, step);
         }
         let mut cur = Node::Moved(Moved { line, pass: None });
         while let Some((mut fields, f)) = chain.pop() {
@@ -1278,14 +1446,16 @@ impl<'a> Walker<'a> {
         let mut node = self.state.node(place.base).clone();
         for step in &place.path {
             match (node, step) {
+                // запись с нарушением: перемещённое целиком, как и запись без всех полей,
+                // наполняется целиком
+                (Node::Moved(_), _) => break,
+                (Node::Parts(fields), _) if fields.all_empty() => break,
                 (Node::Parts(fields), Step::Field(f)) => {
                     node = fields.get(*f).clone();
                     chain.push((fields, *f));
                 }
                 // ниже целого всё цело; массив держится только целиком
                 (Node::Full, _) | (Node::Parts(_), Step::Elem(_)) => return,
-                // запись с нарушением: перемещённое целиком наполняется целиком
-                (Node::Moved(_), _) => break,
             }
         }
         let mut cur = Node::Full;

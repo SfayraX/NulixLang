@@ -7,6 +7,37 @@
 /// Размер стека рабочего потока: с запасом в несколько раз на предел вложенности.
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
 
+/// Наибольший стек интерпретатора: глубина вызовов по умолчанию (1000) на наибольшую
+/// вложенность исходника (256) — четверть миллиона уровней блоков, а уровень стоит до 1,3 КБ
+/// стека в выпускной сборке. Сколько взять у программы, решает интерпретатор по её вложенности.
+pub const INTERP_STACK_MAX: usize = 1024 * 1024 * 1024;
+
+/// Как `run`, но со стеком `bytes`; если поток с таким стеком система не даёт — со стеком
+/// `STACK_BYTES`.
+pub fn run_with<T, F>(bytes: usize, work: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    use std::sync::{Arc, Mutex};
+    // работа достаётся тому потоку, который удалось создать
+    let slot = Arc::new(Mutex::new(Some(work)));
+    for size in [bytes, STACK_BYTES] {
+        let mine = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
+            .stack_size(size)
+            .spawn(move || mine.lock().ok().and_then(|mut w| w.take()).map(|w| w()));
+        if let Ok(handle) = spawned {
+            match handle.join() {
+                Ok(Some(value)) => return value,
+                Ok(None) => break,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+    }
+    panic!("не удалось создать рабочий поток")
+}
+
 /// Выполняет работу на потоке с большим стеком и возвращает её результат.
 /// Авария внутри работы продолжается в вызывающем потоке.
 pub fn run<T, F>(work: F) -> T

@@ -474,6 +474,30 @@ const REJECTED_CASES: &[(&str, &str)] = &[
         "swap_unknown_variant",
         "o.Yes.0: вариант в o здесь неизвестен",
     ),
+    (
+        "after_switch_two",
+        "o.Yes.0.id: вариант в o здесь неизвестен",
+    ),
+    (
+        "after_switch_rewritten",
+        "o.Yes.0.id: вариант в o здесь неизвестен",
+    ),
+    (
+        "after_switch_block",
+        "o.Yes.0.id: вариант в o здесь неизвестен",
+    ),
+    (
+        "after_switch_write",
+        "o.Yes.0.id: вариант в o здесь неизвестен",
+    ),
+    (
+        "after_switch_else",
+        "o.Yes.0.id: вариант в o здесь неизвестен",
+    ),
+    (
+        "after_switch_back_edge",
+        "o.Yes.0.id: вариант в o здесь неизвестен",
+    ),
 ];
 
 #[test]

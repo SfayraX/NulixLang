@@ -4,7 +4,9 @@
 //! правильный IR из `tests/ir/{data,flow,order,runner}.ir`, портит его случайно по строкам
 //! (удалить, продублировать, поменять местами, заменить move/copy/borrow, подменить имя,
 //! поправить список `[held: …]`, вставить строку из другого места, сменить константу, вставить
-//! или убрать `drop`). Если порченый модуль читается и проверщик его ПРИНЯЛ, он исполняется в
+//! или убрать `drop`, вставить `swap` двух мест из операндов функции — в четверти случаев
+//! одного и того же; вставку `swap` добавил комплект повторной проверки рецензента 28 ноября
+//! 2026). Если порченый модуль читается и проверщик его ПРИНЯЛ, он исполняется в
 //! интерпретаторе: все тесты модуля и каждая функция без параметров `mut` на трёх наборах
 //! значений аргументов. Любая остановка «неверный IR» у принятого модуля — дыра в проверщике.
 //! Паника проверщика на разобранном модуле тоже считается ошибкой.
@@ -131,6 +133,34 @@ fn rename_one(line: &str, names: &[String], rng: &mut Rng, pool: &[String]) -> O
     Some(out)
 }
 
+/// Места-операнды (после move/copy/borrow) в функции, где стоит строка `i`.
+fn place_pool(lines: &[String], i: usize) -> Vec<String> {
+    let mut start = i;
+    while start > 0 && !(lines[start].starts_with("func ") || lines[start].starts_with("test ")) {
+        start -= 1;
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut j = start + 1;
+    while j < lines.len() && !lines[j].starts_with('}') {
+        for kw in ["move ", "copy ", "borrow mut ", "borrow "] {
+            let mut rest = lines[j].as_str();
+            while let Some(p) = rest.find(kw) {
+                let after = &rest[p + kw.len()..];
+                let end = after.find([',', ')', ' ']).unwrap_or(after.len());
+                let place = after[..end].trim();
+                if !place.is_empty() && !place.starts_with("const") {
+                    out.push(place.to_string());
+                }
+                rest = &after[end..];
+            }
+        }
+        j += 1;
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn mutate(lines: &mut Vec<String>, rng: &mut Rng) -> bool {
     let body: Vec<usize> = (0..lines.len())
         .filter(|&i| {
@@ -144,7 +174,7 @@ fn mutate(lines: &mut Vec<String>, rng: &mut Rng) -> bool {
     }
     let i = body[rng.below(body.len())];
     let vars = vars_of(lines, i);
-    let kind = rng.below(10);
+    let kind = rng.below(14);
     match kind {
         0 => {
             if has_braces(&lines[i]) {
@@ -282,6 +312,21 @@ fn mutate(lines: &mut Vec<String>, rng: &mut Rng) -> bool {
             let ind = " ".repeat(indent(&lines[i]));
             let v = vars[rng.below(vars.len())].clone();
             lines.insert(i, format!("{}drop {}", ind, v));
+        }
+        10..=12 => {
+            // вставить swap двух мест функции
+            let pool = place_pool(lines, i);
+            if pool.is_empty() {
+                return false;
+            }
+            let a = pool[rng.below(pool.len())].clone();
+            let b = if rng.below(4) == 0 {
+                a.clone()
+            } else {
+                pool[rng.below(pool.len())].clone()
+            };
+            let ind = " ".repeat(indent(&lines[i]));
+            lines.insert(i, format!("{}swap {}, {}", ind, a, b));
         }
         _ => {
             // удалить именно drop
