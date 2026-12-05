@@ -43,6 +43,11 @@
 9.28	a
 9.28	i
 9.28	f()
+9.28	mut
+9.28	_
+9.28	match
+9.28	match mut
+9.28	match a[i] { case x { … } }
 9.29	and
 9.29	or
 9.29	if

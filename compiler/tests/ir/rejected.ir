@@ -420,3 +420,88 @@ func swap_unknown_variant(o: Opt take) {
   drop t
   drop o
 }
+
+; вариант после switch известен, только если к слиянию дошла одна ветка case
+func after_switch_two(o: Opt) -> i64 {
+  switch o {
+    case Yes { }
+    case No { }
+  } [held:]
+  r: i64 = copy o.Yes.0.id
+  return copy r
+}
+
+; ветка case, дошедшая до слияния, переписала место
+func after_switch_rewritten(o: Opt take) -> i64 {
+  switch o {
+    case Yes {
+      drop o
+      o = make Opt.No
+    }
+    else {
+      drop o
+      return const 0
+    }
+  } [held: o]
+  r: i64 = copy o.Yes.0.id
+  drop o
+  return copy r
+}
+
+; известное после switch кончается с блоком, где стоит switch
+func after_switch_block(o: Opt, c: bool) -> i64 {
+  if c {
+    switch o {
+      case Yes { }
+      else {
+        return const 0
+      }
+    } [held:]
+  } else {
+    return const 1
+  } [held:]
+  r: i64 = copy o.Yes.0.id
+  return copy r
+}
+
+; запись после switch делает вариант неизвестным
+func after_switch_write(o: Opt take) -> i64 {
+  switch o {
+    case Yes { }
+    else {
+      drop o
+      return const 0
+    }
+  } [held: o]
+  drop o
+  o = make Opt.No
+  r: i64 = copy o.Yes.0.id
+  drop o
+  return copy r
+}
+
+; дошедший до слияния else варианта не даёт
+func after_switch_else(o: Opt) -> i64 {
+  switch o {
+    case No {
+      return const 0
+    }
+    else { }
+  } [held:]
+  r: i64 = copy o.Yes.0.id
+  return copy r
+}
+
+; известное после switch в теле цикла не переходит на начало следующего прохода
+func after_switch_back_edge(o: Opt) -> i64 {
+  loop L [held:] {
+    r: i64 = copy o.Yes.0.id
+    switch o {
+      case Yes { }
+      else {
+        break L
+      }
+    } [held:]
+  } [held:]
+  return const 0
+}
