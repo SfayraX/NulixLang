@@ -21,6 +21,9 @@ pub struct VerifyError {
 
 type R<T> = Result<T, VerifyError>;
 
+/// Окончание отказа для записей опыта шага 3, которые проверщик ещё не умеет проверять.
+const STEP3: &str = "опыт шага 3 (spec/ir-borrows.md): проверщик пока не принимает";
+
 /// Проверяет модуль целиком. Проверка рекурсивна по вложенности блоков и типов, поэтому
 /// идёт на потоке с большим стеком (`stack::run_scoped`), как разбор и интерпретатор.
 pub fn verify(m: &Module) -> R<()> {
@@ -208,6 +211,7 @@ impl<'m> Decls<'m> {
             Type::Array(t, _) => self.check_type(t),
             Type::Named(n) if self.is_type(n) => Ok(()),
             Type::Named(n) => Err(format!("нет типа {}", n)),
+            Type::Ref { .. } => Err(format!("ссылка {} — {}", ir_text::ty(t), STEP3)),
         }
     }
 
@@ -310,7 +314,7 @@ impl<'m> Decls<'m> {
             Type::Named(n) => out.push(n),
             Type::Tuple(ts) => ts.iter().for_each(|t| Self::contained(t, out)),
             Type::Array(t, _) => Self::contained(t, out),
-            Type::Scalar(_) | Type::Unit => {}
+            Type::Scalar(_) | Type::Unit | Type::Ref { .. } => {}
         }
     }
 
@@ -384,6 +388,7 @@ impl<'m> Decls<'m> {
                 (_, Some(e)) => e.copy,
                 _ => false,
             },
+            Type::Ref { mutable, .. } => !mutable,
         }
     }
 
@@ -487,6 +492,7 @@ fn written(b: &Block, out: &mut Vec<Place>) {
                 lent(value, out);
                 out.push(Place {
                     base: name.clone(),
+                    deref: false,
                     path: Vec::new(),
                 });
             }
@@ -516,6 +522,7 @@ fn written(b: &Block, out: &mut Vec<Place>) {
             Stmt::Loop { body, .. } => written(body, out),
             Stmt::Local { .. }
             | Stmt::Drop(_)
+            | Stmt::End(_)
             | Stmt::Return(_)
             | Stmt::Break(_)
             | Stmt::Continue(_)
@@ -862,6 +869,12 @@ impl<'d, 'm> Body<'d, 'm> {
     /// кортежей — без повторов и пересечений; место, у которого названы все части, пишется
     /// целиком.
     fn record(&self, rec: &State) -> R<St> {
+        if let Some(l) = rec.loans.first() {
+            return self.fail(format!(
+                "заём {} в записанном состоянии — {}",
+                l.name, STEP3
+            ));
+        }
         let mut st = St::new();
         let mut listed: Vec<(&Place, Vec<Step>)> = Vec::new();
         for p in &rec.held {
@@ -966,6 +979,9 @@ impl<'d, 'm> Body<'d, 'm> {
     /// переменной-номера проверяется значение.
     fn place_path(&self, st: &St, p: &Place, indices: bool) -> R<(Vec<Step>, Type)> {
         let text = ir_text::place(p);
+        if p.deref {
+            return self.fail(format!("место {} через ссылку — {}", text, STEP3));
+        }
         let mut ty = match self.types.get(&p.base) {
             Some(t) => t.clone(),
             None => return self.fail(format!("нет переменной {}", p.base)),
@@ -990,6 +1006,7 @@ impl<'d, 'm> Body<'d, 'm> {
                     };
                     let prefix = Place {
                         base: p.base.clone(),
+                        deref: p.deref,
                         path: p.path[..i].to_vec(),
                     };
                     match self.facts.iter().rev().find(|f| f.live && f.place == prefix) {
@@ -1223,7 +1240,14 @@ impl<'d, 'm> Body<'d, 'm> {
                 self.operand(st, arg, &Type::Scalar(*from))?;
                 self.same_type(&Type::Scalar(*to), expected)
             }
-            Rhs::Call { func, args } => {
+            Rhs::Call {
+                func,
+                args,
+                awaited,
+            } => {
+                if *awaited {
+                    return self.fail(format!("await call {} — {}", func, STEP3));
+                }
                 let f = self.func(func)?;
                 if self.d.is_never(&f.result) {
                     return self.fail(format!(
@@ -1514,6 +1538,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 st.insert(name.clone(), Held::Full);
                 self.kill_facts(&Place {
                     base: name.clone(),
+                    deref: false,
                     path: Vec::new(),
                 });
             }
@@ -1533,7 +1558,14 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
                 self.set(st, &place.base, &steps, Held::Empty)?;
             }
-            Stmt::Call { func, args } => {
+            Stmt::Call {
+                func,
+                args,
+                awaited,
+            } => {
+                if *awaited {
+                    return self.fail(format!("await call {} — {}", func, STEP3));
+                }
                 let f = self.func(func)?;
                 let never = self.d.is_never(&f.result);
                 if f.result != Type::Unit && !never {
@@ -1631,6 +1663,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 return Ok(false);
             }
             Stmt::Crash(_) => return Ok(false),
+            Stmt::End(r) => return self.fail(format!("end {} — {}", r, STEP3)),
         }
         Ok(true)
     }

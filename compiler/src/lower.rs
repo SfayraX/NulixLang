@@ -778,6 +778,7 @@ impl<'a> FnLower<'a> {
     fn ir_place(&self, pl: &PlaceRef) -> ir::Place {
         ir::Place {
             base: self.vars[pl.base].name.clone(),
+            deref: false,
             path: pl
                 .steps
                 .iter()
@@ -1167,7 +1168,10 @@ impl<'a> FnLower<'a> {
                 self.list(h, &mut self.var_place(v), &mut out);
             }
         }
-        ir::State { held: out }
+        ir::State {
+            held: out,
+            loans: Vec::new(),
+        }
     }
 
     /// Обход частей идёт по одному месту: шаг добавляется перед частью и снимается после неё.
@@ -1276,6 +1280,7 @@ impl<'a> FnLower<'a> {
             Val::Call(func, args) => ir::Rhs::Call {
                 func: func.clone(),
                 args: args.iter().map(|a| self.ir_operand(a)).collect(),
+                awaited: false,
             },
             Val::Make(ty, variant, args) => ir::Rhs::Make {
                 ty: ty.clone(),
@@ -1669,7 +1674,11 @@ impl<'a> FnLower<'a> {
                     for o in &ops {
                         self.consume(o);
                     }
-                    self.push(ir::Stmt::Call { func: name, args });
+                    self.push(ir::Stmt::Call {
+                        func: name,
+                        args,
+                        awaited: false,
+                    });
                     if never {
                         self.live = false;
                     }

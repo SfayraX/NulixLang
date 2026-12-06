@@ -736,6 +736,53 @@ fn names_must_have_a_text_form() {
 /// маленького стека не падает там, где маленького стека не хватило бы. Найдено независимым
 /// ревью 20 ноября 2026: раньше проверщик работал на стеке вызывающего. Предел вложенности IR
 /// вводится на шаге 5.
+/// Опыт шага 3 (`spec/ir-borrows.md`): пока правил для ссылок нет, проверщик отвергает каждую
+/// запись опыта с понятным сообщением, а не принимает её молча.
+#[test]
+fn step3_experiment_is_rejected_until_its_checks_exist() {
+    let text = "ir 1
+
+func g() { }
+
+func ref_local(a: i64) {
+  r: ref i64 = borrow a
+}
+
+func ref_result(a: Array[i64, 4]) -> ref(a) i64 {
+  crash \"нет\"
+}
+
+func deref_place(a: i64) {
+  x: i64 = copy *a
+}
+
+func end_loan() {
+  end r
+}
+
+func awaited() {
+  await call g()
+}
+
+func loans_in_state() {
+  loop L [held:] [loans: r = x] {
+    break L
+  } [held:]
+}
+";
+    each_case_rejected(
+        text,
+        &[
+            ("ref_local", "опыт шага 3"),
+            ("ref_result", "опыт шага 3"),
+            ("deref_place", "опыт шага 3"),
+            ("end_loan", "опыт шага 3"),
+            ("awaited", "опыт шага 3"),
+            ("loans_in_state", "опыт шага 3"),
+        ],
+    );
+}
+
 #[test]
 fn deep_nesting_does_not_overflow_the_callers_stack() {
     let n = 3000;
@@ -931,6 +978,7 @@ fn is_copy(m: &Module, t: &Type) -> bool {
             .map(|s| s.copy)
             .or_else(|| enum_decl(m, n).map(|e| e.copy))
             .unwrap_or(false),
+        Type::Ref { mutable, .. } => !mutable,
     }
 }
 
@@ -1112,6 +1160,7 @@ fn record_gains(m: &Module, a: &Addr, sc: &Scope) -> Vec<Module> {
             let mut r = r.clone();
             r.held.push(Place {
                 base: name.to_string(),
+                deref: false,
                 path: Vec::new(),
             });
             out.push(r);
