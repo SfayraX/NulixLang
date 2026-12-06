@@ -65,6 +65,10 @@ fn run(m: &Module) -> Runs {
                     Some(Stop::OutOfSteps) => runs.steps += 1,
                     Some(Stop::Crash(msg)) => runs.crash.push(format!("{}: {}", r.name, msg)),
                     Some(Stop::InvalidIr(msg)) => runs.invalid.push(format!("{}: {}", r.name, msg)),
+                    // крючка отмены здесь нет: отмена — ошибка интерпретатора
+                    Some(Stop::Cancelled(log)) => runs
+                        .invalid
+                        .push(format!("{}: отмена без крючка: {:?}", r.name, log)),
                 }
             }
         }

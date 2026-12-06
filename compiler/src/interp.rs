@@ -6,6 +6,12 @@
 //! `[held: …]` он не читает: их сверяет проверщик. Владение он проверяет там, где без этого
 //! нельзя исполнять: пустое место, копия непростого значения, запись поверх значения,
 //! неотданное значение в конце функции.
+//!
+//! Ссылки опыта шага 3 (`spec/ir-borrows.md`) ведут на места в кадре функции, заём кончает
+//! инструкция `end`, а `await` исполняется как обычный вызов. Неверный IR — ссылка, которая
+//! пережила бы своё место, держатель кончившегося займа и заём, не кончившийся к концу функции.
+//! Остальную исключительность заёмов — запись при живом заёме для чтения, обращение к месту
+//! мимо изменяемой ссылки — интерпретатор не проверяет: это правила 2 и 3 проверщика.
 
 use crate::ir::*;
 use crate::ir_text;
@@ -30,6 +36,19 @@ pub enum Value {
     Struct(String, Vec<Slot>),
     /// Вариант: имя типа, номер варианта и его значения в порядке объявления.
     Enum(String, usize, Vec<Slot>),
+    /// Ссылка опыта шага 3.
+    Ref(Ptr),
+}
+
+/// Ссылка: номер займа в кадре функции, вид и тип места; само место хранит заём. Ссылка не
+/// покидает кадр, в котором начат её заём: ссылки бывают только у переменных функции, а
+/// результат `ref(a)` вызывающий переносит на своё место. Поэтому снаружи интерпретатора её
+/// не сделать и не получить.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ptr {
+    loan: usize,
+    mutable: bool,
+    ty: Type,
 }
 
 /// Место для значения; `None` — значения нет: не положено, перемещено или уничтожено.
@@ -44,6 +63,9 @@ pub enum Stop {
     InvalidIr(String),
     /// Исчерпан бюджет шагов.
     OutOfSteps,
+    /// Задача отменена тестовым крючком на n-м `await` (`call_cancelled_at`): что уничтожено,
+    /// по порядку, — `функция: end заём` и `функция: drop переменная`.
+    Cancelled(Vec<String>),
 }
 
 /// Пределы исполнения — настройки интерпретатора, а не правила языка.
@@ -173,6 +195,28 @@ pub fn call(m: &Module, func: &str, args: Vec<Value>, limits: Limits) -> Result<
     })
 }
 
+/// Как `call`, но с тестовым крючком опыта шага 3 (`spec/ir-borrows.md`, решение 5): задача
+/// отменяется на `at`-м исполненном `await`, считая с 1. Аргументы этого вызова уже переданы,
+/// тело вызываемой функции не начато. Состояние уничтожается, как при выходе из области (9.41),
+/// от вызываемой функции до входной, и итог — `Stop::Cancelled` с перечнем уничтоженного. Если
+/// столько `await` не было, итог — как у `call`.
+pub fn call_cancelled_at(
+    m: &Module,
+    func: &str,
+    args: Vec<Value>,
+    at: u64,
+    limits: Limits,
+) -> Result<Value, Stop> {
+    let m = m.clone();
+    let func = func.to_string();
+    crate::stack::run_with(stack_for(&m, &limits), move || {
+        let prog = Program::new(&m)?;
+        let mut machine = Machine::new(&prog, limits);
+        machine.cancel_at = Some(at);
+        machine.call_with_values(&func, args)
+    })
+}
+
 // ───────── числа ─────────
 
 fn int_bits(s: Scalar) -> u32 {
@@ -198,6 +242,7 @@ fn show(v: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Char(c) => format!("{:?}", c),
         Value::Unit => "()".to_string(),
+        Value::Ref(_) => "ссылка".to_string(),
         _ => "…".to_string(),
     }
 }
@@ -458,112 +503,34 @@ fn is_complete(v: &Value) -> bool {
     }
 }
 
-/// Окончание отказа для записей опыта шага 3, которые интерпретатор ещё не исполняет.
-const STEP3: &str = "опыт шага 3 (spec/ir-borrows.md): интерпретатор пока не исполняет";
+/// Где бывают ссылки опыта шага 3 (`spec/ir-borrows.md`, раздел 3). Поэтому ссылка не
+/// покидает кадр, в котором начат её заём, — кроме результата `ref(a)`, который вызывающий
+/// переносит на своё место.
+const REF_PLACES: &str =
+    "ссылки бывают только у переменных функции и в её результате (spec/ir-borrows.md, раздел 3)";
 
-/// Первая запись опыта шага 3 в модуле — для отказа: пока интерпретатор их не исполняет.
-/// Ссылочные типы ловит `check_type`, остальное — этот обход: место через ссылку, `end`,
-/// заёмы в состояниях, вызов с `await` и требования `uses`.
-fn experiment(m: &Module) -> Option<String> {
-    fn place(p: &Place) -> Option<String> {
-        p.deref
-            .then(|| format!("место {}", crate::ir_text::place(p)))
+/// Есть ли в типе ссылка.
+fn has_ref(t: &Type) -> bool {
+    match t {
+        Type::Ref { .. } => true,
+        Type::Tuple(ts) => ts.iter().any(has_ref),
+        Type::Array(t, _) => has_ref(t),
+        Type::Scalar(_) | Type::Unit | Type::Named(_) => false,
     }
-    fn operand(o: &Operand) -> Option<String> {
-        match o {
-            Operand::Copy(p) | Operand::Move(p) | Operand::Borrow(p) | Operand::BorrowMut(p) => {
-                place(p)
-            }
-            Operand::Const(_) => None,
-        }
+}
+
+/// Поле записи или значение варианта без ссылок.
+fn no_ref(t: &Type, what: &str) -> Result<(), Stop> {
+    if has_ref(t) {
+        return invalid(format!("{}: тип {} — {}", what, ir_text::ty(t), REF_PLACES));
     }
-    fn call(func: &str, args: &[Operand], awaited: bool) -> Option<String> {
-        if awaited {
-            return Some(format!("await call {}", func));
-        }
-        args.iter().find_map(operand)
-    }
-    fn state(s: &State) -> Option<String> {
-        if let Some(l) = s.loans.first() {
-            return Some(format!("заём {} в состоянии", l.name));
-        }
-        s.held.iter().find_map(place)
-    }
-    fn after(s: &Option<State>) -> Option<String> {
-        s.as_ref().and_then(state)
-    }
-    fn rhs(r: &Rhs) -> Option<String> {
-        match r {
-            Rhs::Use(o) | Rhs::Conv { arg: o, .. } => operand(o),
-            Rhs::Op { args, .. } | Rhs::Tuple(args) | Rhs::Array(args) => {
-                args.iter().find_map(operand)
-            }
-            Rhs::Call {
-                func,
-                args,
-                awaited,
-            } => call(func, args, *awaited),
-            Rhs::Make { args, .. } => args.iter().flatten().find_map(|a| operand(&a.value)),
-        }
-    }
-    fn block(b: &Block) -> Option<String> {
-        b.stmts.iter().find_map(|s| match s {
-            Stmt::Local { .. } | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Crash(_) => None,
-            Stmt::Define { value, .. } => rhs(value),
-            Stmt::Assign { place: p, value } => place(p).or_else(|| rhs(value)),
-            Stmt::Drop(p) => place(p),
-            Stmt::Swap(a, b) => place(a).or_else(|| place(b)),
-            Stmt::Call {
-                func,
-                args,
-                awaited,
-            } => call(func, args, *awaited),
-            Stmt::End(r) => Some(format!("end {}", r)),
-            Stmt::If {
-                cond,
-                then,
-                otherwise,
-                after: a,
-            } => place(cond)
-                .or_else(|| block(then))
-                .or_else(|| block(otherwise))
-                .or_else(|| after(a)),
-            Stmt::Switch {
-                on,
-                cases,
-                otherwise,
-                after: a,
-            } => place(on)
-                .or_else(|| cases.iter().find_map(|c| block(&c.body)))
-                .or_else(|| otherwise.as_ref().and_then(block))
-                .or_else(|| after(a)),
-            Stmt::Loop {
-                head,
-                body,
-                after: a,
-                ..
-            } => state(head).or_else(|| block(body)).or_else(|| after(a)),
-            Stmt::Return(o) => o.as_ref().and_then(operand),
-        })
-    }
-    m.decls.iter().find_map(|d| match d {
-        Decl::Func(f) => f
-            .uses
-            .first()
-            .map(|u| format!("требование uses ({})", u))
-            .or_else(|| block(&f.body)),
-        Decl::Test(t) => block(&t.body),
-        Decl::Struct(_) | Decl::Enum(_) => None,
-    })
+    Ok(())
 }
 
 impl<'m> Program<'m> {
     fn new(m: &'m Module) -> Result<Program<'m>, Stop> {
         if m.version != VERSION {
             return invalid(format!("версия IR {} не поддерживается", m.version));
-        }
-        if let Some(what) = experiment(m) {
-            return invalid(format!("{} — {}", what, STEP3));
         }
         let mut p = Program {
             structs: HashMap::new(),
@@ -576,15 +543,30 @@ impl<'m> Program<'m> {
                     if p.is_type(&s.name) {
                         return invalid(format!("тип {} объявлен дважды", s.name));
                     }
+                    for f in &s.fields {
+                        no_ref(&f.ty, &format!("поле {}.{}", s.name, f.name))?;
+                    }
                     p.structs.insert(&s.name, s);
                 }
                 Decl::Enum(e) => {
                     if p.is_type(&e.name) {
                         return invalid(format!("тип {} объявлен дважды", e.name));
                     }
+                    for v in &e.variants {
+                        for t in payload_types(&v.payload) {
+                            no_ref(t, &format!("вариант {}.{}", e.name, v.name))?;
+                        }
+                    }
                     p.enums.insert(&e.name, e);
                 }
                 Decl::Func(f) => {
+                    // в опыте шага 3 есть одно требование — приостановка
+                    if let Some(u) = f.uses.iter().find(|u| u.as_str() != "suspend") {
+                        return invalid(format!(
+                            "функция {}: требования uses ({}) нет; в опыте шага 3 есть только suspend",
+                            f.name, u
+                        ));
+                    }
                     if p.funcs.insert(&f.name, f).is_some() {
                         return invalid(format!("функция {} объявлена дважды", f.name));
                     }
@@ -599,7 +581,7 @@ impl<'m> Program<'m> {
         self.structs.contains_key(name) || self.enums.contains_key(name)
     }
 
-    /// Тип записан правильно: все имена типов объявлены.
+    /// Тип записан правильно: все имена типов объявлены, ссылок нет.
     fn check_type(&self, t: &Type) -> Result<(), Stop> {
         match t {
             Type::Scalar(_) | Type::Unit => Ok(()),
@@ -607,7 +589,58 @@ impl<'m> Program<'m> {
             Type::Array(t, _) => self.check_type(t),
             Type::Named(n) if self.is_type(n) => Ok(()),
             Type::Named(n) => invalid(format!("нет типа {}", n)),
-            Type::Ref { .. } => invalid(format!("ссылка {} — {}", crate::ir_text::ty(t), STEP3)),
+            Type::Ref { .. } => invalid(format!("тип {} — {}", ir_text::ty(t), REF_PLACES)),
+        }
+    }
+
+    /// Тип переменной функции: ссылка бывает только сверху и без источника — источник
+    /// `ref(a)` пишется у результата функции.
+    fn check_var_type(&self, t: &Type) -> Result<(), Stop> {
+        match t {
+            Type::Ref {
+                source: Some(s), ..
+            } => invalid(format!(
+                "тип {}: источник ({}) пишется только у результата функции",
+                ir_text::ty(t),
+                s
+            )),
+            Type::Ref { target, .. } => self.check_type(target),
+            _ => self.check_type(t),
+        }
+    }
+
+    /// Результат-ссылка ведёт внутрь параметра, названного в сигнатуре: `ref(a)` — параметра
+    /// для чтения, `mut ref(a)` — параметра `mut` (`spec/ir-borrows.md`, правило 9).
+    fn check_result(&self, f: &Func) -> Result<(), Stop> {
+        let (mutable, source, target) = match &f.result {
+            Type::Ref {
+                mutable,
+                source,
+                target,
+            } => (*mutable, source, target),
+            _ => return Ok(()),
+        };
+        let what = format!("функция {}: результат {}", f.name, ir_text::ty(&f.result));
+        let src = match source {
+            Some(s) => s,
+            None => {
+                return invalid(format!(
+                    "{} — не назван параметр, внутрь которого ведёт ссылка",
+                    what
+                ))
+            }
+        };
+        let (need, kind) = if mutable {
+            (Mode::Mut, "mut")
+        } else {
+            (Mode::Read, "для чтения")
+        };
+        match f.params.iter().find(|p| p.name == *src) {
+            None => invalid(format!("{} — нет параметра {}", what, src)),
+            Some(p) if p.mode != need => {
+                invalid(format!("{} — параметр {} не {}", what, src, kind))
+            }
+            Some(_) => self.check_type(target),
         }
     }
 
@@ -662,6 +695,12 @@ impl<'m> Program<'m> {
                                 .all(|(x, f)| self.slot_conforms(x, &f.ty))
                     })
             }
+            (
+                Value::Ref(p),
+                Type::Ref {
+                    mutable, target, ..
+                },
+            ) => p.mutable == *mutable && p.ty == **target,
             (Value::Enum(name, vi, xs), Type::Named(n)) => {
                 name == n
                     && self
@@ -685,6 +724,10 @@ impl<'m> Program<'m> {
     /// Осталось ли в значении то, что нужно отдать или уничтожить. У значения без перемещённых
     /// частей это так, если тип не простой; у частично перемещённого считаются оставшиеся части.
     fn owns(&self, v: &Value, t: &Type) -> bool {
+        // ссылка ничем не владеет: её заём кончает `end`, а не `drop`
+        if matches!(t, Type::Ref { .. }) {
+            return false;
+        }
         if is_complete(v) {
             return !self.is_copy(t);
         }
@@ -713,18 +756,58 @@ impl<'m> Program<'m> {
 
 // ───────── исполнение ─────────
 
-/// Переменная функции: тип, режим параметра (у локальных его нет) и значение.
+/// Переменная функции: тип, режим параметра (у локальных его нет), значение и номер
+/// объявления. По номерам при отмене переменные уничтожаются в обратном порядке (10.4);
+/// 0 — переменная ещё не объявлена.
 struct Var {
     ty: Type,
     mode: Option<Mode>,
     slot: Slot,
+    seq: u64,
 }
 
 struct Frame {
     /// Что исполняется — для сообщений.
     what: String,
+    /// Имя функции или теста — для перечня уничтоженного при отмене.
+    name: String,
     result: Type,
     vars: HashMap<String, Var>,
+    /// Номер следующего объявления.
+    next_seq: u64,
+    /// Заёмы кадра в порядке начала: перезаём всегда начат позже родителя.
+    loans: Vec<LoanEntry>,
+}
+
+/// Заём опыта шага 3. Имя — переменная, которая его получила; место, на которое ведёт его
+/// ссылка, — переменная кадра и путь в ней; у перезайма есть родитель.
+struct LoanEntry {
+    name: String,
+    mutable: bool,
+    base: String,
+    steps: Vec<Step>,
+    live: bool,
+    parent: Option<usize>,
+}
+
+/// Место, сверенное с типами: путь в переменной кадра и тип. `via` — заём, через ссылку
+/// которого записано место `*r…`.
+#[derive(Clone)]
+struct Loc {
+    steps: Vec<Step>,
+    ty: Type,
+    via: Option<usize>,
+}
+
+impl Loc {
+    /// Переменная кадра, в которой место: у места через ссылку — переменная её займа, иначе —
+    /// переменная из записи места. Имя не копируется: места читаются на каждом шаге.
+    fn base<'a>(&self, loans: &'a [LoanEntry], p: &'a Place) -> &'a str {
+        match self.via {
+            Some(id) => &loans[id].base,
+            None => &p.base,
+        }
+    }
 }
 
 enum Flow {
@@ -735,7 +818,7 @@ enum Flow {
 }
 
 /// Шаг пути к месту, уже сверенный с типами.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Step {
     /// Поле записи.
     Field(usize),
@@ -825,11 +908,63 @@ fn walk<'a>(mut cur: &'a mut Slot, steps: &[Step], p: &Place) -> Result<&'a mut 
     Ok(cur)
 }
 
+/// Держатель кончившегося займа не используется (`spec/ir-borrows.md`, правило 4).
+fn dead(frame: &Frame, holder: &str, loan: &LoanEntry) -> Stop {
+    Stop::InvalidIr(format!(
+        "{}: заём {} кончился, {} больше не годится",
+        frame.what, loan.name, holder
+    ))
+}
+
+/// Ссылку берут из держателя только при живом займе.
+fn live(frame: &Frame, v: &Value, holder: &str) -> Result<(), Stop> {
+    match v {
+        Value::Ref(p) if !frame.loans[p.loan].live => {
+            Err(dead(frame, holder, &frame.loans[p.loan]))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Место пустеет, а место живого займа с ним пересекается — одно лежит внутри другого: ссылка
+/// пережила бы своё место (`spec/ir-borrows.md`, раздел 8, пункт 2).
+fn outlives(frame: &Frame, base: &str, steps: &[Step], what: &str) -> Result<(), Stop> {
+    let hit = frame
+        .loans
+        .iter()
+        .find(|l| l.live && l.base == base && l.steps.iter().zip(steps).all(|(a, b)| a == b));
+    match hit {
+        Some(l) => invalid(format!(
+            "{}: {} при живом займе {} — ссылка пережила бы своё место",
+            frame.what, what, l.name
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Кончает живой заём, а прежде — его живые перезаёмы, от поздних к ранним.
+fn end_loan(frame: &mut Frame, id: usize, log: &mut Vec<String>) {
+    if !frame.loans[id].live {
+        return;
+    }
+    for child in (id + 1..frame.loans.len()).rev() {
+        if frame.loans[child].parent == Some(id) {
+            end_loan(frame, child, log);
+        }
+    }
+    frame.loans[id].live = false;
+    log.push(format!("{}: end {}", frame.name, frame.loans[id].name));
+}
+
 struct Machine<'p, 'm> {
     prog: &'p Program<'m>,
     steps: u64,
     depth: usize,
     max_depth: usize,
+    /// Сколько исполнено `await`.
+    awaits: u64,
+    /// На каком `await` отменить задачу — тестовый крючок опыта шага 3.
+    cancel_at: Option<u64>,
 }
 
 impl<'p, 'm> Machine<'p, 'm> {
@@ -839,6 +974,8 @@ impl<'p, 'm> Machine<'p, 'm> {
             steps: limits.steps,
             depth: 0,
             max_depth: limits.depth,
+            awaits: 0,
+            cancel_at: None,
         }
     }
 
@@ -868,7 +1005,7 @@ impl<'p, 'm> Machine<'p, 'm> {
         let mut locals = Vec::new();
         collect_locals(body, &mut locals);
         for (name, ty) in locals {
-            self.prog.check_type(&ty)?;
+            self.prog.check_var_type(&ty)?;
             match vars.get(&name) {
                 Some(var) if var.mode.is_some() => {
                     return invalid(format!(
@@ -891,6 +1028,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                         ty,
                         mode: None,
                         slot: None,
+                        seq: 0,
                     };
                     vars.insert(name, var);
                 }
@@ -904,8 +1042,11 @@ impl<'p, 'm> Machine<'p, 'm> {
         let vars = self.with_locals(&what, &t.body, HashMap::new())?;
         let mut frame = Frame {
             what,
+            name: t.name.clone(),
             result: Type::Unit,
             vars,
+            next_seq: 1,
+            loans: Vec::new(),
         };
         let flow = self.block(&mut frame, &t.body)?;
         self.finish(&frame, flow).map(|_| ())
@@ -919,6 +1060,12 @@ impl<'p, 'm> Machine<'p, 'm> {
                 f.name,
                 f.params.len(),
                 args.len()
+            ));
+        }
+        if matches!(f.result, Type::Ref { .. }) {
+            return invalid(format!(
+                "функция {}: результат — ссылка, вернуть её из интерпретатора некуда",
+                f.name
             ));
         }
         let mut vars = HashMap::new();
@@ -938,34 +1085,59 @@ impl<'p, 'm> Machine<'p, 'm> {
                 ty: p.ty.clone(),
                 mode: Some(p.mode),
                 slot: Some(v),
+                seq: 0,
             };
             if vars.insert(p.name.clone(), var).is_some() {
                 return invalid(format!("параметр {} повторён", p.name));
             }
         }
-        self.invoke(f, vars).map(|(v, _)| v)
+        let mut frame = self.enter(f, vars)?;
+        self.run(f, &mut frame)
     }
 
-    /// Исполняет тело функции с готовыми параметрами.
-    fn invoke(&mut self, f: &'m Func, vars: HashMap<String, Var>) -> Result<(Value, Frame), Stop> {
+    /// Кадр вызова с готовыми параметрами: они объявлены по порядку, переменные тела заведены
+    /// пустыми.
+    fn enter(&self, f: &'m Func, mut vars: HashMap<String, Var>) -> Result<Frame, Stop> {
         if self.depth >= self.max_depth {
             return crash(format!(
                 "переполнение стека: глубина вызовов больше {}",
                 self.max_depth
             ));
         }
+        self.prog.check_result(f)?;
         let what = format!("функция {}", f.name);
+        let mut next_seq = 1;
+        for p in &f.params {
+            if let Some(var) = vars.get_mut(&p.name) {
+                var.seq = next_seq;
+                next_seq += 1;
+            }
+        }
         let vars = self.with_locals(&what, &f.body, vars)?;
-        self.depth += 1;
-        let mut frame = Frame {
+        Ok(Frame {
             what,
+            name: f.name.clone(),
             result: f.result.clone(),
             vars,
-        };
-        let flow = self.block(&mut frame, &f.body);
+            next_seq,
+            loans: Vec::new(),
+        })
+    }
+
+    /// Исполняет тело функции в готовом кадре. Кадр остаётся у вызывающего: из него он берёт
+    /// значения параметров `mut` и место результата-ссылки. При отмене кадр уничтожается здесь.
+    fn run(&mut self, f: &'m Func, frame: &mut Frame) -> Result<Value, Stop> {
+        self.depth += 1;
+        let flow = self.block(frame, &f.body);
         self.depth -= 1;
-        let value = self.finish(&frame, flow?)?;
-        Ok((value, frame))
+        match flow {
+            Ok(flow) => self.finish(frame, flow),
+            Err(Stop::Cancelled(mut log)) => {
+                self.destroy(frame, &mut log);
+                Err(Stop::Cancelled(log))
+            }
+            Err(stop) => Err(stop),
+        }
     }
 
     /// Конец тела: результат и проверка, что каждое значение отдано или уничтожено.
@@ -1000,7 +1172,84 @@ impl<'p, 'm> Machine<'p, 'm> {
                 }
             }
         }
+        // к концу кончились все заёмы, кроме займа возвращаемой ссылки; он стоит на
+        // параметре, названном в сигнатуре, или внутри него (правило 8)
+        let kept = match (&value, &frame.result) {
+            (
+                Value::Ref(p),
+                Type::Ref {
+                    source: Some(src), ..
+                },
+            ) => {
+                let base = &frame.loans[p.loan].base;
+                if base != src {
+                    let whose = match frame.vars.get(base) {
+                        Some(var) if var.mode.is_some() => format!("внутрь параметра {}", base),
+                        _ => format!(
+                            "на локальную переменную {}: ссылка пережила бы своё место",
+                            base
+                        ),
+                    };
+                    return invalid(format!(
+                        "{}: результат ведёт {}, а в сигнатуре — ref({})",
+                        frame.what, whose, src
+                    ));
+                }
+                Some(p.loan)
+            }
+            _ => None,
+        };
+        let open = frame
+            .loans
+            .iter()
+            .enumerate()
+            .find(|(i, l)| l.live && Some(*i) != kept);
+        if let Some((_, l)) = open {
+            return invalid(format!("{}: заём {} не кончен", frame.what, l.name));
+        }
         Ok(value)
+    }
+
+    /// Отмена в `await` (9.41): состояние кадра уничтожается, как при выходе из области, —
+    /// переменные в порядке, обратном объявлению (10.4). У переменной со ссылкой кончается её
+    /// заём, а прежде — его живые перезаёмы. Значение, которым функция владеет, уничтожается, а
+    /// прежде кончаются живые заёмы на нём. Параметры чтения и `mut` функции не принадлежат.
+    /// Заёмы, которые остались живы, кончаются последними, от поздних к ранним.
+    fn destroy(&self, frame: &mut Frame, log: &mut Vec<String>) {
+        let mut order: Vec<(u64, String)> = frame
+            .vars
+            .iter()
+            .filter(|(_, var)| var.seq > 0)
+            .map(|(name, var)| (var.seq, name.clone()))
+            .collect();
+        order.sort_unstable_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+        for (_, name) in order {
+            let var = &frame.vars[&name];
+            if let Some(Value::Ref(p)) = &var.slot {
+                let id = p.loan;
+                end_loan(frame, id, log);
+                continue;
+            }
+            let owned = matches!(var.mode, None | Some(Mode::Take))
+                && var
+                    .slot
+                    .as_ref()
+                    .is_some_and(|v| self.prog.owns(v, &var.ty));
+            if owned {
+                for id in (0..frame.loans.len()).rev() {
+                    if frame.loans[id].base == name {
+                        end_loan(frame, id, log);
+                    }
+                }
+                log.push(format!("{}: drop {}", frame.name, name));
+                if let Some(var) = frame.vars.get_mut(&name) {
+                    var.slot = None;
+                }
+            }
+        }
+        for id in (0..frame.loans.len()).rev() {
+            end_loan(frame, id, log);
+        }
     }
 
     fn block(&mut self, frame: &mut Frame, b: &Block) -> Result<Flow, Stop> {
@@ -1018,8 +1267,8 @@ impl<'p, 'm> Machine<'p, 'm> {
         match s {
             Stmt::Local { name, ty } => self.declare(frame, name, ty)?,
             Stmt::Define { name, ty, value } => {
-                self.prog.check_type(ty)?;
-                let v = self.rhs(frame, value, ty)?;
+                self.prog.check_var_type(ty)?;
+                let v = self.rhs(frame, value, ty, name)?;
                 self.declare(frame, name, ty)?;
                 if let Some(var) = frame.vars.get_mut(name) {
                     var.slot = Some(v);
@@ -1027,14 +1276,26 @@ impl<'p, 'm> Machine<'p, 'm> {
             }
             Stmt::Assign { place, value } => {
                 // номера элементов читаются до правой части, границы проверяются при записи
-                let (steps, ty) = self.resolve(frame, place, true)?;
-                let v = self.rhs(frame, value, &ty)?;
-                self.write(frame, place, &steps, &ty, v)?;
+                let loc = self.resolve(frame, place, true)?;
+                let v = self.rhs(frame, value, &loc.ty, &place.base)?;
+                self.write(frame, place, &loc, v)?;
             }
             Stmt::Drop(place) => {
-                let (steps, _) = self.resolve(frame, place, true)?;
-                let var = self.owned_var(frame, place, "drop")?;
-                let slot = walk(&mut var.slot, &steps, place)?;
+                let loc = self.resolve(frame, place, true)?;
+                if loc.via.is_some() {
+                    return invalid(format!(
+                        "drop {}: через ссылку значение не уничтожают",
+                        ir_text::place(place)
+                    ));
+                }
+                self.owned_var(frame, place, "drop")?;
+                let what = format!("drop {}", ir_text::place(place));
+                outlives(frame, &place.base, &loc.steps, &what)?;
+                let var = frame
+                    .vars
+                    .get_mut(&place.base)
+                    .expect("место прочитано выше");
+                let slot = walk(&mut var.slot, &loc.steps, place)?;
                 if slot.is_none() {
                     return invalid(format!("drop {}: значения нет", ir_text::place(place)));
                 }
@@ -1042,25 +1303,30 @@ impl<'p, 'm> Machine<'p, 'm> {
             }
             Stmt::Swap(a, b) => {
                 // номера элементов обоих мест читаются слева направо, границы проверяются до обмена
-                let (sa, ta) = self.resolve(frame, a, true)?;
-                let (sb, tb) = self.resolve(frame, b, true)?;
-                if ta != tb {
+                let la = self.resolve(frame, a, true)?;
+                let lb = self.resolve(frame, b, true)?;
+                if la.ty != lb.ty {
                     return invalid(format!(
                         "swap {}, {}: типы {} и {} разные",
                         ir_text::place(a),
                         ir_text::place(b),
-                        ir_text::ty(&ta),
-                        ir_text::ty(&tb)
+                        ir_text::ty(&la.ty),
+                        ir_text::ty(&lb.ty)
                     ));
                 }
-                let va = Self::swap_side(frame, a, &sa)?;
-                let vb = Self::swap_side(frame, b, &sb)?;
-                for (p, steps, v) in [(a, &sa, vb), (b, &sb, va)] {
-                    let var = frame.vars.get_mut(&p.base).expect("место прочитано выше");
-                    *walk(&mut var.slot, steps, p)? = Some(v);
+                let va = Self::swap_side(frame, a, &la)?;
+                let vb = Self::swap_side(frame, b, &lb)?;
+                for (p, loc, v) in [(a, &la, vb), (b, &lb, va)] {
+                    let base = loc.base(&frame.loans, p);
+                    let var = frame.vars.get_mut(base).expect("место прочитано выше");
+                    *walk(&mut var.slot, &loc.steps, p)? = Some(v);
                 }
             }
-            Stmt::Call { func, args, .. } => {
+            Stmt::Call {
+                func,
+                args,
+                awaited,
+            } => {
                 let f = self.func(func)?;
                 if f.result != Type::Unit && !self.prog.is_never(&f.result) {
                     return invalid(format!(
@@ -1068,7 +1334,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                         func
                     ));
                 }
-                self.call(frame, func, args)?;
+                self.call(frame, func, args, *awaited, "")?;
             }
             Stmt::If {
                 cond,
@@ -1089,7 +1355,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                 ..
             } => {
                 let key = self.inspect(frame, on)?;
-                let (_, ty) = self.resolve(frame, on, false)?;
+                let ty = self.resolve(frame, on, false)?.ty;
                 for c in cases {
                     if self.matches(&key, &ty, &c.label)? {
                         return self.block(frame, &c.body);
@@ -1131,15 +1397,17 @@ impl<'p, 'm> Machine<'p, 'm> {
                 return Ok(Flow::Return(v));
             }
             Stmt::Crash(message) => return crash(message.clone()),
-            Stmt::End(r) => return invalid(format!("end {} — {}", r, STEP3)),
+            Stmt::End(r) => self.end(frame, r)?,
         }
         Ok(Flow::Next)
     }
 
     /// `local` и определение: переменная объявлена один раз с одним типом; повтор — только
-    /// когда в ней нет значения, которое надо отдать или уничтожить.
+    /// когда в ней нет значения, которое надо отдать или уничтожить, и в неё не ведёт живой
+    /// заём. Номер объявления растёт.
     fn declare(&self, frame: &mut Frame, name: &str, ty: &Type) -> Result<(), Stop> {
-        self.prog.check_type(ty)?;
+        self.prog.check_var_type(ty)?;
+        let seq = frame.next_seq;
         match frame.vars.get_mut(name) {
             Some(var) => {
                 if var.mode.is_some() {
@@ -1158,26 +1426,65 @@ impl<'p, 'm> Machine<'p, 'm> {
                         return invalid(format!("в {} ещё есть значение: сначала drop", name));
                     }
                 }
+                if let Some(l) = frame.loans.iter().find(|l| l.live && l.base == name) {
+                    return invalid(format!(
+                        "{}: {} объявлена заново при живом займе {} — ссылка пережила бы своё место",
+                        frame.what, name, l.name
+                    ));
+                }
                 var.slot = None;
+                var.seq = seq;
             }
             None => {
                 let var = Var {
                     ty: ty.clone(),
                     mode: None,
                     slot: None,
+                    seq,
                 };
                 frame.vars.insert(name.to_string(), var);
             }
         }
+        frame.next_seq += 1;
         Ok(())
     }
 
-    /// Путь к месту, сверенный с типами, и тип места. Номера элементов читаются, только если
-    /// `read`: при записи — после вычисления правой части.
-    fn resolve(&self, frame: &Frame, p: &Place, read: bool) -> Result<(Vec<Step>, Type), Stop> {
+    /// Место, сверенное с типами. Номера элементов читаются, только если `read`: при записи —
+    /// после вычисления правой части. Место `*r…` начинается там, куда ведёт ссылка в `r`, и
+    /// только при живом займе.
+    fn resolve(&self, frame: &Frame, p: &Place, read: bool) -> Result<Loc, Stop> {
         let var = match frame.vars.get(&p.base) {
             Some(var) => var,
             None => return invalid(format!("{}: нет переменной {}", frame.what, p.base)),
+        };
+        let mut loc = if p.deref {
+            let ptr = match &var.slot {
+                Some(Value::Ref(ptr)) => ptr,
+                Some(_) => {
+                    return invalid(format!(
+                        "{}: {} — не ссылка, места {} нет",
+                        frame.what,
+                        p.base,
+                        ir_text::place(p)
+                    ))
+                }
+                None => return invalid(format!("{}: в {} нет ссылки", frame.what, p.base)),
+            };
+            let loan = &frame.loans[ptr.loan];
+            if !loan.live {
+                return Err(dead(frame, &p.base, loan));
+            }
+            Loc {
+                steps: loan.steps.clone(),
+                ty: ptr.ty.clone(),
+                via: Some(ptr.loan),
+            }
+        } else {
+            Loc {
+                steps: Vec::new(),
+                ty: var.ty.clone(),
+                via: None,
+            }
         };
         let bad_path = || {
             invalid(format!(
@@ -1186,11 +1493,9 @@ impl<'p, 'm> Machine<'p, 'm> {
                 ir_text::place(p)
             ))
         };
-        let mut ty = var.ty.clone();
-        let mut steps = Vec::new();
         let mut i = 0;
         while i < p.path.len() {
-            let (step, next) = match (&p.path[i], &ty) {
+            let (step, next) = match (&p.path[i], &loc.ty) {
                 (Seg::Field(f), Type::Named(n)) => {
                     if let Some(s) = self.prog.structs.get(n.as_str()) {
                         match s.fields.iter().position(|x| x.name == *f) {
@@ -1240,11 +1545,11 @@ impl<'p, 'm> Machine<'p, 'm> {
                 }
                 _ => return bad_path(),
             };
-            steps.push(step);
-            ty = next;
+            loc.steps.push(step);
+            loc.ty = next;
             i += 1;
         }
-        Ok((steps, ty))
+        Ok(loc)
     }
 
     /// Переменная, из которой можно забирать значение: локальная или забранный параметр.
@@ -1270,116 +1575,159 @@ impl<'p, 'm> Machine<'p, 'm> {
     }
 
     /// Сторона `swap`: место можно писать, и в нём значение целиком.
-    fn swap_side(frame: &mut Frame, p: &Place, steps: &[Step]) -> Result<Value, Stop> {
-        let var = match frame.vars.get_mut(&p.base) {
+    fn swap_side(frame: &mut Frame, p: &Place, loc: &Loc) -> Result<Value, Stop> {
+        if let Some(id) = loc.via {
+            if !frame.loans[id].mutable {
+                return invalid(format!(
+                    "swap {}: {} — ссылка для чтения",
+                    ir_text::place(p),
+                    p.base
+                ));
+            }
+        }
+        let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
             Some(var) if var.mode == Some(Mode::Read) => {
                 return invalid(format!(
                     "swap {}: {} — параметр для чтения",
                     ir_text::place(p),
-                    p.base
+                    loc.base(&frame.loans, p)
                 ))
             }
             Some(var) => var,
-            None => return invalid(format!("нет переменной {}", p.base)),
+            None => return invalid(format!("нет переменной {}", loc.base(&frame.loans, p))),
         };
-        Self::whole(walk(&mut var.slot, steps, p)?, p)
+        let v = Self::whole(walk(&mut var.slot, &loc.steps, p)?, p)?;
+        live(frame, &v, &p.base)?;
+        Ok(v)
     }
 
-    /// Значение целиком, без перемещённых частей.
-    fn whole(slot: &Slot, p: &Place) -> Result<Value, Stop> {
+    /// Значение на месте целиком, без перемещённых частей.
+    fn complete<'s>(slot: &'s Slot, p: &Place) -> Result<&'s Value, Stop> {
         match slot {
-            Some(v) if is_complete(v) => Ok(v.clone()),
+            Some(v) if is_complete(v) => Ok(v),
             Some(_) => invalid(format!("в {} часть значения перемещена", ir_text::place(p))),
             None => invalid(format!("в {} нет значения", ir_text::place(p))),
         }
     }
 
+    /// Значение целиком, без перемещённых частей.
+    fn whole(slot: &Slot, p: &Place) -> Result<Value, Stop> {
+        Self::complete(slot, p).cloned()
+    }
+
     fn copy_of(&self, frame: &mut Frame, p: &Place) -> Result<Value, Stop> {
-        let (steps, ty) = self.resolve(frame, p, true)?;
-        if !self.prog.is_copy(&ty) {
+        let loc = self.resolve(frame, p, true)?;
+        if !self.prog.is_copy(&loc.ty) {
             return invalid(format!(
                 "copy {}: тип {} не простой",
                 ir_text::place(p),
-                ir_text::ty(&ty)
+                ir_text::ty(&loc.ty)
             ));
         }
-        let var = match frame.vars.get_mut(&p.base) {
+        let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
             Some(var) => var,
-            None => return invalid(format!("нет переменной {}", p.base)),
+            None => return invalid(format!("нет переменной {}", loc.base(&frame.loans, p))),
         };
-        Self::whole(walk(&mut var.slot, &steps, p)?, p)
+        let v = Self::whole(walk(&mut var.slot, &loc.steps, p)?, p)?;
+        live(frame, &v, &p.base)?;
+        Ok(v)
     }
 
     /// Значение для параметра чтения, переданное заимствованием: вызывающий его не теряет.
-    fn lend_read(&self, frame: &mut Frame, p: &Place) -> Result<Value, Stop> {
-        let (steps, _) = self.resolve(frame, p, true)?;
-        let var = match frame.vars.get_mut(&p.base) {
+    /// Возвращает и место: на него переносится результат-ссылка.
+    fn lend_read(&self, frame: &mut Frame, p: &Place) -> Result<(Value, Loc), Stop> {
+        let loc = self.resolve(frame, p, true)?;
+        let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
             Some(var) => var,
-            None => return invalid(format!("нет переменной {}", p.base)),
+            None => return invalid(format!("нет переменной {}", loc.base(&frame.loans, p))),
         };
-        Self::whole(walk(&mut var.slot, &steps, p)?, p)
+        let v = Self::whole(walk(&mut var.slot, &loc.steps, p)?, p)?;
+        Ok((v, loc))
     }
 
     /// Забирает значение из места целиком: `move`, а для `borrow mut` — на время вызова.
-    /// Возвращает и путь, по которому взято: на него значение `mut` вернётся.
-    fn take_from(
-        &self,
-        frame: &mut Frame,
-        p: &Place,
-        mutable: bool,
-    ) -> Result<(Value, Vec<Step>), Stop> {
-        let (steps, _) = self.resolve(frame, p, true)?;
-        let var = if mutable {
-            match frame.vars.get_mut(&p.base) {
-                Some(var) if var.mode == Some(Mode::Read) => {
-                    return invalid(format!(
-                        "borrow mut {}: {} — параметр для чтения",
-                        ir_text::place(p),
-                        p.base
-                    ))
-                }
-                Some(var) => var,
-                None => return invalid(format!("нет переменной {}", p.base)),
-            }
-        } else {
-            self.owned_var(frame, p, "move")?
-        };
-        let slot = walk(&mut var.slot, &steps, p)?;
-        let v = Self::whole(slot, p)?;
-        *slot = None;
-        Ok((v, steps))
-    }
-
-    /// Запись в место по уже прочитанному пути: правая часть вычислена.
-    fn write(
-        &self,
-        frame: &mut Frame,
-        p: &Place,
-        steps: &[Step],
-        ty: &Type,
-        v: Value,
-    ) -> Result<(), Stop> {
-        let var = match frame.vars.get_mut(&p.base) {
-            Some(var) if var.mode == Some(Mode::Read) => {
+    /// Возвращает и место, откуда взято: на него значение `mut` вернётся. Через ссылку значение
+    /// не забирают, а заимствовать для изменения через неё можно, только если она изменяемая.
+    fn take_from(&self, frame: &mut Frame, p: &Place, mutable: bool) -> Result<(Value, Loc), Stop> {
+        let loc = self.resolve(frame, p, true)?;
+        match loc.via {
+            Some(_) if !mutable => {
                 return invalid(format!(
-                    "запись в {}: {} — параметр для чтения",
+                    "move {}: через ссылку значение не забирают",
+                    ir_text::place(p)
+                ))
+            }
+            Some(id) if !frame.loans[id].mutable => {
+                return invalid(format!(
+                    "borrow mut {}: {} — ссылка для чтения",
                     ir_text::place(p),
                     p.base
                 ))
             }
+            Some(_) => {}
+            None if mutable => {
+                if frame
+                    .vars
+                    .get(loc.base(&frame.loans, p))
+                    .and_then(|v| v.mode)
+                    == Some(Mode::Read)
+                {
+                    return invalid(format!(
+                        "borrow mut {}: {} — параметр для чтения",
+                        ir_text::place(p),
+                        loc.base(&frame.loans, p)
+                    ));
+                }
+            }
+            None => {
+                self.owned_var(frame, p, "move")?;
+                let what = format!("move {}", ir_text::place(p));
+                outlives(frame, loc.base(&frame.loans, p), &loc.steps, &what)?;
+            }
+        }
+        let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
             Some(var) => var,
-            None => return invalid(format!("нет переменной {}", p.base)),
+            None => return invalid(format!("нет переменной {}", loc.base(&frame.loans, p))),
         };
-        let slot = walk(&mut var.slot, steps, p)?;
+        let slot = walk(&mut var.slot, &loc.steps, p)?;
+        let v = Self::whole(slot, p)?;
+        *slot = None;
+        live(frame, &v, &p.base)?;
+        Ok((v, loc))
+    }
+
+    /// Запись в место по уже прочитанному пути: правая часть вычислена.
+    fn write(&self, frame: &mut Frame, p: &Place, loc: &Loc, v: Value) -> Result<(), Stop> {
+        if let Some(id) = loc.via {
+            if !frame.loans[id].mutable {
+                return invalid(format!(
+                    "запись в {}: {} — ссылка для чтения",
+                    ir_text::place(p),
+                    p.base
+                ));
+            }
+        }
+        let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
+            Some(var) if var.mode == Some(Mode::Read) => {
+                return invalid(format!(
+                    "запись в {}: {} — параметр для чтения",
+                    ir_text::place(p),
+                    loc.base(&frame.loans, p)
+                ))
+            }
+            Some(var) => var,
+            None => return invalid(format!("нет переменной {}", loc.base(&frame.loans, p))),
+        };
+        let slot = walk(&mut var.slot, &loc.steps, p)?;
         if let Some(old) = slot {
-            if self.prog.owns(old, ty) {
+            if self.prog.owns(old, &loc.ty) {
                 return invalid(format!(
                     "в {} ещё есть значение: сначала drop",
                     ir_text::place(p)
                 ));
             }
         }
-        if !self.prog.conforms(&v, ty) {
+        if !self.prog.conforms(&v, &loc.ty) {
             return invalid(format!(
                 "значение {} не подходит к {}",
                 show(&v),
@@ -1391,18 +1739,12 @@ impl<'p, 'm> Machine<'p, 'm> {
     }
 
     /// Возвращает значение параметра `mut` на то место, откуда оно было взято.
-    fn give_back(
-        &self,
-        frame: &mut Frame,
-        p: &Place,
-        steps: &[Step],
-        v: Value,
-    ) -> Result<(), Stop> {
-        let var = match frame.vars.get_mut(&p.base) {
+    fn give_back(frame: &mut Frame, p: &Place, loc: &Loc, v: Value) -> Result<(), Stop> {
+        let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
             Some(var) => var,
-            None => return invalid(format!("нет переменной {}", p.base)),
+            None => return invalid(format!("нет переменной {}", loc.base(&frame.loans, p))),
         };
-        let slot = walk(&mut var.slot, steps, p)?;
+        let slot = walk(&mut var.slot, &loc.steps, p)?;
         if slot.is_some() {
             return invalid(format!(
                 "место {} занято во время вызова",
@@ -1415,12 +1757,12 @@ impl<'p, 'm> Machine<'p, 'm> {
 
     /// Что видят `if` и `switch`: вариант или значение скаляра; значение не забирается.
     fn inspect(&self, frame: &mut Frame, p: &Place) -> Result<Key, Stop> {
-        let (steps, _) = self.resolve(frame, p, true)?;
-        let var = match frame.vars.get_mut(&p.base) {
+        let loc = self.resolve(frame, p, true)?;
+        let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
             Some(var) => var,
-            None => return invalid(format!("нет переменной {}", p.base)),
+            None => return invalid(format!("нет переменной {}", loc.base(&frame.loans, p))),
         };
-        match walk(&mut var.slot, &steps, p)? {
+        match walk(&mut var.slot, &loc.steps, p)? {
             Some(Value::Enum(_, vi, _)) => Ok(Key::Variant(*vi)),
             Some(Value::Int(_, n)) => Ok(Key::Int(*n)),
             Some(Value::Char(c)) => Ok(Key::Char(*c)),
@@ -1493,7 +1835,7 @@ impl<'p, 'm> Machine<'p, 'm> {
             Operand::Move(p) => self.take_from(frame, p, false)?.0,
             Operand::Borrow(p) | Operand::BorrowMut(p) => {
                 return invalid(format!(
-                    "заимствование {} бывает только аргументом вызова: ссылок как значений в шаге 2 нет",
+                    "заимствование {} бывает аргументом вызова или значением переменной-ссылки: r: ref T = borrow …",
                     ir_text::place(p)
                 ))
             }
@@ -1522,8 +1864,17 @@ impl<'p, 'm> Machine<'p, 'm> {
         }
     }
 
-    fn rhs(&mut self, frame: &mut Frame, r: &Rhs, expected: &Type) -> Result<Value, Stop> {
+    /// Правая часть для переменной `into`: так называется заём, который здесь начат.
+    fn rhs(
+        &mut self,
+        frame: &mut Frame,
+        r: &Rhs,
+        expected: &Type,
+        into: &str,
+    ) -> Result<Value, Stop> {
         let v = match r {
+            Rhs::Use(Operand::Borrow(p)) => self.loan(frame, p, false, expected, into)?,
+            Rhs::Use(Operand::BorrowMut(p)) => self.loan(frame, p, true, expected, into)?,
             Rhs::Use(o) => self.operand(frame, o, expected)?,
             Rhs::Op { op, ty, args } => {
                 let mut values = Vec::new();
@@ -1541,7 +1892,11 @@ impl<'p, 'm> Machine<'p, 'm> {
                 let v = self.operand(frame, arg, &Type::Scalar(*from))?;
                 eval_conv(*from, *to, &v)?
             }
-            Rhs::Call { func, args, .. } => self.call(frame, func, args)?,
+            Rhs::Call {
+                func,
+                args,
+                awaited,
+            } => self.call(frame, func, args, *awaited, into)?,
             Rhs::Make { ty, variant, args } => {
                 self.make(frame, ty, variant.as_deref(), args.as_deref())?
             }
@@ -1662,9 +2017,127 @@ impl<'p, 'm> Machine<'p, 'm> {
         Ok(Value::Enum(ty.to_string(), vi, payload))
     }
 
+    /// Начало займа: `r: ref T = borrow место`, `m: mut ref T = borrow mut место`. Заём
+    /// называется по переменной `into`, которая его получила. Место целиком на месте, изменяемый
+    /// заём — не у параметра для чтения (правило 1). Заём через `*r` — перезаём, дочерний заём
+    /// займа `r`; изменяемый перезаём — только через изменяемую ссылку.
+    fn loan(
+        &self,
+        frame: &mut Frame,
+        p: &Place,
+        mutable: bool,
+        expected: &Type,
+        into: &str,
+    ) -> Result<Value, Stop> {
+        let word = if mutable { "borrow mut" } else { "borrow" };
+        let target = match expected {
+            Type::Ref {
+                mutable: m, target, ..
+            } if *m == mutable => target,
+            _ => {
+                return invalid(format!(
+                    "{} {}: заимствование даёт {}, а тип — {}",
+                    word,
+                    ir_text::place(p),
+                    if mutable { "mut ref" } else { "ref" },
+                    ir_text::ty(expected)
+                ))
+            }
+        };
+        let loc = self.resolve(frame, p, true)?;
+        if loc.ty != **target {
+            return invalid(format!(
+                "{} {}: место типа {}, а ссылка на {}",
+                word,
+                ir_text::place(p),
+                ir_text::ty(&loc.ty),
+                ir_text::ty(target)
+            ));
+        }
+        if mutable {
+            match loc.via {
+                Some(id) if !frame.loans[id].mutable => {
+                    return invalid(format!(
+                        "borrow mut {}: {} — ссылка для чтения",
+                        ir_text::place(p),
+                        p.base
+                    ))
+                }
+                Some(_) => {}
+                None => {
+                    if frame
+                        .vars
+                        .get(loc.base(&frame.loans, p))
+                        .and_then(|v| v.mode)
+                        == Some(Mode::Read)
+                    {
+                        return invalid(format!(
+                            "borrow mut {}: {} — параметр для чтения",
+                            ir_text::place(p),
+                            loc.base(&frame.loans, p)
+                        ));
+                    }
+                }
+            }
+        }
+        let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
+            Some(var) => var,
+            None => return invalid(format!("нет переменной {}", loc.base(&frame.loans, p))),
+        };
+        Self::complete(walk(&mut var.slot, &loc.steps, p)?, p)?;
+        let base = loc.base(&frame.loans, p).to_string();
+        let ptr = Ptr {
+            loan: frame.loans.len(),
+            mutable,
+            ty: loc.ty,
+        };
+        frame.loans.push(LoanEntry {
+            name: into.to_string(),
+            mutable,
+            base,
+            steps: loc.steps,
+            live: true,
+            parent: loc.via,
+        });
+        Ok(Value::Ref(ptr))
+    }
+
+    /// `end r`: кончает заём, который держит `r`, вместе со всеми его держателями. Заём жив, а
+    /// его перезаёмы уже кончились (правило 7).
+    fn end(&self, frame: &mut Frame, r: &str) -> Result<(), Stop> {
+        let id = match frame.vars.get(r).map(|var| &var.slot) {
+            Some(Some(Value::Ref(p))) => p.loan,
+            Some(_) => return invalid(format!("{}: end {} — в {} нет ссылки", frame.what, r, r)),
+            None => return invalid(format!("{}: нет переменной {}", frame.what, r)),
+        };
+        let loan = &frame.loans[id];
+        if !loan.live {
+            return invalid(format!(
+                "{}: end {} — заём {} уже кончился",
+                frame.what, r, loan.name
+            ));
+        }
+        if let Some(child) = frame.loans.iter().find(|l| l.live && l.parent == Some(id)) {
+            return invalid(format!(
+                "{}: end {} — жив перезаём {}, он пережил бы родителя",
+                frame.what, r, child.name
+            ));
+        }
+        frame.loans[id].live = false;
+        Ok(())
+    }
+
     /// Вызов: аргументы по порядку и по режимам параметров, затем тело, затем возврат
-    /// значений параметров `mut` на их места.
-    fn call(&mut self, frame: &mut Frame, name: &str, args: &[Operand]) -> Result<Value, Stop> {
+    /// значений параметров `mut` на их места. Результат `ref(a)` переносится на место аргумента
+    /// `a`. Вызов с `await` исполняется так же; на нём срабатывает крючок отмены.
+    fn call(
+        &mut self,
+        frame: &mut Frame,
+        name: &str,
+        args: &[Operand],
+        awaited: bool,
+        into: &str,
+    ) -> Result<Value, Stop> {
         let f = self.func(name)?;
         if args.len() != f.params.len() {
             return invalid(format!(
@@ -1675,17 +2148,23 @@ impl<'p, 'm> Machine<'p, 'm> {
             ));
         }
         let mut vars = HashMap::new();
-        let mut lent: Vec<(&'m str, &Place, Vec<Step>)> = Vec::new();
+        // аргументы-заимствования: на их места вернутся значения параметров mut и на них
+        // переносится результат-ссылка
+        let mut borrowed: Vec<(&'m str, &Place, Loc)> = Vec::new();
         for (p, a) in f.params.iter().zip(args) {
             self.prog.check_type(&p.ty)?;
             let v = match (p.mode, a) {
-                (Mode::Read, Operand::Borrow(place)) => self.lend_read(frame, place)?,
+                (Mode::Read, Operand::Borrow(place)) => {
+                    let (v, loc) = self.lend_read(frame, place)?;
+                    borrowed.push((&p.name, place, loc));
+                    v
+                }
                 (Mode::Read, Operand::Copy(_) | Operand::Const(_)) => {
                     self.operand(frame, a, &p.ty)?
                 }
                 (Mode::Mut, Operand::BorrowMut(place)) => {
-                    let (v, steps) = self.take_from(frame, place, true)?;
-                    lent.push((&p.name, place, steps));
+                    let (v, loc) = self.take_from(frame, place, true)?;
+                    borrowed.push((&p.name, place, loc));
                     v
                 }
                 (Mode::Take, Operand::Move(_) | Operand::Copy(_) | Operand::Const(_)) => {
@@ -1710,14 +2189,52 @@ impl<'p, 'm> Machine<'p, 'm> {
                 ty: p.ty.clone(),
                 mode: Some(p.mode),
                 slot: Some(v),
+                seq: 0,
             };
             if vars.insert(p.name.clone(), var).is_some() {
                 return invalid(format!("функция {}: параметр {} повторён", f.name, p.name));
             }
         }
-        let (value, mut callee) = self.invoke(f, vars)?;
-        for (pname, place, steps) in lent {
-            let back = callee.vars.remove(pname).and_then(|var| var.slot);
+        let mut callee = self.enter(f, vars)?;
+        let outcome = if awaited && self.cancel_now() {
+            // отмена в этом await: тело вызываемой функции не начато
+            let mut log = Vec::new();
+            self.destroy(&mut callee, &mut log);
+            Err(Stop::Cancelled(log))
+        } else {
+            self.run(f, &mut callee)
+        };
+        match outcome {
+            Ok(value) => {
+                Self::give_back_all(frame, f, &mut callee, &borrowed)?;
+                Self::reroot(frame, f, &callee, value, &borrowed, into)
+            }
+            Err(Stop::Cancelled(log)) => {
+                Self::give_back_all(frame, f, &mut callee, &borrowed)?;
+                Err(Stop::Cancelled(log))
+            }
+            Err(stop) => Err(stop),
+        }
+    }
+
+    /// Считает исполненный `await`; `true` — на нём крючок отменяет задачу.
+    fn cancel_now(&mut self) -> bool {
+        self.awaits += 1;
+        self.cancel_at == Some(self.awaits)
+    }
+
+    /// Значения параметров `mut` — обратно на места аргументов.
+    fn give_back_all(
+        frame: &mut Frame,
+        f: &Func,
+        callee: &mut Frame,
+        borrowed: &[(&str, &Place, Loc)],
+    ) -> Result<(), Stop> {
+        for (pname, place, loc) in borrowed {
+            let back = match callee.vars.get_mut(*pname) {
+                Some(var) if var.mode == Some(Mode::Mut) => var.slot.take(),
+                _ => continue,
+            };
             let back = match back {
                 Some(v) if is_complete(&v) => v,
                 _ => {
@@ -1727,8 +2244,52 @@ impl<'p, 'm> Machine<'p, 'm> {
                     ))
                 }
             };
-            self.give_back(frame, place, &steps, back)?;
+            Self::give_back(frame, place, loc, back)?;
         }
-        Ok(value)
+        Ok(())
+    }
+
+    /// Результат `ref(a)`: заём аргумента `a` продолжается займом результата (правило 9).
+    /// Ссылка вела внутрь параметра `a` вызываемой функции; теперь она ведёт на то же место
+    /// внутри аргумента, в кадре вызывающего, и её заём называется по переменной `into`.
+    fn reroot(
+        frame: &mut Frame,
+        f: &Func,
+        callee: &Frame,
+        value: Value,
+        borrowed: &[(&str, &Place, Loc)],
+        into: &str,
+    ) -> Result<Value, Stop> {
+        let (src, ptr) = match (&f.result, value) {
+            (
+                Type::Ref {
+                    source: Some(src), ..
+                },
+                Value::Ref(ptr),
+            ) => (src, ptr),
+            (_, value) => return Ok(value),
+        };
+        let (place, arg) = match borrowed.iter().find(|(n, _, _)| *n == src.as_str()) {
+            Some((_, place, loc)) => (*place, loc),
+            None => {
+                return invalid(format!(
+                    "вызов {}: результат ведёт внутрь параметра {}, а аргумент передан не заимствованием",
+                    f.name, src
+                ))
+            }
+        };
+        let mut steps = arg.steps.clone();
+        steps.extend_from_slice(&callee.loans[ptr.loan].steps);
+        let base = arg.base(&frame.loans, place).to_string();
+        let id = frame.loans.len();
+        frame.loans.push(LoanEntry {
+            name: into.to_string(),
+            mutable: ptr.mutable,
+            base,
+            steps,
+            live: true,
+            parent: arg.via,
+        });
+        Ok(Value::Ref(Ptr { loan: id, ..ptr }))
     }
 }
