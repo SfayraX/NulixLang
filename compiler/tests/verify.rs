@@ -17,6 +17,7 @@ const FLOW: &str = include_str!("ir/flow.ir");
 const DATA: &str = include_str!("ir/data.ir");
 const ORDER: &str = include_str!("ir/order.ir");
 const RUNNER: &str = include_str!("ir/runner.ir");
+const REFS: &str = include_str!("ir/refs.ir");
 const INVALID: &str = include_str!("ir/invalid.ir");
 const REJECTED: &str = include_str!("ir/rejected.ir");
 
@@ -45,6 +46,7 @@ fn corpus() -> Vec<(&'static str, Module)> {
         ("data.ir", module(DATA)),
         ("order.ir", module(ORDER)),
         ("runner.ir", module(RUNNER)),
+        ("refs.ir", module(REFS)),
         ("gcd из spec/ir-core.md", gcd_example()),
     ]
 }
@@ -162,8 +164,14 @@ fn the_interpreter_runs_what_the_verifier_accepts() {
             );
         }
         for d in &m.decls {
+            // ссылку-результат из интерпретатора вернуть некуда: такие функции вызывает IR
             let f = match d {
-                Decl::Func(f) if f.params.iter().all(|p| p.mode != Mode::Mut) => f,
+                Decl::Func(f)
+                    if f.params.iter().all(|p| p.mode != Mode::Mut)
+                        && !matches!(f.result, Type::Ref { .. }) =>
+                {
+                    f
+                }
                 _ => continue,
             };
             let sets: Option<Vec<Vec<Value>>> = f.params.iter().map(|p| samples(&p.ty)).collect();
@@ -205,7 +213,10 @@ const INVALID_CASES: &[(&str, &str)] = &[
     ("bad_label", "нет цикла Nowhere"),
     ("big_const", "константа 300 не помещается в u8"),
     ("f32_inexact", "не точное значение f32"),
-    ("borrow_value", "бывает только аргументом вызова"),
+    (
+        "borrow_value",
+        "borrow x: заимствование даёт ref, а тип — i64",
+    ),
     ("unknown", "нет функции nobody"),
     ("arity", "функция takes_mut берёт аргументов: 1; дано: 0"),
     ("wrong_mode", "аргумент не подходит к режиму параметра x"),
@@ -541,7 +552,10 @@ fn declarations_are_checked() {
             "func f() -> Q {\n  crash \"нет\"\n}",
             "результат: нет типа Q",
         ),
-        ("func f() uses (fs) { }", "требований uses на шаге 2 нет"),
+        (
+            "func f() uses (fs) { }",
+            "требования uses (fs) нет; в опыте шага 3 есть только suspend",
+        ),
         ("struct A { }\n\nenum A { }", "тип A объявлен дважды"),
         // повтор имени записи; найдено внешней оценкой проверщика 20 ноября 2026
         ("struct A { }\n\nstruct A { }", "тип A объявлен дважды"),
@@ -732,57 +746,686 @@ fn names_must_have_a_text_form() {
     assert_eq!(parse(&ir_text::print(&m)), Ok(m));
 }
 
-/// Проверка рекурсивна по вложенности, поэтому идёт на своём потоке с большим стеком: вызов с
-/// маленького стека не падает там, где маленького стека не хватило бы. Найдено независимым
-/// ревью 20 ноября 2026: раньше проверщик работал на стеке вызывающего. Предел вложенности IR
-/// вводится на шаге 5.
-/// Опыт шага 3 (`spec/ir-borrows.md`): пока правил для ссылок нет, проверщик отвергает каждую
-/// запись опыта с понятным сообщением, а не принимает её молча.
-#[test]
-fn step3_experiment_is_rejected_until_its_checks_exist() {
-    let text = "ir 1
+// ───────── опыт шага 3: ссылки ─────────
 
-func g() { }
+/// Порчи из `spec/ir-borrows.md`, раздел 5: каждая функция — правильная функция с одной
+/// испорченной отметкой или инструкцией, и проверщик отвергает её с ожидаемым сообщением.
+const BORROW_SPOILS: &str = r##"ir 1
 
-func ref_local(a: i64) {
-  r: ref i64 = borrow a
+struct Pair { a: i64, b: i64 }
+
+struct Cell { v: i64 }
+
+copy enum Opt { Some(i64), None }
+
+func bump_cell(c: Cell mut) {
+  t0: i64 = copy c.v
+  c.v = add.i64(copy t0, const 1)
 }
 
-func ref_result(a: Array[i64, 4]) -> ref(a) i64 {
-  crash \"нет\"
+func first(a: Array[i64, 4]) -> ref(a) i64 {
+  r: ref i64 = borrow a[0]
+  return copy r
 }
 
-func deref_place(a: i64) {
-  x: i64 = copy *a
+func pick(a: Array[i64, 4] mut, i: i64) -> mut ref(a) i64 {
+  m: mut ref i64 = borrow mut a[i]
+  return move m
 }
 
-func end_loan() {
+func end_removed_before_move(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  t0: i64 = copy *r
+  q: Pair = move p
+  end r
+  drop q
+  return copy t0
+}
+
+func end_moved_after_write(p: Pair take) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  *m = const 5
+  p.a = const 1
+  end m
+  t0: i64 = copy p.a
+  drop p
+  return copy t0
+}
+
+func end_removed_before_merge(p: Pair take, c: bool) -> i64 {
+  r: ref i64 = borrow p.a
+  t0: i64 = copy *r
+  if c { } else { } [held: p, t0]
+  end r
+  drop p
+  return copy t0
+}
+
+func read_made_mut(p: Pair take) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  t0: i64 = copy p.a
+  t1: i64 = copy *m
+  end m
+  drop p
+  t2: i64 = add.i64(copy t0, copy t1)
+  return copy t2
+}
+
+func mut_made_read(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  *r = const 5
+  end r
+  t0: i64 = copy p.a
+  drop p
+  return copy t0
+}
+
+func place_replaced(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.b
+  t0: i64 = move p.b
+  t1: i64 = copy *r
+  end r
+  t2: i64 = sub.i64(copy t1, copy t0)
+  return copy t2
+}
+
+func record_misses_loan(p: Pair take, c: bool) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  if c {
+    *m = const 5
+  } else { } [held: p]
+  t0: i64 = copy *m
+  end m
+  drop p
+  return copy t0
+}
+
+func record_extra_loan(p: Pair take, c: bool) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  if c {
+    *m = const 5
+  } else { } [held: p] [loans: m = mut p.a, r = p.b]
+  t0: i64 = copy *m
+  end m
+  drop p
+  return copy t0
+}
+
+func record_wrong_kind(p: Pair take, c: bool) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  if c {
+    *m = const 5
+  } else { } [held: p] [loans: m = p.a]
+  t0: i64 = copy *m
+  end m
+  drop p
+  return copy t0
+}
+
+func record_wrong_place(p: Pair take, c: bool) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  if c {
+    *m = const 5
+  } else { } [held: p] [loans: m = mut p.b]
+  t0: i64 = copy *m
+  end m
+  drop p
+  return copy t0
+}
+
+func record_moved_holder(p: Pair take, c: bool) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  m2: mut ref i64 = move m
+  if c {
+    *m2 = const 5
+  } else { } [held: p] [loans: m = mut p.a]
+  t0: i64 = copy *m
+  end m
+  drop p
+  return copy t0
+}
+
+func holder_after_end(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  end r
+  t0: i64 = copy *r
+  drop p
+  return copy t0
+}
+
+func copy_holder_after_end(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  r2: ref i64 = copy r
+  end r
+  t0: i64 = copy *r2
+  drop p
+  return copy t0
+}
+
+func end_twice(p: Pair take) {
+  r: ref i64 = borrow p.a
+  r2: ref i64 = copy r
+  end r
+  end r2
+  drop p
+}
+
+func two_mut_loans(p: Pair take) {
+  m: mut ref i64 = borrow mut p.a
+  m2: mut ref i64 = borrow mut p.a
+  end m2
+  end m
+  drop p
+}
+
+func two_mut_elements(a: Array[i64, 4] take) {
+  m: mut ref i64 = borrow mut a[0]
+  m2: mut ref i64 = borrow mut a[1]
+  end m2
+  end m
+  drop a
+}
+
+func write_through_read(p: Pair take) {
+  r: ref Pair = borrow p
+  *r.a = const 1
+  end r
+  drop p
+}
+
+func owner_moved(c: Cell take) {
+  r: ref Cell = borrow c
+  d: Cell = move c
+  end r
+  drop d
+}
+
+func owner_dropped(c: Cell take) {
+  r: ref i64 = borrow c.v
+  drop c
   end r
 }
 
-func awaited() {
-  await call g()
+func owner_written() {
+  x: i64 = const 1
+  r: ref i64 = borrow x
+  x = const 2
+  end r
 }
 
-func loans_in_state() {
-  loop L [held:] [loans: r = x] {
-    break L
-  } [held:]
+func owner_swapped(c: Cell take, d: Cell take) {
+  r: ref Cell = borrow c
+  swap c, d
+  end r
+  drop c
+  drop d
 }
-";
+
+func owner_redeclared() {
+  x: i64 = const 1
+  r: ref i64 = borrow x
+  x: i64 = const 2
+  end r
+}
+
+func owner_lent_mut(c: Cell take) {
+  r: ref Cell = borrow c
+  call bump_cell(borrow mut c)
+  end r
+  drop c
+}
+
+func child_outlives_parent(c: Cell take) {
+  m: mut ref Cell = borrow mut c
+  r: ref i64 = borrow *m.v
+  end m
+  end r
+  drop c
+}
+
+func parent_written_under_child(c: Cell take) {
+  m: mut ref Cell = borrow mut c
+  r: ref i64 = borrow *m.v
+  *m.v = const 1
+  end r
+  end m
+  drop c
+}
+
+func loan_open_at_return(p: Pair) -> i64 {
+  r: ref i64 = borrow p.a
+  t0: i64 = copy *r
+  return copy t0
+}
+
+func loan_open_at_end(p: Pair) {
+  r: ref i64 = borrow p.a
+}
+
+func ref_to_local(a: i64) -> ref(a) i64 {
+  x: i64 = const 1
+  r: ref i64 = borrow x
+  return copy r
+}
+
+func ref_into_wrong_param(a: i64, b: i64) -> ref(a) i64 {
+  r: ref i64 = borrow b
+  return copy r
+}
+
+func arg_moved_under_result(a: Array[i64, 4] take) -> i64 {
+  x: ref i64 = call first(borrow a)
+  b: Array[i64, 4] = move a
+  t0: i64 = copy *x
+  end x
+  drop b
+  return copy t0
+}
+
+func arg_written_under_mut_result(a: Array[i64, 4] take, i: i64) -> i64 {
+  m: mut ref i64 = call pick(borrow mut a, copy i)
+  a[0] = const 1
+  end m
+  t0: i64 = copy a[0]
+  drop a
+  return copy t0
+}
+
+func borrow_moved(p: Pair take) {
+  q: Pair = move p
+  r: ref Pair = borrow p
+  end r
+  drop q
+}
+
+func mut_borrow_read_param(a: i64) {
+  m: mut ref i64 = borrow mut a
+  end m
+}
+
+func result_from_copy() -> i64 {
+  y: Array[i64, 4] = array(const 1, const 2, const 3, const 4)
+  x: ref i64 = call first(copy y)
+  t0: i64 = copy *x
+  end x
+  return copy t0
+}
+
+func loan_name_reused() {
+  x: i64 = const 1
+  y: i64 = const 2
+  r: ref i64 = borrow x
+  r = borrow y
+  end r
+}
+
+func holder_lost() {
+  x: i64 = const 1
+  y: i64 = const 2
+  r: ref i64 = borrow x
+  r2: ref i64 = borrow y
+  r = copy r2
+  end r
+  end r2
+}
+
+func ref_dropped(p: Pair) {
+  r: ref i64 = borrow p.a
+  drop r
+}
+
+func move_through_ref(c: Cell take) {
+  m: mut ref Cell = borrow mut c
+  d: Cell = move *m
+  end m
+  drop d
+  drop c
+}
+
+func drop_through_ref(c: Cell take) {
+  m: mut ref Cell = borrow mut c
+  drop *m
+  end m
+  drop c
+}
+
+func refs_swapped() {
+  x: i64 = const 1
+  y: i64 = const 2
+  r: ref i64 = borrow x
+  r2: ref i64 = borrow y
+  swap r, r2
+  end r
+  end r2
+}
+
+func index_under_mut(a: Array[i64, 4]) -> i64 {
+  i: i64 = const 0
+  m: mut ref i64 = borrow mut i
+  t0: i64 = copy a[i]
+  end m
+  return copy t0
+}
+
+func record_names_element(a: Array[i64, 4] take, c: bool) {
+  m: mut ref i64 = borrow mut a[0]
+  if c {
+    *m = const 1
+  } else { } [held: a] [loans: m = mut a[0]]
+  end m
+  drop a
+}
+
+func record_names_ref(p: Pair take, c: bool) {
+  r: ref i64 = borrow p.a
+  if c { } else { } [held: p, r] [loans: r = p.a]
+  end r
+  drop p
+}
+
+func record_repeats_loan(p: Pair take, c: bool) {
+  m: mut ref i64 = borrow mut p.a
+  if c {
+    *m = const 5
+  } else { } [held: p] [loans: m = mut p.a, m = mut p.a]
+  end m
+  drop p
+}
+
+func record_child_without_parent(c: Cell take, f: bool) {
+  m: mut ref Cell = borrow mut c
+  r: ref i64 = borrow *m.v
+  if f { } else { } [held: c] [loans: r = *m.v]
+  end r
+  end m
+  drop c
+}
+
+func loop_head_misses_loan(a: Array[i64, 4]) -> i64 {
+  r: ref Array[i64, 4] = borrow a
+  i: i64 = const 0
+  s: i64 = const 0
+  loop L [held: i, s] {
+    t0: bool = lt.i64(copy i, const 4)
+    if t0 { } else {
+      break L
+    } [held: i, s] [loans: r = a]
+    t1: i64 = copy *r[i]
+    s = add.i64(copy s, copy t1)
+    i = add.i64(copy i, const 1)
+  } [held: s] [loans: r = a]
+  end r
+  return copy s
+}
+
+func copy_mut_ref(p: Pair take) {
+  m: mut ref i64 = borrow mut p.a
+  m2: mut ref i64 = copy m
+  end m2
+  drop p
+}
+
+func kind_type_mismatch(p: Pair take) {
+  r: ref i64 = borrow mut p.a
+  end r
+  drop p
+}
+
+func variant_after_mut_reborrow(o: Opt take) -> i64 {
+  m: mut ref Opt = borrow mut o
+  local out: i64
+  switch *m {
+    case Some {
+      m2: mut ref Opt = borrow mut *m
+      *m2 = make Opt.None
+      end m2
+      out = copy *m.Some.0
+    }
+    case None {
+      out = const 0
+    }
+  } [held: out] [loans: m = mut o]
+  end m
+  drop o
+  return copy out
+}
+"##;
+
+#[test]
+fn every_borrow_spoil_is_rejected_with_its_message() {
     each_case_rejected(
-        text,
+        BORROW_SPOILS,
         &[
-            ("ref_local", "опыт шага 3"),
-            ("ref_result", "опыт шага 3"),
-            ("deref_place", "опыт шага 3"),
-            ("end_loan", "опыт шага 3"),
-            ("awaited", "опыт шага 3"),
-            ("loans_in_state", "опыт шага 3"),
+            // убран end перед доступом к месту под займом или перенесён после него
+            (
+                "end_removed_before_move",
+                "move p: место под живым займом для чтения r — его только читают",
+            ),
+            (
+                "end_moved_after_write",
+                "запись в p.a: место под живым изменяемым займом m — к нему обращаются только через его ссылку",
+            ),
+            (
+                "end_removed_before_merge",
+                "заём r жив, а записанное состояние его не называет",
+            ),
+            // заём для чтения заменён изменяемым или наоборот; место займа заменено другим
+            (
+                "read_made_mut",
+                "copy p.a: место под живым изменяемым займом m",
+            ),
+            ("mut_made_read", "запись в *r: r — ссылка для чтения"),
+            (
+                "place_replaced",
+                "move p.b: место под живым займом для чтения r",
+            ),
+            // в записанном состоянии пропущен заём, лишний заём или не тот вид
+            (
+                "record_misses_loan",
+                "заём m жив, а записанное состояние его не называет",
+            ),
+            (
+                "record_extra_loan",
+                "записанное состояние называет заём r, а он не жив",
+            ),
+            (
+                "record_wrong_kind",
+                "заём m изменяемый, а записан для чтения",
+            ),
+            ("record_wrong_place", "заём m — на p.a, а записан на p.b"),
+            ("record_moved_holder", "заём m держит не m"),
+            // держатель использован после end; end у кончившегося займа
+            ("holder_after_end", "заём r кончился, r больше не годится"),
+            (
+                "copy_holder_after_end",
+                "заём r кончился, r2 больше не годится",
+            ),
+            ("end_twice", "end r2: заём r уже кончился"),
+            // два изменяемых займа одного места; запись через ссылку для чтения
+            (
+                "two_mut_loans",
+                "borrow mut p.a: место под живым изменяемым займом m",
+            ),
+            (
+                "two_mut_elements",
+                "borrow mut a[1]: место под живым изменяемым займом m",
+            ),
+            ("write_through_read", "запись в *r.a: r — ссылка для чтения"),
+            // владельца перемещают, уничтожают, переписывают или меняют через swap при живом займе
+            ("owner_moved", "move c: место под живым займом для чтения r"),
+            ("owner_dropped", "drop c: место под живым займом для чтения r"),
+            ("owner_written", "запись в x: место под живым займом для чтения r"),
+            ("owner_swapped", "swap c: место под живым займом для чтения r"),
+            (
+                "owner_redeclared",
+                "объявление x: место под живым займом для чтения r",
+            ),
+            (
+                "owner_lent_mut",
+                "borrow mut c: место под живым займом для чтения r",
+            ),
+            // перезаём пережил родителя
+            (
+                "child_outlives_parent",
+                "end m: жив перезаём r — дочерний заём кончается раньше родителя",
+            ),
+            (
+                "parent_written_under_child",
+                "запись в *m.v: место под живым займом для чтения r",
+            ),
+            // к return заём не кончен; возвращена ссылка на локальную переменную или внутрь не
+            // того параметра
+            ("loan_open_at_return", "заём r не кончен к return"),
+            ("loan_open_at_end", "заём r не кончен к концу тела"),
+            (
+                "ref_to_local",
+                "return: ссылку на локальную переменную x вернуть нельзя",
+            ),
+            (
+                "ref_into_wrong_param",
+                "return: ссылка ведёт внутрь параметра b, а в сигнатуре — ref(a)",
+            ),
+            // у вызова с результатом ref(a) аргумент a используется так, будто его заём кончился
+            (
+                "arg_moved_under_result",
+                "move a: место под живым займом для чтения x",
+            ),
+            (
+                "arg_written_under_mut_result",
+                "запись в a[0]: место под живым изменяемым займом m",
+            ),
+            // остальные правила раздела 4
+            (
+                "borrow_moved",
+                "borrow p: значения нет или часть его перемещена",
+            ),
+            (
+                "mut_borrow_read_param",
+                "borrow mut a: a — параметр для чтения",
+            ),
+            (
+                "result_from_copy",
+                "результат ref(a) i64 ведёт внутрь параметра a, а аргумент передан не заимствованием",
+            ),
+            (
+                "loan_name_reused",
+                "заём r ещё жив: новый заём с тем же именем — после end r",
+            ),
+            (
+                "holder_lost",
+                "в r ссылка живого займа r, и других держателей у него нет: сначала end r",
+            ),
+            (
+                "ref_dropped",
+                "drop r: ссылку не уничтожают — заём кончает end r",
+            ),
+            (
+                "move_through_ref",
+                "move *m: через ссылку значение не забирают и не уничтожают",
+            ),
+            (
+                "drop_through_ref",
+                "drop *m: через ссылку значение не забирают и не уничтожают",
+            ),
+            ("refs_swapped", "ссылки местами не меняют"),
+            (
+                "index_under_mut",
+                "номер элемента i: место под живым изменяемым займом m",
+            ),
+            (
+                "record_names_element",
+                "заём m: элемент массива заимствуется как весь массив — пишется a",
+            ),
+            (
+                "record_names_ref",
+                "в записанном состоянии r: ссылки называются заёмами в [loans: …]",
+            ),
+            ("record_repeats_loan", "в записанном состоянии заём m повторён"),
+            (
+                "record_child_without_parent",
+                "заём r: место *m.v — через заём m, а его в состоянии нет",
+            ),
+            (
+                "loop_head_misses_loan",
+                "на входе в цикл L: заём r жив, а записанное состояние его не называет",
+            ),
+            ("copy_mut_ref", "copy m: тип mut ref i64 не простой"),
+            (
+                "kind_type_mismatch",
+                "borrow mut p.a: заимствование даёт mut ref, а тип — ref i64",
+            ),
+            // через изменяемый перезаём вариант могли переписать
+            (
+                "variant_after_mut_reborrow",
+                "*m.Some.0: вариант в *m здесь неизвестен",
+            ),
         ],
     );
 }
 
+/// Ссылки бывают только у переменных функции и в её результате, а результат-ссылка ведёт
+/// внутрь параметра, названного в сигнатуре, — нужного режима.
+#[test]
+fn reference_types_are_checked() {
+    let cases = [
+        (
+            "func f(r: ref i64) { }",
+            "параметр r: тип ref i64 — ссылки бывают только у переменных функции и в её результате",
+        ),
+        (
+            "struct S { r: ref i64 }",
+            "поле r: тип ref i64 — ссылки бывают",
+        ),
+        ("enum E { A(mut ref i64), B }", "вариант A: тип mut ref i64"),
+        (
+            "func f(a: i64) -> ref i64 {\n  crash \"x\"\n}",
+            "результат ref i64: не назван параметр, внутрь которого ведёт ссылка",
+        ),
+        (
+            "func f(a: i64) -> ref(b) i64 {\n  crash \"x\"\n}",
+            "результат ref(b) i64: нет параметра b",
+        ),
+        (
+            "func f(a: i64 mut) -> ref(a) i64 {\n  crash \"x\"\n}",
+            "результат ref(a) i64: параметр a не для чтения",
+        ),
+        (
+            "func f(a: i64) -> mut ref(a) i64 {\n  crash \"x\"\n}",
+            "результат mut ref(a) i64: параметр a не mut",
+        ),
+        (
+            "func f(a: i64 take) -> ref(a) i64 {\n  crash \"x\"\n}",
+            "результат ref(a) i64: параметр a не для чтения",
+        ),
+        (
+            "func f(a: i64) {\n  r: ref(a) i64 = borrow a\n  end r\n}",
+            "тип ref(a) i64: источник (a) пишется только у результата функции",
+        ),
+        (
+            "func f() {\n  local x: ref ref i64\n}",
+            "тип ref i64 — ссылки бывают только у переменных функции",
+        ),
+        (
+            "func f() {\n  local x: (ref i64, i64)\n}",
+            "тип ref i64 — ссылки бывают только у переменных функции",
+        ),
+    ];
+    for (decl, fragment) in cases {
+        let m = module(&format!("ir 1\n\n{}\n", decl));
+        match verify(&m) {
+            Err(e) if e.message.contains(fragment) => {}
+            other => panic!(
+                "{}: ожидался отказ «{}», а вышло {:?}",
+                decl, fragment, other
+            ),
+        }
+    }
+}
+
+/// Проверка рекурсивна по вложенности, поэтому идёт на своём потоке с большим стеком: вызов с
+/// маленького стека не падает там, где маленького стека не хватило бы. Найдено независимым
+/// ревью 20 ноября 2026: раньше проверщик работал на стеке вызывающего. Предел вложенности IR
+/// вводится на шаге 5.
 #[test]
 fn deep_nesting_does_not_overflow_the_callers_stack() {
     let n = 3000;
@@ -1359,6 +2002,297 @@ fn decl_name(d: &Decl) -> String {
         Decl::Test(t) => format!("тест «{}»", t.name),
         Decl::Struct(s) => s.name.clone(),
         Decl::Enum(e) => e.name.clone(),
+    }
+}
+
+// ───────── порчи корпуса со ссылками ─────────
+
+fn var_place(name: &str) -> Place {
+    Place {
+        base: name.to_string(),
+        deref: false,
+        path: Vec::new(),
+    }
+}
+
+/// Упоминает ли простая инструкция переменную: в операндах, местах и условии.
+fn mentions(s: &Stmt, var: &str) -> bool {
+    let mut places: Vec<Place> = Vec::new();
+    let mut copy = s.clone();
+    for o in operands_mut(&mut copy) {
+        if let Operand::Copy(p) | Operand::Move(p) | Operand::Borrow(p) | Operand::BorrowMut(p) = o
+        {
+            places.push(p.clone());
+        }
+    }
+    match s {
+        Stmt::Assign { place, .. } | Stmt::Drop(place) => places.push(place.clone()),
+        Stmt::Swap(a, b) => places.extend([a.clone(), b.clone()]),
+        Stmt::If { cond, .. } => places.push(cond.clone()),
+        Stmt::End(r) => places.push(var_place(r)),
+        _ => {}
+    }
+    places.iter().any(|p| {
+        p.base == var
+            || p.path
+                .iter()
+                .any(|seg| matches!(seg, Seg::Elem(Index::Var(v)) if v == var))
+    })
+}
+
+/// Определение переменной-ссылки заёмом: имя, заимствование и место.
+fn loan_definition(s: &Stmt) -> Option<(&str, bool, &Place)> {
+    match s {
+        Stmt::Define {
+            name,
+            value: Rhs::Use(Operand::Borrow(p)),
+            ..
+        } => Some((name, false, p)),
+        Stmt::Define {
+            name,
+            value: Rhs::Use(Operand::BorrowMut(p)),
+            ..
+        } => Some((name, true, p)),
+        Stmt::Assign {
+            place,
+            value: Rhs::Use(Operand::Borrow(p)),
+        } if place.path.is_empty() && !place.deref => Some((&place.base, false, p)),
+        Stmt::Assign {
+            place,
+            value: Rhs::Use(Operand::BorrowMut(p)),
+        } if place.path.is_empty() && !place.deref => Some((&place.base, true, p)),
+        _ => None,
+    }
+}
+
+/// R1: убран `end`.
+fn end_removed(m: &Module, a: &Addr) -> Vec<Module> {
+    match stmt(m, a) {
+        Stmt::End(_) => {
+            let mut s = m.clone();
+            block_at(&mut s, a).stmts.remove(a.stmt);
+            vec![s]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// R2: `end` повторён.
+fn end_repeated(m: &Module, a: &Addr) -> Vec<Module> {
+    match stmt(m, a) {
+        Stmt::End(r) => {
+            let mut s = m.clone();
+            block_at(&mut s, a)
+                .stmts
+                .insert(a.stmt + 1, Stmt::End(r.clone()));
+            vec![s]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// R3: `end` перенесён перед предыдущей инструкцией, которая пользуется держателем.
+fn end_before_use(m: &Module, a: &Addr) -> Vec<Module> {
+    let r = match stmt(m, a) {
+        Stmt::End(r) => r.clone(),
+        _ => return Vec::new(),
+    };
+    if a.stmt == 0 {
+        return Vec::new();
+    }
+    let prev = Addr {
+        decl: a.decl,
+        path: a.path.clone(),
+        stmt: a.stmt - 1,
+    };
+    if !mentions(stmt(m, &prev), &r) || !sub_blocks(stmt(m, &prev)).is_empty() {
+        return Vec::new();
+    }
+    let mut s = m.clone();
+    block_at(&mut s, a).stmts.swap(a.stmt - 1, a.stmt);
+    vec![s]
+}
+
+/// R4: из записанного состояния убран заём.
+fn record_loses_loan(m: &Module, a: &Addr) -> Vec<Module> {
+    each_record(m, a, &|r| {
+        (0..r.loans.len())
+            .map(|k| {
+                let mut r = r.clone();
+                r.loans.remove(k);
+                r
+            })
+            .collect()
+    })
+}
+
+/// R5: в записанное состояние добавлен повтор займа или заём, которого нет.
+fn record_gains_loan(m: &Module, a: &Addr) -> Vec<Module> {
+    each_record(m, a, &|r| {
+        let mut out = Vec::new();
+        if let Some(first) = r.loans.first() {
+            let mut twice = r.clone();
+            twice.loans.push(first.clone());
+            out.push(twice);
+            let mut extra = r.clone();
+            extra.loans.push(Loan {
+                name: "лишний".to_string(),
+                place: first.place.clone(),
+                mutable: false,
+            });
+            out.push(extra);
+        }
+        out
+    })
+}
+
+/// R6: у займа в записанном состоянии другой вид.
+fn record_flips_loan(m: &Module, a: &Addr) -> Vec<Module> {
+    each_record(m, a, &|r| {
+        (0..r.loans.len())
+            .map(|k| {
+                let mut r = r.clone();
+                r.loans[k].mutable = !r.loans[k].mutable;
+                r
+            })
+            .collect()
+    })
+}
+
+/// R7: в начале займа `borrow` стал `borrow mut` и наоборот.
+fn loan_kind_flipped(m: &Module, a: &Addr) -> Vec<Module> {
+    if loan_definition(stmt(m, a)).is_none() {
+        return Vec::new();
+    }
+    let mut s = m.clone();
+    match stmt_at(&mut s, a) {
+        Stmt::Define { value, .. } | Stmt::Assign { value, .. } => {
+            *value = match value {
+                Rhs::Use(Operand::Borrow(p)) => Rhs::Use(Operand::BorrowMut(p.clone())),
+                Rhs::Use(Operand::BorrowMut(p)) => Rhs::Use(Operand::Borrow(p.clone())),
+                _ => return Vec::new(),
+            };
+            vec![s]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// R8: место займа сразу после его начала меняют через `swap` с самим собой — пишут при живом
+/// займе мимо его ссылки.
+fn owner_swapped_under_loan(m: &Module, a: &Addr) -> Vec<Module> {
+    let place = match loan_definition(stmt(m, a)) {
+        Some((_, _, p)) if !p.deref => p.clone(),
+        _ => return Vec::new(),
+    };
+    let mut s = m.clone();
+    block_at(&mut s, a)
+        .stmts
+        .insert(a.stmt + 1, Stmt::Swap(place.clone(), place));
+    vec![s]
+}
+
+/// R9: родитель кончился сразу после начала перезайма.
+fn parent_ended_first(m: &Module, a: &Addr) -> Vec<Module> {
+    let parent = match loan_definition(stmt(m, a)) {
+        Some((_, _, p)) if p.deref => p.base.clone(),
+        _ => return Vec::new(),
+    };
+    let mut s = m.clone();
+    block_at(&mut s, a)
+        .stmts
+        .insert(a.stmt + 1, Stmt::End(parent));
+    vec![s]
+}
+
+/// Порча корпуса со ссылками: испорченные копии модуля для инструкции.
+type BorrowSpoil = fn(&Module, &Addr) -> Vec<Module>;
+
+/// Порчи раздела 5 плана по одной отметке или инструкции и сообщения, с которыми проверщик их
+/// отвергает: убранный `end` всплывает там, где заём мешает, — при обращении к месту, в
+/// слиянии, у нового займа с тем же именем или к `return`.
+const BORROW_SPOILS_OF_CORPUS: [(&str, BorrowSpoil, &[&str]); 9] = [
+    (
+        "убран end",
+        end_removed,
+        &[
+            "под живым",
+            "жив, а записанное состояние его не называет",
+            "не кончен",
+            "ещё жив",
+            "других держателей у него нет",
+            "жив перезаём",
+        ],
+    ),
+    ("end повторён", end_repeated, &["уже кончился"]),
+    (
+        "end перед использованием держателя",
+        end_before_use,
+        &["кончился", "не держит ссылки", "жив перезаём"],
+    ),
+    (
+        "из состояния убран заём",
+        record_loses_loan,
+        &[
+            "жив, а записанное состояние его не называет",
+            "а его в состоянии нет",
+        ],
+    ),
+    (
+        "в состояние добавлен заём",
+        record_gains_loan,
+        &["повторён", "а он не жив"],
+    ),
+    (
+        "у займа в состоянии другой вид",
+        record_flips_loan,
+        &[
+            "изменяемый, а записан для чтения",
+            "для чтения, а записан изменяемый",
+        ],
+    ),
+    (
+        "borrow и borrow mut займа переставлены",
+        loan_kind_flipped,
+        &["заимствование даёт"],
+    ),
+    (
+        "место займа переписано при живом займе",
+        owner_swapped_under_loan,
+        &["под живым", "параметр для чтения"],
+    ),
+    (
+        "родитель кончился раньше перезайма",
+        parent_ended_first,
+        &["жив перезаём"],
+    ),
+];
+
+#[test]
+fn every_borrow_spoil_of_the_corpus_is_rejected() {
+    let m = module(REFS);
+    assert_eq!(verify(&m), Ok(()));
+    let mut counts = [0usize; BORROW_SPOILS_OF_CORPUS.len()];
+    for a in addrs(&m) {
+        for (k, (what, spoil, fragments)) in BORROW_SPOILS_OF_CORPUS.iter().enumerate() {
+            for s in spoil(&m, &a) {
+                counts[k] += 1;
+                match verify(&s) {
+                    Err(e) if fragments.iter().any(|f| e.message.contains(f)) => {}
+                    other => panic!(
+                        "порча «{}» в {}, {:?}: ожидался отказ с одним из {:?}, а вышло {:?}",
+                        what,
+                        decl_name(&m.decls[a.decl]),
+                        a,
+                        fragments,
+                        other
+                    ),
+                }
+            }
+        }
+    }
+    for (k, (what, _, _)) in BORROW_SPOILS_OF_CORPUS.iter().enumerate() {
+        assert!(counts[k] > 0, "порча «{}» ни разу не применена", what);
     }
 }
 

@@ -1,15 +1,18 @@
 //! Дифференциальный фаззер проверщика IR. Из комплекта внешней оценки проверщика (20–21 ноября 2026).
 //!
 //! Идея: проверщик не вправе принять то, что интерпретатор находит неверным. Фаззер берёт
-//! правильный IR из `tests/ir/{data,flow,order,runner}.ir`, портит его случайно по строкам
+//! правильный IR из `tests/ir/{data,flow,order,runner,refs}.ir`, портит его случайно по строкам
 //! (удалить, продублировать, поменять местами, заменить move/copy/borrow, подменить имя,
 //! поправить список `[held: …]`, вставить строку из другого места, сменить константу, вставить
 //! или убрать `drop`, вставить `swap` двух мест из операндов функции — в четверти случаев
 //! одного и того же; вставку `swap` добавил комплект повторной проверки рецензента 28 ноября
-//! 2026). Если порченый модуль читается и проверщик его ПРИНЯЛ, он исполняется в
-//! интерпретаторе: все тесты модуля и каждая функция без параметров `mut` на трёх наборах
-//! значений аргументов. Любая остановка «неверный IR» у принятого модуля — дыра в проверщике.
-//! Паника проверщика на разобранном модуле тоже считается ошибкой.
+//! 2026). Для ссылок опыта шага 3 (`spec/ir-borrows.md`) ещё: убрать или вставить `end`,
+//! поправить список `[loans: …]`, поменять `ref` и `mut ref`, убрать или поставить `*` у места,
+//! вставить запись через ссылку. Если порченый модуль читается и проверщик его ПРИНЯЛ, он
+//! исполняется в интерпретаторе: все тесты модуля и каждая функция без параметров `mut` и без
+//! результата-ссылки на трёх наборах значений аргументов. Любая остановка «неверный IR» у
+//! принятого модуля — дыра в проверщике. Паника проверщика на разобранном модуле тоже считается
+//! ошибкой.
 //!
 //! Запуск (из каталога `compiler/`):
 //!     cargo test --release --test verifier_fuzz -- --nocapture
@@ -27,11 +30,12 @@ use nulixc::ir_text::parse;
 use nulixc::verify::verify;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-const FILES: [(&str, &str); 4] = [
+const FILES: [(&str, &str); 5] = [
     ("data", include_str!("ir/data.ir")),
     ("flow", include_str!("ir/flow.ir")),
     ("order", include_str!("ir/order.ir")),
     ("runner", include_str!("ir/runner.ir")),
+    ("refs", include_str!("ir/refs.ir")),
 ];
 
 struct Rng(u64);
@@ -174,7 +178,7 @@ fn mutate(lines: &mut Vec<String>, rng: &mut Rng) -> bool {
     }
     let i = body[rng.below(body.len())];
     let vars = vars_of(lines, i);
-    let kind = rng.below(14);
+    let kind = rng.below(20);
     match kind {
         0 => {
             if has_braces(&lines[i]) {
@@ -312,6 +316,126 @@ fn mutate(lines: &mut Vec<String>, rng: &mut Rng) -> bool {
             let ind = " ".repeat(indent(&lines[i]));
             let v = vars[rng.below(vars.len())].clone();
             lines.insert(i, format!("{}drop {}", ind, v));
+        }
+        14 => {
+            // убрать end
+            let ends: Vec<usize> = (0..lines.len())
+                .filter(|&k| lines[k].trim_start().starts_with("end "))
+                .collect();
+            if ends.is_empty() {
+                return false;
+            }
+            let k = ends[rng.below(ends.len())];
+            lines.remove(k);
+        }
+        15 => {
+            // вставить end переменной
+            if vars.is_empty() {
+                return false;
+            }
+            let ind = " ".repeat(indent(&lines[i]));
+            let v = vars[rng.below(vars.len())].clone();
+            lines.insert(i, format!("{}end {}", ind, v));
+        }
+        16 => {
+            // список заёмов [loans: …]: убрать, повторить, поменять вид, добавить чужой
+            let l = lines[i].clone();
+            let a = match l.find("[loans:") {
+                Some(a) => a,
+                None => return false,
+            };
+            let b = match l[a..].find(']') {
+                Some(b) => a + b,
+                None => return false,
+            };
+            let mut items: Vec<String> = l[a + 7..b]
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if items.is_empty() {
+                return false;
+            }
+            let k = rng.below(items.len());
+            match rng.below(4) {
+                0 => {
+                    items.remove(k);
+                }
+                1 => {
+                    let d = items[k].clone();
+                    items.push(d);
+                }
+                2 => {
+                    items[k] = match items[k].split_once("= ") {
+                        Some((n, p)) => match p.strip_prefix("mut ") {
+                            Some(q) => format!("{}= {}", n, q),
+                            None => format!("{}= mut {}", n, p),
+                        },
+                        None => return false,
+                    };
+                }
+                _ => {
+                    if vars.len() < 2 {
+                        return false;
+                    }
+                    let n = vars[rng.below(vars.len())].clone();
+                    let p = vars[rng.below(vars.len())].clone();
+                    items.push(format!("{} = {}", n, p));
+                }
+            }
+            let inner = if items.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", items.join(", "))
+            };
+            lines[i] = if inner.is_empty() {
+                format!("{}{}", l[..a].trim_end(), &l[b + 1..])
+            } else {
+                format!("{}[loans:{}{}", &l[..a], inner, &l[b..])
+            };
+        }
+        17 => {
+            // ref и mut ref
+            let l = lines[i].clone();
+            if l.contains("mut ref ") {
+                lines[i] = l.replacen("mut ref ", "ref ", 1);
+            } else if l.contains("ref ") {
+                lines[i] = l.replacen("ref ", "mut ref ", 1);
+            } else {
+                return false;
+            }
+        }
+        18 => {
+            // убрать или поставить * у места
+            let l = lines[i].clone();
+            if let Some(p) = l.find('*') {
+                let mut t = l.clone();
+                t.remove(p);
+                lines[i] = t;
+            } else {
+                let mut spots = Vec::new();
+                for kw in ["copy ", "move ", "borrow mut ", "borrow "] {
+                    if let Some(p) = l.find(kw) {
+                        spots.push(p + kw.len());
+                    }
+                }
+                if spots.is_empty() {
+                    return false;
+                }
+                let p = spots[rng.below(spots.len())];
+                let mut t = l.clone();
+                t.insert(p, '*');
+                lines[i] = t;
+            }
+        }
+        19 => {
+            // запись через ссылку
+            if vars.is_empty() {
+                return false;
+            }
+            let ind = " ".repeat(indent(&lines[i]));
+            let v = vars[rng.below(vars.len())].clone();
+            lines.insert(i, format!("{}*{} = const 0", ind, v));
         }
         10..=12 => {
             // вставить swap двух мест функции
@@ -524,7 +648,10 @@ fn verifier_accepts_nothing_the_interpreter_finds_invalid() {
         }
         for d in &m.decls {
             if let Decl::Func(f) = d {
-                if f.params.iter().any(|p| p.mode == Mode::Mut) {
+                // ссылку-результат из интерпретатора вернуть некуда: такие функции вызывает IR
+                if f.params.iter().any(|p| p.mode == Mode::Mut)
+                    || matches!(f.result, Type::Ref { .. })
+                {
                     continue;
                 }
                 for _ in 0..3 {
