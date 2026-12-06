@@ -5,6 +5,10 @@
 //! и ничего не выводит. Отвергает IR при первом расхождении. Правила — `spec/ir-core.md`,
 //! раздел 3, подраздел «Проверка». Проверщик не зависит ни от проверки исходника, ни от
 //! интерпретатора; принятый им IR интерпретатор исполняет без «неверного IR».
+//!
+//! Ссылки опыта шага 3 проверяются по правилам `spec/ir-borrows.md`, раздел 4: для каждого
+//! живого займа проверщик ведёт имя, место, вид и держателей, а записанные `[loans: …]` сверяет
+//! со своими так же, как `[held: …]`.
 
 use crate::ir::*;
 use crate::ir_text;
@@ -21,8 +25,9 @@ pub struct VerifyError {
 
 type R<T> = Result<T, VerifyError>;
 
-/// Окончание отказа для записей опыта шага 3, которые проверщик ещё не умеет проверять.
-const STEP3: &str = "опыт шага 3 (spec/ir-borrows.md): проверщик пока не принимает";
+/// Где бывают ссылки опыта шага 3 (`spec/ir-borrows.md`, раздел 3).
+const REF_PLACES: &str =
+    "ссылки бывают только у переменных функции и в её результате (spec/ir-borrows.md, раздел 3)";
 
 /// Проверяет модуль целиком. Проверка рекурсивна по вложенности блоков и типов, поэтому
 /// идёт на потоке с большим стеком (`stack::run_scoped`), как разбор и интерпретатор.
@@ -36,19 +41,19 @@ fn verify_module(m: &Module) -> R<()> {
         match decl {
             Decl::Func(f) => {
                 let mut b = Body::new(&d, format!("функция {}", f.name), f.result.clone());
-                let mut st = St::new();
+                let mut st = St::default();
                 for p in &f.params {
                     b.types.insert(p.name.clone(), p.ty.clone());
                     b.modes.insert(p.name.clone(), p.mode);
                     if p.mode == Mode::Take {
-                        st.insert(p.name.clone(), Held::Full);
+                        st.held.insert(p.name.clone(), Held::Full);
                     }
                 }
                 b.body(st, &f.body)?;
             }
             Decl::Test(t) => {
                 let b = Body::new(&d, format!("тест «{}»", t.name), Type::Unit);
-                b.body(St::new(), &t.body)?;
+                b.body(St::default(), &t.body)?;
             }
             Decl::Struct(_) | Decl::Enum(_) => {}
         }
@@ -211,7 +216,7 @@ impl<'m> Decls<'m> {
             Type::Array(t, _) => self.check_type(t),
             Type::Named(n) if self.is_type(n) => Ok(()),
             Type::Named(n) => Err(format!("нет типа {}", n)),
-            Type::Ref { .. } => Err(format!("ссылка {} — {}", ir_text::ty(t), STEP3)),
+            Type::Ref { .. } => Err(format!("тип {} — {}", ir_text::ty(t), REF_PLACES)),
         }
     }
 
@@ -289,8 +294,15 @@ impl<'m> Decls<'m> {
                 ),
             );
         }
-        if !f.uses.is_empty() {
-            return decl_err(&at, "требований uses на шаге 2 нет".to_string());
+        // в опыте шага 3 одно требование — приостановка
+        if let Some(u) = f.uses.iter().find(|u| u.as_str() != "suspend") {
+            return decl_err(
+                &at,
+                format!(
+                    "требования uses ({}) нет; в опыте шага 3 есть только suspend",
+                    u
+                ),
+            );
         }
         let mut seen = HashSet::new();
         for p in &f.params {
@@ -302,7 +314,44 @@ impl<'m> Decls<'m> {
                 return decl_err(&at, format!("параметр {}: {}", p.name, e));
             }
         }
-        if let Err(e) = self.check_type(&f.result) {
+        let (mutable, source, target) = match &f.result {
+            Type::Ref {
+                mutable,
+                source,
+                target,
+            } => (*mutable, source, target),
+            _ => {
+                if let Err(e) = self.check_type(&f.result) {
+                    return decl_err(&at, format!("результат: {}", e));
+                }
+                return Ok(());
+            }
+        };
+        // результат-ссылка ведёт внутрь параметра, названного в сигнатуре: ref(a) — параметра
+        // для чтения, mut ref(a) — параметра mut (spec/ir-borrows.md, правило 9)
+        let what = format!("результат {}", ir_text::ty(&f.result));
+        let src = match source {
+            Some(s) => s,
+            None => {
+                return decl_err(
+                    &at,
+                    format!("{}: не назван параметр, внутрь которого ведёт ссылка", what),
+                )
+            }
+        };
+        let (need, kind) = if mutable {
+            (Mode::Mut, "mut")
+        } else {
+            (Mode::Read, "для чтения")
+        };
+        match f.params.iter().find(|p| p.name == *src) {
+            None => return decl_err(&at, format!("{}: нет параметра {}", what, src)),
+            Some(p) if p.mode != need => {
+                return decl_err(&at, format!("{}: параметр {} не {}", what, src, kind))
+            }
+            Some(_) => {}
+        }
+        if let Err(e) = self.check_type(target) {
             return decl_err(&at, format!("результат: {}", e));
         }
         Ok(())
@@ -446,9 +495,12 @@ impl<'m> Decls<'m> {
 // ───────── места ─────────
 
 /// Может ли место `a` содержать место `b`, то есть быть его началом. Элементы массива, номера
-/// которых могут совпасть, считаются одним местом: не совпадают только два разных числа.
+/// которых могут совпасть, считаются одним местом: не совпадают только два разных числа. Место
+/// через ссылку `*r…` и место в самой переменной `r` — разные места; что ссылка ведёт к месту
+/// под займом, проверяют заёмы.
 fn may_contain(a: &Place, b: &Place) -> bool {
     a.base == b.base
+        && a.deref == b.deref
         && a.path.len() <= b.path.len()
         && a.path.iter().zip(&b.path).all(|pair| match pair {
             (Seg::Elem(Index::Lit(m)), Seg::Elem(Index::Lit(n))) => m == n,
@@ -475,8 +527,11 @@ fn index_vars(p: &Place) -> impl Iterator<Item = &str> {
 /// читается, а наполнить его снова можно только записью или определением.
 fn written(b: &Block, out: &mut Vec<Place>) {
     fn lent(r: &Rhs, out: &mut Vec<Place>) {
-        if let Rhs::Call { args, .. } = r {
-            lent_args(args, out);
+        match r {
+            Rhs::Call { args, .. } => lent_args(args, out),
+            // изменяемый заём опыта шага 3: через его ссылку место могут переписать
+            Rhs::Use(Operand::BorrowMut(p)) => out.push(p.clone()),
+            _ => {}
         }
     }
     fn lent_args(args: &[Operand], out: &mut Vec<Place>) {
@@ -544,9 +599,55 @@ enum Held {
     Variant(usize, Vec<Held>),
 }
 
-/// Что держат переменные функции. Здесь только переменные, которыми функция владеет:
-/// локальные и забранные параметры. Параметры чтения и `mut` всегда целы.
-type St = BTreeMap<String, Held>;
+/// Живой заём (`spec/ir-borrows.md`, раздел 4). Имя — переменная, которая его получила.
+/// Место — прямое (`x.f`) или через родителя (`*p.f`, где `p` — имя родительского займа);
+/// элемент массива заимствуется как весь массив, поэтому путь обрывается перед ним (правило 6).
+/// Держатели — переменные с его ссылкой.
+#[derive(Debug, Clone, PartialEq)]
+struct Live {
+    name: String,
+    place: Place,
+    mutable: bool,
+    holders: BTreeSet<String>,
+}
+
+impl Live {
+    /// Родительский заём перезайма.
+    fn parent(&self) -> Option<&str> {
+        self.place.deref.then_some(self.place.base.as_str())
+    }
+
+    fn kind(&self) -> &'static str {
+        if self.mutable {
+            "изменяемый"
+        } else {
+            "для чтения"
+        }
+    }
+}
+
+/// Что держат переменные функции и какие заёмы живы.
+#[derive(Debug, Clone, Default)]
+struct St {
+    /// Только переменные, которыми функция владеет: локальные и забранные параметры, кроме
+    /// ссылок — их ведут заёмы. Параметры чтения и `mut` всегда целы.
+    held: BTreeMap<String, Held>,
+    /// Живые заёмы в порядке начала: родитель раньше перезайма.
+    loans: Vec<Live>,
+    /// Держатели кончившихся займов — для сообщений: переменная и имя займа.
+    ended: BTreeMap<String, String>,
+}
+
+impl St {
+    fn loan(&self, name: &str) -> Option<&Live> {
+        self.loans.iter().find(|l| l.name == name)
+    }
+
+    /// Живой заём, который держит переменная.
+    fn holder(&self, var: &str) -> Option<&Live> {
+        self.loans.iter().find(|l| l.holders.contains(var))
+    }
+}
 
 /// Части, все целые, — это целое значение.
 fn normalize(h: &mut Held) {
@@ -555,6 +656,15 @@ fn normalize(h: &mut Held) {
             *h = Held::Full;
         }
     }
+}
+
+/// Как обращаются к месту при живых заёмах: читают (и заимствуют для чтения), пишут (и
+/// заимствуют для изменения) или забирают — `move`, `drop`, объявление заново.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Use {
+    Read,
+    Write,
+    Take,
 }
 
 /// Шаг пути к месту, сверенный с типами.
@@ -676,6 +786,34 @@ impl<'d, 'm> Body<'d, 'm> {
                 ));
             }
             self.no_owned(&st)?;
+            self.no_loans(&st, None, "концу тела")?;
+        }
+        Ok(())
+    }
+
+    /// `end r`: кончает заём, который держит `r`, вместе со всеми его держателями. Заём жив, а
+    /// его перезаёмы уже кончились (правило 7).
+    fn end(&self, st: &mut St, r: &str) -> R<()> {
+        let name = match st.holder(r) {
+            Some(l) => l.name.clone(),
+            None => {
+                return match st.ended.get(r) {
+                    Some(name) => self.fail(format!("end {}: заём {} уже кончился", r, name)),
+                    None => self.fail(format!("end {}: {} не держит ссылки", r, r)),
+                }
+            }
+        };
+        if let Some(c) = st.loans.iter().find(|l| l.parent() == Some(name.as_str())) {
+            return self.fail(format!(
+                "end {}: жив перезаём {} — дочерний заём кончается раньше родителя",
+                r, c.name
+            ));
+        }
+        if let Some(k) = st.loans.iter().position(|l| l.name == name) {
+            let l = st.loans.remove(k);
+            for h in l.holders {
+                st.ended.insert(h, name.clone());
+            }
         }
         Ok(())
     }
@@ -698,6 +836,22 @@ impl<'d, 'm> Body<'d, 'm> {
         }
     }
 
+    /// Тип переменной функции: ссылка бывает только сверху и без источника — источник
+    /// `ref(a)` пишется у результата функции.
+    fn check_var_type(&self, t: &Type) -> R<()> {
+        match t {
+            Type::Ref {
+                source: Some(s), ..
+            } => self.fail(format!(
+                "тип {}: источник ({}) пишется только у результата функции",
+                ir_text::ty(t),
+                s
+            )),
+            Type::Ref { target, .. } => self.check_type(target),
+            _ => self.check_type(t),
+        }
+    }
+
     fn same_type(&self, got: &Type, expected: &Type) -> R<()> {
         if got == expected {
             Ok(())
@@ -712,10 +866,19 @@ impl<'d, 'm> Body<'d, 'm> {
 
     // ── владение ──
 
+    /// Что держит место: у места через ссылку значение всегда целиком — его держит заём.
+    fn held_at(&self, st: &St, p: &Place, steps: &[Step]) -> Held {
+        if p.deref {
+            Held::Full
+        } else {
+            self.get(st, &p.base, steps)
+        }
+    }
+
     fn get(&self, st: &St, base: &str, steps: &[Step]) -> Held {
         match self.modes.get(base) {
             Some(Mode::Read) | Some(Mode::Mut) => Held::Full,
-            _ => get_in(st.get(base).unwrap_or(&Held::Empty), steps),
+            _ => get_in(st.held.get(base).unwrap_or(&Held::Empty), steps),
         }
     }
 
@@ -780,10 +943,10 @@ impl<'d, 'm> Body<'d, 'm> {
 
     fn set(&self, st: &mut St, base: &str, steps: &[Step], new: Held) -> R<()> {
         let ty = self.ty_of(base);
-        let h = st.entry(base.to_string()).or_insert(Held::Empty);
+        let h = st.held.entry(base.to_string()).or_insert(Held::Empty);
         self.set_at(h, &ty, steps, new)?;
         if *h == Held::Empty {
-            st.remove(base);
+            st.held.remove(base);
         }
         Ok(())
     }
@@ -802,7 +965,7 @@ impl<'d, 'm> Body<'d, 'm> {
     }
 
     fn no_owned(&self, st: &St) -> R<()> {
-        for (name, h) in st {
+        for (name, h) in &st.held {
             if let Some(at) = self.first_owned(h, &self.ty_of(name), name.clone()) {
                 return self.fail(format!("значение в {} не отдано и не уничтожено", at));
             }
@@ -852,33 +1015,78 @@ impl<'d, 'm> Body<'d, 'm> {
         }
     }
 
-    /// Сверка своего состояния с записанным.
+    /// Сверка своего состояния с записанным. Живые заёмы — имена, места, виды — совпадают
+    /// точно (правило 10). После слияния заём держит переменная с его именем, поэтому здесь
+    /// она его и держит; другие копии ссылки забываются, как простые значения.
     fn fits_state(&self, s: &St, r: &St, context: &str) -> R<()> {
-        let names: BTreeSet<&String> = s.keys().chain(r.keys()).collect();
+        let names: BTreeSet<&String> = s.held.keys().chain(r.held.keys()).collect();
         for name in names {
-            let sh = s.get(name).unwrap_or(&Held::Empty);
-            let rh = r.get(name).unwrap_or(&Held::Empty);
+            let sh = s.held.get(name).unwrap_or(&Held::Empty);
+            let rh = r.held.get(name).unwrap_or(&Held::Empty);
             if let Err(e) = self.fits(sh, rh, &self.ty_of(name), name) {
                 return self.fail(format!("{}: {}", context, e));
             }
+        }
+        for rl in &r.loans {
+            let sl = match s.loan(&rl.name) {
+                Some(l) => l,
+                None => {
+                    return self.fail(format!(
+                        "{}: записанное состояние называет заём {}, а он не жив",
+                        context, rl.name
+                    ))
+                }
+            };
+            if sl.mutable != rl.mutable {
+                return self.fail(format!(
+                    "{}: заём {} {}, а записан {}",
+                    context,
+                    rl.name,
+                    sl.kind(),
+                    rl.kind()
+                ));
+            }
+            if sl.place != rl.place {
+                return self.fail(format!(
+                    "{}: заём {} — на {}, а записан на {}",
+                    context,
+                    rl.name,
+                    ir_text::place(&sl.place),
+                    ir_text::place(&rl.place)
+                ));
+            }
+            if !sl.holders.contains(&rl.name) {
+                return self.fail(format!(
+                    "{}: заём {} держит не {}, а после слияния его держит переменная с именем займа",
+                    context, rl.name, rl.name
+                ));
+            }
+        }
+        if let Some(sl) = s.loans.iter().find(|l| r.loan(&l.name).is_none()) {
+            return self.fail(format!(
+                "{}: заём {} жив, а записанное состояние его не называет",
+                context, sl.name
+            ));
         }
         Ok(())
     }
 
     /// Записанное состояние: переменные, которыми функция владеет, их поля и элементы
     /// кортежей — без повторов и пересечений; место, у которого названы все части, пишется
-    /// целиком.
+    /// целиком. Ссылки здесь не называются: их ведут заёмы `[loans: …]`. Заёмы не повторяются,
+    /// место перезайма идёт через заём того же состояния, а элемент массива не называется:
+    /// заимствуется весь массив (правило 6). После слияния заём держит переменная с его именем.
     fn record(&self, rec: &State) -> R<St> {
-        if let Some(l) = rec.loans.first() {
-            return self.fail(format!(
-                "заём {} в записанном состоянии — {}",
-                l.name, STEP3
-            ));
-        }
-        let mut st = St::new();
+        let mut st = St::default();
         let mut listed: Vec<(&Place, Vec<Step>)> = Vec::new();
         for p in &rec.held {
             let text = ir_text::place(p);
+            if p.deref || matches!(self.types.get(&p.base), Some(Type::Ref { .. })) {
+                return self.fail(format!(
+                    "в записанном состоянии {}: ссылки называются заёмами в [loans: …]",
+                    text
+                ));
+            }
             if matches!(self.modes.get(&p.base), Some(Mode::Read) | Some(Mode::Mut)) {
                 return self.fail(format!(
                     "в записанном состоянии {}: параметры чтения и mut не называются",
@@ -943,6 +1151,40 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
             }
         }
+        for l in &rec.loans {
+            if st.loan(&l.name).is_some() {
+                return self.fail(format!("в записанном состоянии заём {} повторён", l.name));
+            }
+            if l.place.path.iter().any(|s| matches!(s, Seg::Elem(_))) {
+                let mut whole = l.place.clone();
+                if let Some(k) = whole.path.iter().position(|s| matches!(s, Seg::Elem(_))) {
+                    whole.path.truncate(k);
+                }
+                return self.fail(format!(
+                    "в записанном состоянии заём {}: элемент массива заимствуется как весь массив — пишется {}",
+                    l.name,
+                    ir_text::place(&whole)
+                ));
+            }
+            st.loans.push(Live {
+                name: l.name.clone(),
+                place: l.place.clone(),
+                mutable: l.mutable,
+                holders: BTreeSet::from([l.name.clone()]),
+            });
+        }
+        for l in &st.loans {
+            if let Some(p) = l.parent() {
+                if st.loan(p).is_none() {
+                    return self.fail(format!(
+                        "в записанном состоянии заём {}: место {} — через заём {}, а его в состоянии нет",
+                        l.name,
+                        ir_text::place(&l.place),
+                        p
+                    ));
+                }
+            }
+        }
         Ok(st)
     }
 
@@ -959,13 +1201,363 @@ impl<'d, 'm> Body<'d, 'm> {
     }
 
     /// После записи в место или его отдачи вызову для изменения неизвестны варианты мест,
-    /// которые оно может содержать, и мест, номера элементов в которых берутся из него.
+    /// которые оно может содержать, и мест, номера элементов в которых берутся из него. Если
+    /// переписана сама переменная, неизвестны и варианты мест через её ссылку.
     fn kill_facts(&mut self, written: &Place) {
+        let var = !written.deref && written.path.is_empty();
         for f in &mut self.facts {
-            if may_contain(written, &f.place) || index_vars(&f.place).any(|v| v == written.base) {
+            if may_contain(written, &f.place)
+                || index_vars(&f.place).any(|v| v == written.base)
+                || (var && f.place.deref && f.place.base == written.base)
+            {
                 f.live = false;
             }
         }
+    }
+
+    // ── заёмы ──
+
+    /// Живой заём, который держит переменная. Держатель кончившегося займа не используется
+    /// (правило 4).
+    fn holding<'s>(&self, st: &'s St, var: &str) -> R<&'s Live> {
+        if let Some(l) = st.holder(var) {
+            return Ok(l);
+        }
+        match st.ended.get(var) {
+            Some(name) => self.fail(format!("заём {} кончился, {} больше не годится", name, var)),
+            None => self.fail(format!("{} не держит ссылки", var)),
+        }
+    }
+
+    /// Обращение к месту при живых заёмах (правила 2–5). Через ссылку для чтения только
+    /// читают, через изменяемую ещё пишут, а забирать и уничтожать через ссылку нельзя; при
+    /// живом перезайме через родителя обращаются, как к месту под займом. Мимо ссылок: место
+    /// под заёмом для чтения только читают, а к месту под изменяемым заёмом обращаются только
+    /// через его ссылку.
+    fn access(&self, st: &St, p: &Place, kind: Use, what: &str) -> R<()> {
+        let (base, under): (&str, bool) = if p.deref {
+            let l = self.holding(st, &p.base)?;
+            match kind {
+                Use::Take => {
+                    return self.fail(format!(
+                        "{}: через ссылку значение не забирают и не уничтожают",
+                        what
+                    ))
+                }
+                Use::Write if !l.mutable => {
+                    return self.fail(format!("{}: {} — ссылка для чтения", what, p.base))
+                }
+                _ => {}
+            }
+            (&l.name, true)
+        } else {
+            (&p.base, false)
+        };
+        let at = Place {
+            base: base.to_string(),
+            deref: under,
+            path: p.path.clone(),
+        };
+        for l in &st.loans {
+            if !overlaps(&l.place, &at) {
+                continue;
+            }
+            let whose = if under {
+                "перезаём"
+            } else {
+                "заём"
+            };
+            if l.mutable {
+                return self.fail(format!(
+                    "{}: место под живым изменяемым займом {} — к нему обращаются только через его ссылку ({})",
+                    what, l.name, whose
+                ));
+            }
+            if kind != Use::Read {
+                return self.fail(format!(
+                    "{}: место под живым займом для чтения {} — его только читают ({})",
+                    what, l.name, whose
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Место займа: прямое или через имя родительского займа; путь обрывается перед элементом
+    /// массива — заимствуется весь массив (правило 6).
+    fn loan_place(&self, st: &St, p: &Place) -> R<Place> {
+        let mut path = p.path.clone();
+        if let Some(k) = path.iter().position(|s| matches!(s, Seg::Elem(_))) {
+            path.truncate(k);
+        }
+        let base = if p.deref {
+            self.holding(st, &p.base)?.name.clone()
+        } else {
+            p.base.clone()
+        };
+        Ok(Place {
+            base,
+            deref: p.deref,
+            path,
+        })
+    }
+
+    /// Начало займа `dest`: `borrow место` или `borrow mut место`. Место целиком на месте,
+    /// изменяемый заём — не у параметра для чтения (правило 1), и обращение к месту не мешает
+    /// живым заёмам. Имена живых заёмов не повторяются. Держателя добавляет `bind`.
+    fn start_loan(
+        &mut self,
+        st: &mut St,
+        dest: &str,
+        p: &Place,
+        mutable: bool,
+        target: &Type,
+    ) -> R<String> {
+        let what = format!(
+            "{} {}",
+            if mutable { "borrow mut" } else { "borrow" },
+            ir_text::place(p)
+        );
+        let (steps, ty) = self.resolve(st, p)?;
+        self.same_type(&ty, target)?;
+        if mutable && !p.deref && self.modes.get(&p.base) == Some(&Mode::Read) {
+            return self.fail(format!("{}: {} — параметр для чтения", what, p.base));
+        }
+        if self.held_at(st, p, &steps) != Held::Full {
+            return self.fail(format!("{}: значения нет или часть его перемещена", what));
+        }
+        let kind = if mutable { Use::Write } else { Use::Read };
+        self.access(st, p, kind, &what)?;
+        self.new_loan(st, dest, p, mutable)
+    }
+
+    /// Заём с именем `dest` на месте `p`; держателей пока нет.
+    fn new_loan(&mut self, st: &mut St, dest: &str, p: &Place, mutable: bool) -> R<String> {
+        if st.loan(dest).is_some() {
+            return self.fail(format!(
+                "заём {} ещё жив: новый заём с тем же именем — после end {}",
+                dest, dest
+            ));
+        }
+        let place = self.loan_place(st, p)?;
+        if mutable {
+            // через изменяемую ссылку вариант в месте могут переписать
+            self.kill_facts(p);
+        }
+        st.loans.push(Live {
+            name: dest.to_string(),
+            place,
+            mutable,
+            holders: BTreeSet::new(),
+        });
+        Ok(dest.to_string())
+    }
+
+    /// Переменная-ссылка перестаёт держать свой заём: её переписывают или объявляют заново.
+    /// Последнего держателя живого займа так не теряют: заём кончает `end`.
+    fn unhold(&self, st: &mut St, var: &str) -> R<()> {
+        st.ended.remove(var);
+        let l = match st.loans.iter_mut().find(|l| l.holders.contains(var)) {
+            Some(l) => l,
+            None => return Ok(()),
+        };
+        l.holders.remove(var);
+        if l.holders.is_empty() {
+            let name = l.name.clone();
+            return self.fail(format!(
+                "в {} ссылка живого займа {}, и других держателей у него нет: сначала end {}",
+                var, name, var
+            ));
+        }
+        Ok(())
+    }
+
+    /// Переменная-ссылка `var` держит заём `loan`.
+    fn bind(&self, st: &mut St, var: &str, loan: &str) -> R<()> {
+        if st.holder(var).is_some_and(|l| l.name == loan) {
+            return Ok(());
+        }
+        self.unhold(st, var)?;
+        if let Some(l) = st.loans.iter_mut().find(|l| l.name == loan) {
+            l.holders.insert(var.to_string());
+        }
+        Ok(())
+    }
+
+    /// Значение для переменной-ссылки `dest` типа `ty`: начало займа, копия или перенос ссылки
+    /// из другой переменной или результат `ref(a)` вызова. Итог — имя займа, который она будет
+    /// держать.
+    fn ref_rhs(&mut self, st: &mut St, r: &Rhs, ty: &Type, dest: &str) -> R<String> {
+        let (mutable, target) = match ty {
+            Type::Ref {
+                mutable, target, ..
+            } => (*mutable, target.as_ref()),
+            _ => return self.fail("ожидалась ссылка".to_string()),
+        };
+        match r {
+            Rhs::Use(Operand::Borrow(p)) if !mutable => self.start_loan(st, dest, p, false, target),
+            Rhs::Use(Operand::BorrowMut(p)) if mutable => {
+                self.start_loan(st, dest, p, true, target)
+            }
+            Rhs::Use(Operand::Borrow(p) | Operand::BorrowMut(p)) => self.fail(format!(
+                "{} {}: заимствование даёт {}, а тип — {}",
+                if mutable { "borrow" } else { "borrow mut" },
+                ir_text::place(p),
+                if mutable { "ref" } else { "mut ref" },
+                ir_text::ty(ty)
+            )),
+            Rhs::Use(o @ (Operand::Copy(h) | Operand::Move(h))) => {
+                let moved = matches!(o, Operand::Move(_));
+                let what = format!(
+                    "{} {}",
+                    if moved { "move" } else { "copy" },
+                    ir_text::place(h)
+                );
+                if h.deref || !h.path.is_empty() {
+                    return self.fail(format!("{}: ссылку берут из переменной-ссылки", what));
+                }
+                match self.types.get(&h.base) {
+                    Some(t) => self.same_type(t, ty)?,
+                    None => return self.fail(format!("нет переменной {}", h.base)),
+                }
+                if !moved && !self.d.is_copy(ty) {
+                    return self.fail(format!("{}: тип {} не простой", what, ir_text::ty(ty)));
+                }
+                let name = self.holding(st, &h.base)?.name.clone();
+                if moved {
+                    if let Some(l) = st.loans.iter_mut().find(|l| l.name == name) {
+                        l.holders.remove(&h.base);
+                    }
+                }
+                Ok(name)
+            }
+            Rhs::Call { func, args, .. } => {
+                let f = self.func(func)?;
+                match &f.result {
+                    Type::Ref {
+                        mutable: m,
+                        source: Some(_),
+                        target: t,
+                    } if *m == mutable && t.as_ref() == target => {}
+                    other => {
+                        return self.fail(format!(
+                            "значение типа {} там, где ждут {}",
+                            ir_text::ty(other),
+                            ir_text::ty(ty)
+                        ))
+                    }
+                }
+                self.ref_call(st, f, args, dest)
+            }
+            _ => {
+                self.rhs(st, r, ty)?;
+                self.fail(format!("значение не подходит к типу {}", ir_text::ty(ty)))
+            }
+        }
+    }
+
+    /// Вызов с результатом `ref(a)`: заём аргумента параметра `a` продолжается займом
+    /// результата `dest` — для чтения у параметра для чтения, изменяемым у параметра `mut`
+    /// (правило 9).
+    fn ref_call(&mut self, st: &mut St, f: &'m Func, args: &[Operand], dest: &str) -> R<String> {
+        self.call(st, f, args)?;
+        let (mutable, src) = match &f.result {
+            Type::Ref {
+                mutable,
+                source: Some(src),
+                ..
+            } => (*mutable, src),
+            _ => return self.fail("ожидался результат-ссылка".to_string()),
+        };
+        let k = f.params.iter().position(|p| p.name == *src);
+        let place = match (k.and_then(|k| args.get(k)), mutable) {
+            (Some(Operand::Borrow(p)), false) | (Some(Operand::BorrowMut(p)), true) => p,
+            _ => {
+                return self.fail(format!(
+                    "вызов {}: результат {} ведёт внутрь параметра {}, а аргумент передан не заимствованием",
+                    f.name,
+                    ir_text::ty(&f.result),
+                    src
+                ))
+            }
+        };
+        self.new_loan(st, dest, place, mutable)
+    }
+
+    /// К `return` и к концу тела все заёмы кончились, кроме займа возвращаемой ссылки
+    /// (правило 8).
+    fn no_loans(&self, st: &St, kept: Option<&str>, at: &str) -> R<()> {
+        match st.loans.iter().find(|l| Some(l.name.as_str()) != kept) {
+            Some(l) => self.fail(format!("заём {} не кончен к {}", l.name, at)),
+            None => Ok(()),
+        }
+    }
+
+    /// `return` ссылки: держатель отдаёт заём, который стоит на параметре, названном в
+    /// сигнатуре, или внутри него и того же вида. Ссылку на локальную переменную и перезаём
+    /// вернуть нельзя (правило 8). Итог — имя этого займа.
+    fn return_ref(&mut self, st: &mut St, o: &Operand) -> R<String> {
+        let ty = self.result.clone();
+        let (mutable, src, target) = match &ty {
+            Type::Ref {
+                mutable,
+                source: Some(src),
+                target,
+            } => (*mutable, src.clone(), target.clone()),
+            _ => return self.fail("ожидался результат-ссылка".to_string()),
+        };
+        let var_ty = Type::Ref {
+            mutable,
+            source: None,
+            target,
+        };
+        let (h, moved) = match o {
+            Operand::Copy(p) => (p, false),
+            Operand::Move(p) => (p, true),
+            _ => {
+                return self.fail(format!(
+                    "return: результат {} — copy или move переменной-ссылки",
+                    ir_text::ty(&ty)
+                ))
+            }
+        };
+        if h.deref || !h.path.is_empty() {
+            return self.fail(format!(
+                "return: результат {} — copy или move переменной-ссылки",
+                ir_text::ty(&ty)
+            ));
+        }
+        match self.types.get(&h.base) {
+            Some(t) => self.same_type(t, &var_ty)?,
+            None => return self.fail(format!("нет переменной {}", h.base)),
+        }
+        if !moved && mutable {
+            return self.fail(format!(
+                "copy {}: тип {} не простой",
+                h.base,
+                ir_text::ty(&var_ty)
+            ));
+        }
+        let l = self.holding(st, &h.base)?;
+        if let Some(parent) = l.parent() {
+            return self.fail(format!(
+                "return: {} — перезаём через {}, а вернуть можно заём на параметре {} или внутри него",
+                l.name, parent, src
+            ));
+        }
+        if l.place.base != src {
+            return match self.modes.get(&l.place.base) {
+                Some(_) => self.fail(format!(
+                    "return: ссылка ведёт внутрь параметра {}, а в сигнатуре — ref({})",
+                    l.place.base, src
+                )),
+                None => self.fail(format!(
+                    "return: ссылку на локальную переменную {} вернуть нельзя",
+                    l.place.base
+                )),
+            };
+        }
+        Ok(l.name.clone())
     }
 
     // ── места ──
@@ -979,13 +1571,18 @@ impl<'d, 'm> Body<'d, 'm> {
     /// переменной-номера проверяется значение.
     fn place_path(&self, st: &St, p: &Place, indices: bool) -> R<(Vec<Step>, Type)> {
         let text = ir_text::place(p);
-        if p.deref {
-            return self.fail(format!("место {} через ссылку — {}", text, STEP3));
-        }
         let mut ty = match self.types.get(&p.base) {
             Some(t) => t.clone(),
             None => return self.fail(format!("нет переменной {}", p.base)),
         };
+        if p.deref {
+            // место через ссылку: держатель живого займа, путь — от места, на которое она ведёт
+            ty = match ty {
+                Type::Ref { target, .. } => *target,
+                _ => return self.fail(format!("{} — не ссылка, места {} нет", p.base, text)),
+            };
+            self.holding(st, &p.base)?;
+        }
         let bad = || self.fail(format!("путь {} не подходит к типу", text));
         let mut steps = Vec::new();
         let mut i = 0;
@@ -1050,6 +1647,14 @@ impl<'d, 'm> Body<'d, 'm> {
                         if indices && self.get(st, v, &[]) != Held::Full {
                             return self.fail(format!("в номере элемента {} нет значения", v));
                         }
+                        if indices {
+                            let var = Place {
+                                base: v.clone(),
+                                deref: false,
+                                path: Vec::new(),
+                            };
+                            self.access(st, &var, Use::Read, &format!("номер элемента {}", v))?;
+                        }
                     }
                     (Step::Elem, t.as_ref().clone())
                 }
@@ -1071,7 +1676,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 name
             ));
         }
-        self.check_type(ty)?;
+        self.check_var_type(ty)?;
         if self.modes.contains_key(name) {
             return self.fail(format!("{} — параметр, объявить его заново нельзя", name));
         }
@@ -1089,7 +1694,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 self.types.insert(name.to_string(), ty.clone());
             }
         }
-        if let Some(h) = st.get(name) {
+        if let Some(h) = st.held.get(name) {
             if let Some(at) = self.first_owned(h, ty, name.to_string()) {
                 return self.fail(format!(
                     "в {} ещё есть непростое значение: сначала drop",
@@ -1097,7 +1702,14 @@ impl<'d, 'm> Body<'d, 'm> {
                 ));
             }
         }
-        st.remove(name);
+        // объявление заново уничтожает прежнее место: при живом заёме на нём нельзя (правило 2)
+        let var = Place {
+            base: name.to_string(),
+            deref: false,
+            path: Vec::new(),
+        };
+        self.access(st, &var, Use::Take, &format!("объявление {}", name))?;
+        st.held.remove(name);
         Ok(())
     }
 
@@ -1141,12 +1753,13 @@ impl<'d, 'm> Body<'d, 'm> {
                 ir_text::ty(&ty)
             ));
         }
-        if self.get(st, &p.base, &steps) != Held::Full {
+        if self.held_at(st, p, &steps) != Held::Full {
             return self.fail(format!(
                 "copy {}: значения нет или часть его перемещена",
                 ir_text::place(p)
             ));
         }
+        self.access(st, p, Use::Read, &format!("copy {}", ir_text::place(p)))?;
         Ok(ty)
     }
 
@@ -1154,6 +1767,11 @@ impl<'d, 'm> Body<'d, 'm> {
         let (steps, ty) = self.resolve(st, p)?;
         if let Some(e) = expected {
             self.same_type(&ty, e)?;
+        }
+        let what = format!("move {}", ir_text::place(p));
+        if p.deref {
+            // через ссылку не забирают (правило 4)
+            self.access(st, p, Use::Take, &what)?;
         }
         self.owned(p, "move")?;
         if steps.contains(&Step::Elem) {
@@ -1168,6 +1786,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 ir_text::place(p)
             ));
         }
+        self.access(st, p, Use::Take, &what)?;
         self.set(st, &p.base, &steps, Held::Empty)?;
         Ok(ty)
     }
@@ -1177,9 +1796,15 @@ impl<'d, 'm> Body<'d, 'm> {
             Operand::Const(c) => self.constant(c, expected),
             Operand::Copy(p) => self.copy_of(st, p, Some(expected)).map(|_| ()),
             Operand::Move(p) => self.take(st, p, Some(expected)).map(|_| ()),
-            Operand::Borrow(p) | Operand::BorrowMut(p) => self.fail(format!(
-                "заимствование {} бывает только аргументом вызова: ссылок как значений на шаге 2 нет",
-                ir_text::place(p)
+            Operand::Borrow(p) => self.fail(format!(
+                "borrow {}: заимствование даёт ref, а тип — {}",
+                ir_text::place(p),
+                ir_text::ty(expected)
+            )),
+            Operand::BorrowMut(p) => self.fail(format!(
+                "borrow mut {}: заимствование даёт mut ref, а тип — {}",
+                ir_text::place(p),
+                ir_text::ty(expected)
             )),
         }
     }
@@ -1240,14 +1865,8 @@ impl<'d, 'm> Body<'d, 'm> {
                 self.operand(st, arg, &Type::Scalar(*from))?;
                 self.same_type(&Type::Scalar(*to), expected)
             }
-            Rhs::Call {
-                func,
-                args,
-                awaited,
-            } => {
-                if *awaited {
-                    return self.fail(format!("await call {} — {}", func, STEP3));
-                }
+            // await проверяется как обычный вызов (правило 11)
+            Rhs::Call { func, args, .. } => {
                 let f = self.func(func)?;
                 if self.d.is_never(&f.result) {
                     return self.fail(format!(
@@ -1406,12 +2025,14 @@ impl<'d, 'm> Body<'d, 'm> {
                     self.lent_check(&active, place, false)?;
                     let (steps, ty) = self.resolve(st, place)?;
                     self.same_type(&ty, &p.ty)?;
-                    if self.get(st, &place.base, &steps) != Held::Full {
+                    if self.held_at(st, place, &steps) != Held::Full {
                         return self.fail(format!(
                             "borrow {}: значения нет или часть его перемещена",
                             ir_text::place(place)
                         ));
                     }
+                    let what = format!("borrow {}", ir_text::place(place));
+                    self.access(st, place, Use::Read, &what)?;
                     active.push((place.clone(), false));
                 }
                 (Mode::Read | Mode::Take, Operand::Copy(place)) => {
@@ -1423,19 +2044,21 @@ impl<'d, 'm> Body<'d, 'm> {
                     self.lent_check(&active, place, true)?;
                     let (steps, ty) = self.resolve(st, place)?;
                     self.same_type(&ty, &p.ty)?;
-                    if self.modes.get(&place.base) == Some(&Mode::Read) {
+                    if !place.deref && self.modes.get(&place.base) == Some(&Mode::Read) {
                         return self.fail(format!(
                             "borrow mut {}: {} — параметр для чтения",
                             ir_text::place(place),
                             place.base
                         ));
                     }
-                    if self.get(st, &place.base, &steps) != Held::Full {
+                    if self.held_at(st, place, &steps) != Held::Full {
                         return self.fail(format!(
                             "borrow mut {}: значения нет или часть его перемещена",
                             ir_text::place(place)
                         ));
                     }
+                    let what = format!("borrow mut {}", ir_text::place(place));
+                    self.access(st, place, Use::Write, &what)?;
                     // вызов может поменять вариант в месте
                     self.kill_facts(place);
                     active.push((place.clone(), true));
@@ -1530,12 +2153,28 @@ impl<'d, 'm> Body<'d, 'm> {
 
     fn stmt(&mut self, st: &mut St, s: &Stmt) -> R<bool> {
         match s {
-            Stmt::Local { name, ty } => self.declare(st, name, ty)?,
-            Stmt::Define { name, ty, value } => {
-                self.check_type(ty)?;
-                self.rhs(st, value, ty)?;
+            Stmt::Local { name, ty } => {
                 self.declare(st, name, ty)?;
-                st.insert(name.clone(), Held::Full);
+                if let Type::Ref { .. } = ty {
+                    self.unhold(st, name)?;
+                }
+                self.kill_facts(&Place {
+                    base: name.clone(),
+                    deref: false,
+                    path: Vec::new(),
+                });
+            }
+            Stmt::Define { name, ty, value } => {
+                self.check_var_type(ty)?;
+                if let Type::Ref { .. } = ty {
+                    let loan = self.ref_rhs(st, value, ty, name)?;
+                    self.declare(st, name, ty)?;
+                    self.bind(st, name, &loan)?;
+                } else {
+                    self.rhs(st, value, ty)?;
+                    self.declare(st, name, ty)?;
+                    st.held.insert(name.clone(), Held::Full);
+                }
                 self.kill_facts(&Place {
                     base: name.clone(),
                     deref: false,
@@ -1545,7 +2184,21 @@ impl<'d, 'm> Body<'d, 'm> {
             Stmt::Assign { place, value } => self.assign(st, place, value)?,
             Stmt::Swap(a, b) => self.swap(st, a, b)?,
             Stmt::Drop(place) => {
+                let what = format!("drop {}", ir_text::place(place));
+                if !place.deref
+                    && place.path.is_empty()
+                    && matches!(self.types.get(&place.base), Some(Type::Ref { .. }))
+                {
+                    return self.fail(format!(
+                        "{}: ссылку не уничтожают — заём кончает end {}",
+                        what, place.base
+                    ));
+                }
                 let (steps, _) = self.resolve(st, place)?;
+                if place.deref {
+                    // через ссылку не уничтожают (правило 4)
+                    self.access(st, place, Use::Take, &what)?;
+                }
                 self.owned(place, "drop")?;
                 if steps.contains(&Step::Elem) {
                     return self.fail(format!(
@@ -1556,16 +2209,11 @@ impl<'d, 'm> Body<'d, 'm> {
                 if self.get(st, &place.base, &steps) == Held::Empty {
                     return self.fail(format!("drop {}: значения нет", ir_text::place(place)));
                 }
+                self.access(st, place, Use::Take, &what)?;
                 self.set(st, &place.base, &steps, Held::Empty)?;
             }
-            Stmt::Call {
-                func,
-                args,
-                awaited,
-            } => {
-                if *awaited {
-                    return self.fail(format!("await call {} — {}", func, STEP3));
-                }
+            // await проверяется как обычный вызов (правило 11)
+            Stmt::Call { func, args, .. } => {
                 let f = self.func(func)?;
                 let never = self.d.is_never(&f.result);
                 if f.result != Type::Unit && !never {
@@ -1585,9 +2233,11 @@ impl<'d, 'm> Body<'d, 'm> {
             } => {
                 let (steps, ty) = self.resolve(st, cond)?;
                 self.same_type(&ty, &Type::Scalar(Scalar::Bool))?;
-                if self.get(st, &cond.base, &steps) != Held::Full {
+                if self.held_at(st, cond, &steps) != Held::Full {
                     return self.fail(format!("в условии {} нет значения", ir_text::place(cond)));
                 }
+                let what = format!("условие {}", ir_text::place(cond));
+                self.access(st, cond, Use::Read, &what)?;
                 let saved = self.flags();
                 let mut known = None;
                 let mut ends = Vec::new();
@@ -1654,16 +2304,23 @@ impl<'d, 'm> Body<'d, 'm> {
                         ))
                     }
                     None => {}
+                    Some(o) if matches!(self.result, Type::Ref { .. }) => {
+                        let kept = self.return_ref(st, o)?;
+                        self.no_owned(st)?;
+                        self.no_loans(st, Some(&kept), "return")?;
+                        return Ok(false);
+                    }
                     Some(o) => {
                         let r = self.result.clone();
                         self.operand(st, o, &r)?;
                     }
                 }
                 self.no_owned(st)?;
+                self.no_loans(st, None, "return")?;
                 return Ok(false);
             }
             Stmt::Crash(_) => return Ok(false),
-            Stmt::End(r) => return self.fail(format!("end {} — {}", r, STEP3)),
+            Stmt::End(r) => self.end(st, r)?,
         }
         Ok(true)
     }
@@ -1672,7 +2329,14 @@ impl<'d, 'm> Body<'d, 'm> {
         let text = ir_text::place(place);
         // номера элементов места читаются до правой части
         let (steps, ty) = self.resolve(st, place)?;
-        if self.modes.get(&place.base) == Some(&Mode::Read) {
+        if let Type::Ref { .. } = ty {
+            // переменная-ссылка получает другой заём; прежний теряет держателя
+            let loan = self.ref_rhs(st, value, &ty, &place.base)?;
+            self.bind(st, &place.base, &loan)?;
+            self.kill_facts(place);
+            return Ok(());
+        }
+        if !place.deref && self.modes.get(&place.base) == Some(&Mode::Read) {
             return self.fail(format!(
                 "запись в {}: {} — параметр для чтения",
                 text, place.base
@@ -1681,9 +2345,10 @@ impl<'d, 'm> Body<'d, 'm> {
         self.rhs(st, value, &ty)?;
         // правая часть могла сделать вариант на пути неизвестным: сверка ещё раз, номера уже прочитаны
         self.place_path(st, place, false)?;
+        self.access(st, place, Use::Write, &format!("запись в {}", text))?;
         match steps.iter().position(|s| *s == Step::Elem) {
             Some(first) => {
-                if self.get(st, &place.base, &steps[..first]) != Held::Full {
+                if self.held_at(st, place, &steps[..first]) != Held::Full {
                     return self.fail(format!(
                         "запись в {}: массива нет или часть пути к нему перемещена",
                         text
@@ -1698,21 +2363,21 @@ impl<'d, 'm> Body<'d, 'm> {
             }
             None => {
                 for j in 0..steps.len() {
-                    if self.get(st, &place.base, &steps[..j]) == Held::Empty {
+                    if self.held_at(st, place, &steps[..j]) == Held::Empty {
                         return self.fail(format!(
                             "запись в {}: нет значения, частью которого оно было бы",
                             text
                         ));
                     }
                 }
-                let old = self.get(st, &place.base, &steps);
+                let old = self.held_at(st, place, &steps);
                 if let Some(at) = self.first_owned(&old, &ty, text.clone()) {
                     return self.fail(format!(
                         "в {} ещё есть непростое значение: сначала drop",
                         at
                     ));
                 }
-                if self.modes.get(&place.base) != Some(&Mode::Mut) {
+                if !place.deref && self.modes.get(&place.base) != Some(&Mode::Mut) {
                     self.set(st, &place.base, &steps, Held::Full)?;
                 }
             }
@@ -1737,8 +2402,14 @@ impl<'d, 'm> Body<'d, 'm> {
                 ir_text::ty(&tb)
             ));
         }
+        if let Type::Ref { .. } = ta {
+            return self.fail(format!(
+                "{}: ссылки местами не меняют — в опыте шага 3 их переносят move",
+                text
+            ));
+        }
         for (p, steps) in [(a, &sa), (b, &sb)] {
-            if self.modes.get(&p.base) == Some(&Mode::Read) {
+            if !p.deref && self.modes.get(&p.base) == Some(&Mode::Read) {
                 return self.fail(format!("{}: {} — параметр для чтения", text, p.base));
             }
             // элемент массива держится вместе с массивом: на месте весь путь до массива
@@ -1746,13 +2417,14 @@ impl<'d, 'm> Body<'d, 'm> {
                 .iter()
                 .position(|s| *s == Step::Elem)
                 .unwrap_or(steps.len());
-            if self.get(st, &p.base, &steps[..upto]) != Held::Full {
+            if self.held_at(st, p, &steps[..upto]) != Held::Full {
                 return self.fail(format!(
                     "{}: в {} нет значения целиком",
                     text,
                     ir_text::place(p)
                 ));
             }
+            self.access(st, p, Use::Write, &format!("swap {}", ir_text::place(p)))?;
         }
         self.kill_facts(a);
         self.kill_facts(b);
@@ -1769,7 +2441,10 @@ impl<'d, 'm> Body<'d, 'm> {
     ) -> R<bool> {
         let text = ir_text::place(on);
         let (steps, ty) = self.resolve(st, on)?;
-        let held = self.get(st, &on.base, &steps);
+        let held = self.held_at(st, on, &steps);
+        if held != Held::Empty {
+            self.access(st, on, Use::Read, &format!("switch {}", text))?;
+        }
         let e: Option<&'m EnumDecl> = match &ty {
             Type::Named(n) => self.d.enums.get(n.as_str()).copied(),
             _ => None,

@@ -9,9 +9,9 @@
 //!
 //! Ссылки опыта шага 3 (`spec/ir-borrows.md`) ведут на места в кадре функции, заём кончает
 //! инструкция `end`, а `await` исполняется как обычный вызов. Неверный IR — ссылка, которая
-//! пережила бы своё место, держатель кончившегося займа и заём, не кончившийся к концу функции.
-//! Остальную исключительность заёмов — запись при живом заёме для чтения, обращение к месту
-//! мимо изменяемой ссылки — интерпретатор не проверяет: это правила 2 и 3 проверщика.
+//! пережила бы своё место, держатель кончившегося займа, заём, не кончившийся к концу функции,
+//! и нарушение исключительности заёмов (правила 2, 3 и 5 плана): так фаззер видит IR, который
+//! проверщик принял зря.
 
 use crate::ir::*;
 use crate::ir_text;
@@ -942,6 +942,54 @@ fn outlives(frame: &Frame, base: &str, steps: &[Step], what: &str) -> Result<(),
     }
 }
 
+/// Как обращаются к месту при живых заёмах: читают или пишут; отдача для изменения — запись.
+#[derive(Clone, Copy, PartialEq)]
+enum Use {
+    Read,
+    Write,
+}
+
+/// Исключительность заёмов (`spec/ir-borrows.md`, правила 2, 3 и 5): место, которое
+/// пересекается с местом живого займа, только читают и только при заёме для чтения. Обращению
+/// через ссылку займа `via` не мешают он сам и его предки: это доступ через свою ссылку.
+/// Забирают и уничтожают место — `outlives`.
+fn guard(
+    frame: &Frame,
+    base: &str,
+    steps: &[Step],
+    via: Option<usize>,
+    kind: Use,
+    what: &str,
+) -> Result<(), Stop> {
+    let mut mine = Vec::new();
+    let mut up = via;
+    while let Some(id) = up {
+        mine.push(id);
+        up = frame.loans[id].parent;
+    }
+    for (id, l) in frame.loans.iter().enumerate() {
+        if !l.live || mine.contains(&id) || l.base != base {
+            continue;
+        }
+        if !l.steps.iter().zip(steps).all(|(a, b)| a == b) {
+            continue;
+        }
+        if l.mutable {
+            return invalid(format!(
+                "{}: {}: место под живым изменяемым займом {} — к нему обращаются только через его ссылку",
+                frame.what, what, l.name
+            ));
+        }
+        if kind == Use::Write {
+            return invalid(format!(
+                "{}: {}: место под живым займом для чтения {} — его только читают",
+                frame.what, what, l.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Кончает живой заём, а прежде — его живые перезаёмы, от поздних к ранним.
 fn end_loan(frame: &mut Frame, id: usize, log: &mut Vec<String>) {
     if !frame.loans[id].live {
@@ -1532,7 +1580,11 @@ impl<'p, 'm> Machine<'p, 'm> {
                         Index::Lit(n) => *n as i128,
                         Index::Var(_) if !read => 0,
                         Index::Var(v) => match frame.vars.get(v).and_then(|x| x.slot.as_ref()) {
-                            Some(Value::Int(Scalar::I64, n)) => *n,
+                            Some(Value::Int(Scalar::I64, n)) => {
+                                let what = format!("номер элемента {}", v);
+                                guard(frame, v, &[], None, Use::Read, &what)?;
+                                *n
+                            }
                             _ => {
                                 return invalid(format!(
                                     "{}: индекс {} — не переменная i64 со значением",
@@ -1585,6 +1637,15 @@ impl<'p, 'm> Machine<'p, 'm> {
                 ));
             }
         }
+        let what = format!("swap {}", ir_text::place(p));
+        guard(
+            frame,
+            loc.base(&frame.loans, p),
+            &loc.steps,
+            loc.via,
+            Use::Write,
+            &what,
+        )?;
         let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
             Some(var) if var.mode == Some(Mode::Read) => {
                 return invalid(format!(
@@ -1624,6 +1685,15 @@ impl<'p, 'm> Machine<'p, 'm> {
                 ir_text::ty(&loc.ty)
             ));
         }
+        let what = format!("copy {}", ir_text::place(p));
+        guard(
+            frame,
+            loc.base(&frame.loans, p),
+            &loc.steps,
+            loc.via,
+            Use::Read,
+            &what,
+        )?;
         let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
             Some(var) => var,
             None => return invalid(format!("нет переменной {}", loc.base(&frame.loans, p))),
@@ -1637,6 +1707,15 @@ impl<'p, 'm> Machine<'p, 'm> {
     /// Возвращает и место: на него переносится результат-ссылка.
     fn lend_read(&self, frame: &mut Frame, p: &Place) -> Result<(Value, Loc), Stop> {
         let loc = self.resolve(frame, p, true)?;
+        let what = format!("borrow {}", ir_text::place(p));
+        guard(
+            frame,
+            loc.base(&frame.loans, p),
+            &loc.steps,
+            loc.via,
+            Use::Read,
+            &what,
+        )?;
         let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
             Some(var) => var,
             None => return invalid(format!("нет переменной {}", loc.base(&frame.loans, p))),
@@ -1685,6 +1764,17 @@ impl<'p, 'm> Machine<'p, 'm> {
                 outlives(frame, loc.base(&frame.loans, p), &loc.steps, &what)?;
             }
         }
+        if mutable {
+            let what = format!("borrow mut {}", ir_text::place(p));
+            guard(
+                frame,
+                loc.base(&frame.loans, p),
+                &loc.steps,
+                loc.via,
+                Use::Write,
+                &what,
+            )?;
+        }
         let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
             Some(var) => var,
             None => return invalid(format!("нет переменной {}", loc.base(&frame.loans, p))),
@@ -1707,6 +1797,15 @@ impl<'p, 'm> Machine<'p, 'm> {
                 ));
             }
         }
+        let what = format!("запись в {}", ir_text::place(p));
+        guard(
+            frame,
+            loc.base(&frame.loans, p),
+            &loc.steps,
+            loc.via,
+            Use::Write,
+            &what,
+        )?;
         let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
             Some(var) if var.mode == Some(Mode::Read) => {
                 return invalid(format!(
@@ -1758,6 +1857,15 @@ impl<'p, 'm> Machine<'p, 'm> {
     /// Что видят `if` и `switch`: вариант или значение скаляра; значение не забирается.
     fn inspect(&self, frame: &mut Frame, p: &Place) -> Result<Key, Stop> {
         let loc = self.resolve(frame, p, true)?;
+        let what = format!("чтение {}", ir_text::place(p));
+        guard(
+            frame,
+            loc.base(&frame.loans, p),
+            &loc.steps,
+            loc.via,
+            Use::Read,
+            &what,
+        )?;
         let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
             Some(var) => var,
             None => return invalid(format!("нет переменной {}", loc.base(&frame.loans, p))),
@@ -2080,6 +2188,16 @@ impl<'p, 'm> Machine<'p, 'm> {
                 }
             }
         }
+        let what = format!("{} {}", word, ir_text::place(p));
+        let kind = if mutable { Use::Write } else { Use::Read };
+        guard(
+            frame,
+            loc.base(&frame.loans, p),
+            &loc.steps,
+            loc.via,
+            kind,
+            &what,
+        )?;
         let var = match frame.vars.get_mut(loc.base(&frame.loans, p)) {
             Some(var) => var,
             None => return invalid(format!("нет переменной {}", loc.base(&frame.loans, p))),
