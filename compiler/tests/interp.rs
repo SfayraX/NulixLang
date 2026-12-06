@@ -47,6 +47,24 @@ fn invalid_with(r: Result<Value, Stop>, fragment: &str) {
     }
 }
 
+/// Опыт шага 3 (`spec/ir-borrows.md`): пока исполнения ссылок нет, интерпретатор отказывает
+/// модулю с любой записью опыта как неверному IR.
+#[test]
+fn step3_experiment_is_not_run_yet() {
+    let cases = [
+        "func f(a: i64) -> i64 {\n  end r\n  return copy a\n}",
+        "func f(a: i64) -> i64 {\n  x: i64 = copy *a\n  return copy x\n}",
+        "func g() { }\n\nfunc f(a: i64) -> i64 {\n  await call g()\n  return copy a\n}",
+        "func f(a: i64) -> i64 uses (suspend) {\n  return copy a\n}",
+        "func f(a: i64) -> i64 {\n  r: ref i64 = borrow a\n  return copy a\n}",
+        "func f(a: i64) -> i64 {\n  loop L [held:] [loans: r = a] {\n    break L\n  } [held:]\n  return copy a\n}",
+    ];
+    for body in cases {
+        let m = module(&format!("ir 1\n\n{}\n", body));
+        invalid_with(call(&m, "f", vec![i64v(1)]), "опыт шага 3");
+    }
+}
+
 /// Генератор splitmix64 с постоянным зерном: прогон повторяется в точности.
 struct Rng(u64);
 

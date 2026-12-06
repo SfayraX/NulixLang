@@ -458,10 +458,112 @@ fn is_complete(v: &Value) -> bool {
     }
 }
 
+/// Окончание отказа для записей опыта шага 3, которые интерпретатор ещё не исполняет.
+const STEP3: &str = "опыт шага 3 (spec/ir-borrows.md): интерпретатор пока не исполняет";
+
+/// Первая запись опыта шага 3 в модуле — для отказа: пока интерпретатор их не исполняет.
+/// Ссылочные типы ловит `check_type`, остальное — этот обход: место через ссылку, `end`,
+/// заёмы в состояниях, вызов с `await` и требования `uses`.
+fn experiment(m: &Module) -> Option<String> {
+    fn place(p: &Place) -> Option<String> {
+        p.deref
+            .then(|| format!("место {}", crate::ir_text::place(p)))
+    }
+    fn operand(o: &Operand) -> Option<String> {
+        match o {
+            Operand::Copy(p) | Operand::Move(p) | Operand::Borrow(p) | Operand::BorrowMut(p) => {
+                place(p)
+            }
+            Operand::Const(_) => None,
+        }
+    }
+    fn call(func: &str, args: &[Operand], awaited: bool) -> Option<String> {
+        if awaited {
+            return Some(format!("await call {}", func));
+        }
+        args.iter().find_map(operand)
+    }
+    fn state(s: &State) -> Option<String> {
+        if let Some(l) = s.loans.first() {
+            return Some(format!("заём {} в состоянии", l.name));
+        }
+        s.held.iter().find_map(place)
+    }
+    fn after(s: &Option<State>) -> Option<String> {
+        s.as_ref().and_then(state)
+    }
+    fn rhs(r: &Rhs) -> Option<String> {
+        match r {
+            Rhs::Use(o) | Rhs::Conv { arg: o, .. } => operand(o),
+            Rhs::Op { args, .. } | Rhs::Tuple(args) | Rhs::Array(args) => {
+                args.iter().find_map(operand)
+            }
+            Rhs::Call {
+                func,
+                args,
+                awaited,
+            } => call(func, args, *awaited),
+            Rhs::Make { args, .. } => args.iter().flatten().find_map(|a| operand(&a.value)),
+        }
+    }
+    fn block(b: &Block) -> Option<String> {
+        b.stmts.iter().find_map(|s| match s {
+            Stmt::Local { .. } | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Crash(_) => None,
+            Stmt::Define { value, .. } => rhs(value),
+            Stmt::Assign { place: p, value } => place(p).or_else(|| rhs(value)),
+            Stmt::Drop(p) => place(p),
+            Stmt::Swap(a, b) => place(a).or_else(|| place(b)),
+            Stmt::Call {
+                func,
+                args,
+                awaited,
+            } => call(func, args, *awaited),
+            Stmt::End(r) => Some(format!("end {}", r)),
+            Stmt::If {
+                cond,
+                then,
+                otherwise,
+                after: a,
+            } => place(cond)
+                .or_else(|| block(then))
+                .or_else(|| block(otherwise))
+                .or_else(|| after(a)),
+            Stmt::Switch {
+                on,
+                cases,
+                otherwise,
+                after: a,
+            } => place(on)
+                .or_else(|| cases.iter().find_map(|c| block(&c.body)))
+                .or_else(|| otherwise.as_ref().and_then(block))
+                .or_else(|| after(a)),
+            Stmt::Loop {
+                head,
+                body,
+                after: a,
+                ..
+            } => state(head).or_else(|| block(body)).or_else(|| after(a)),
+            Stmt::Return(o) => o.as_ref().and_then(operand),
+        })
+    }
+    m.decls.iter().find_map(|d| match d {
+        Decl::Func(f) => f
+            .uses
+            .first()
+            .map(|u| format!("требование uses ({})", u))
+            .or_else(|| block(&f.body)),
+        Decl::Test(t) => block(&t.body),
+        Decl::Struct(_) | Decl::Enum(_) => None,
+    })
+}
+
 impl<'m> Program<'m> {
     fn new(m: &'m Module) -> Result<Program<'m>, Stop> {
         if m.version != VERSION {
             return invalid(format!("версия IR {} не поддерживается", m.version));
+        }
+        if let Some(what) = experiment(m) {
+            return invalid(format!("{} — {}", what, STEP3));
         }
         let mut p = Program {
             structs: HashMap::new(),
@@ -505,6 +607,7 @@ impl<'m> Program<'m> {
             Type::Array(t, _) => self.check_type(t),
             Type::Named(n) if self.is_type(n) => Ok(()),
             Type::Named(n) => invalid(format!("нет типа {}", n)),
+            Type::Ref { .. } => invalid(format!("ссылка {} — {}", crate::ir_text::ty(t), STEP3)),
         }
     }
 
@@ -518,6 +621,7 @@ impl<'m> Program<'m> {
                 (_, Some(e)) => e.copy,
                 _ => false,
             },
+            Type::Ref { mutable, .. } => !mutable,
         }
     }
 
@@ -956,7 +1060,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                     *walk(&mut var.slot, steps, p)? = Some(v);
                 }
             }
-            Stmt::Call { func, args } => {
+            Stmt::Call { func, args, .. } => {
                 let f = self.func(func)?;
                 if f.result != Type::Unit && !self.prog.is_never(&f.result) {
                     return invalid(format!(
@@ -1027,6 +1131,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                 return Ok(Flow::Return(v));
             }
             Stmt::Crash(message) => return crash(message.clone()),
+            Stmt::End(r) => return invalid(format!("end {} — {}", r, STEP3)),
         }
         Ok(Flow::Next)
     }
@@ -1436,7 +1541,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                 let v = self.operand(frame, arg, &Type::Scalar(*from))?;
                 eval_conv(*from, *to, &v)?
             }
-            Rhs::Call { func, args } => self.call(frame, func, args)?,
+            Rhs::Call { func, args, .. } => self.call(frame, func, args)?,
             Rhs::Make { ty, variant, args } => {
                 self.make(frame, ty, variant.as_deref(), args.as_deref())?
             }

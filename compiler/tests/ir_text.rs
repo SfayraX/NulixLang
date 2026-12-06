@@ -189,10 +189,93 @@ func `Array`.`i64`(`borrow`: `Array`) {
 test "" { }
 "##;
 
+/// Опыт шага 3 (`spec/ir-borrows.md`, раздел 3): ссылки, место через ссылку, `end`, заёмы в
+/// состояниях, ссылка-результат `ref(a)`, `uses (suspend)` и `await call`.
+const STEP3_EXPERIMENT: &str = r##"ir 1
+
+struct Pair { a: i64, b: i64 }
+
+func first(a: Array[i64, 4]) -> ref(a) i64 {
+  r: ref i64 = borrow a[0]
+  return copy r
+}
+
+func pick(a: Array[i64, 4] mut, i: i64) -> mut ref(a) i64 {
+  m: mut ref i64 = borrow mut a[i]
+  t0: i64 = copy *m
+  t1: bool = gt.i64(copy t0, const 0)
+  if t1 {
+    return move m
+  } else {
+    end m
+  } [held:]
+  a[0] = const 1
+  m2: mut ref i64 = borrow mut a[0]
+  return move m2
+}
+
+func walk(a: Array[i64, 4]) -> i64 {
+  r: ref Array[i64, 4] = borrow a
+  i: i64 = const 0
+  s: i64 = const 0
+  loop L [held:] [loans: r = a] {
+    t0: bool = lt.i64(copy i, const 4)
+    if t0 { } else {
+      break L
+    } [held:] [loans: r = a]
+    t1: i64 = copy *r[i]
+    s = add.i64(copy s, copy t1)
+    i = add.i64(copy i, const 1)
+  } [held:] [loans: r = a]
+  end r
+  return copy s
+}
+
+func bump(p: Pair take, c: bool) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  if c {
+    *m = const 5
+  } else { } [held: p] [loans: m = mut p.a]
+  end m
+  t0: i64 = copy p.a
+  drop p
+  return copy t0
+}
+
+func tick() uses (suspend) { }
+
+func await_read(p: Pair) -> i64 uses (suspend) {
+  r: ref i64 = borrow p.a
+  await call tick()
+  t0: i64 = copy *r
+  end r
+  t1: i64 = copy p.b
+  t2: i64 = add.i64(copy t0, copy t1)
+  return copy t2
+}
+
+func use_first(a: Array[i64, 4] take) -> i64 {
+  x: ref i64 = call first(borrow a)
+  v: i64 = copy *x
+  end x
+  a[1] = copy v
+  t0: i64 = copy a[1]
+  drop a
+  return copy t0
+}
+
+test "ожидание" {
+  p: Pair = make Pair(a: const 1, b: const 2)
+  t0: i64 = await call await_read(borrow p)
+  drop p
+}
+"##;
+
 #[test]
 fn golden_texts_are_canonical() {
     canonical(ALL_CONSTRUCTS);
     canonical(NAMES_AND_ESCAPES);
+    canonical(STEP3_EXPERIMENT);
     canonical("ir 1\n");
 }
 
@@ -257,6 +340,22 @@ fn errors_name_the_line() {
             "вне допустимых пределов",
         ),
         ("ir 1\n\nfunc f() {\n  crash \"\\q\"\n}\n", 4, "неизвестное экранирование \\q"),
+        // опыт шага 3
+        ("ir 1\n\nfunc f() {\n  x: u8 = copy *\n}\n", 5, "ожидалось: имя"),
+        ("ir 1\n\nfunc f() {\n  x: u8 = copy a.*b\n}\n", 4, "ожидалось: имя"),
+        ("ir 1\n\nfunc f() {\n  await tick()\n}\n", 4, "ожидалось: «call»"),
+        ("ir 1\n\nfunc f() {\n  end 1\n}\n", 4, "ожидалось: имя"),
+        (
+            "ir 1\n\nfunc f() {\n  loop L [held:] [loans: ] { }\n}\n",
+            4,
+            "ожидалось: имя",
+        ),
+        (
+            "ir 1\n\nfunc f() {\n  loop L [held:] [loans: r x] { }\n}\n",
+            4,
+            "ожидалось: «=»",
+        ),
+        ("ir 1\n\nfunc f(a: u8) -> ref(a i64 { }\n", 3, "ожидалось: «)»"),
         ("ir 1\n\nfunc f() {\n  crash \"не закрыта\n}\n", 4, "кавычка не закрыта"),
         ("ir 1\n\nfunc f() {\n  x: f64 = const 1e400\n}\n", 4, "не помещается в f64"),
         (
@@ -545,7 +644,7 @@ fn constant(r: &mut Rng) -> Const {
 }
 
 fn ty(r: &mut Rng, depth: u32) -> Type {
-    let k = if depth == 0 { r.below(3) } else { r.below(5) };
+    let k = if depth == 0 { r.below(3) } else { r.below(6) };
     match k {
         0 => Type::Scalar(*r.pick(&SCALARS)),
         1 => Type::Unit,
@@ -554,7 +653,7 @@ fn ty(r: &mut Rng, depth: u32) -> Type {
             let n = 2 + r.below(3);
             Type::Tuple((0..n).map(|_| ty(r, depth - 1)).collect())
         }
-        _ => {
+        4 => {
             let elem = ty(r, depth - 1);
             let len = if r.one_in(4) {
                 u64::MAX
@@ -563,6 +662,12 @@ fn ty(r: &mut Rng, depth: u32) -> Type {
             };
             Type::Array(Box::new(elem), len)
         }
+        // опыт шага 3: ссылки, иногда с источником `ref(a)`
+        _ => Type::Ref {
+            mutable: r.one_in(2),
+            source: if r.one_in(3) { Some(ident(r)) } else { None },
+            target: Box::new(ty(r, depth - 1)),
+        },
     }
 }
 
@@ -585,7 +690,9 @@ fn place(r: &mut Rng) -> Place {
             })),
         })
         .collect();
-    Place { base, path }
+    // опыт шага 3: место через ссылку
+    let deref = r.one_in(4);
+    Place { base, deref, path }
 }
 
 fn operand(r: &mut Rng) -> Operand {
@@ -639,6 +746,7 @@ fn rhs(r: &mut Rng) -> Rhs {
             Rhs::Call {
                 func,
                 args: operands(r, n),
+                awaited: r.one_in(3),
             }
         }
         4 => {
@@ -668,9 +776,17 @@ fn rhs(r: &mut Rng) -> Rhs {
 
 fn state(r: &mut Rng) -> State {
     let n = r.below(4);
-    State {
-        held: (0..n).map(|_| place(r)).collect(),
-    }
+    let held = (0..n).map(|_| place(r)).collect();
+    // опыт шага 3: живые заёмы
+    let k = r.below(3);
+    let loans = (0..k)
+        .map(|_| Loan {
+            name: ident(r),
+            place: place(r),
+            mutable: r.one_in(2),
+        })
+        .collect();
+    State { held, loans }
 }
 
 fn maybe_state(r: &mut Rng) -> Option<State> {
@@ -720,19 +836,19 @@ fn stmt(r: &mut Rng, depth: u32) -> Stmt {
                 value: rhs(r),
             }
         }
-        3 => {
-            if r.one_in(2) {
-                Stmt::Drop(place(r))
-            } else {
-                Stmt::Swap(place(r), place(r))
-            }
-        }
+        3 => match r.below(3) {
+            0 => Stmt::Drop(place(r)),
+            1 => Stmt::Swap(place(r), place(r)),
+            // опыт шага 3
+            _ => Stmt::End(ident(r)),
+        },
         4 => {
             let func = func_name(r);
             let n = r.below(3);
             Stmt::Call {
                 func,
                 args: operands(r, n),
+                awaited: r.one_in(3),
             }
         }
         5 => Stmt::Break(ident(r)),

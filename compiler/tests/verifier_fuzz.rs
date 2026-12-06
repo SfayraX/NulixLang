@@ -383,6 +383,8 @@ fn gen(m: &Module, t: &Type, rng: &mut Rng, depth: usize) -> Option<Value> {
             }
             Some(Value::Array(out))
         }
+        // опыт шага 3: значений-ссылок для аргументов фаззер не строит
+        Type::Ref { .. } => None,
         Type::Named(name) => {
             for d in &m.decls {
                 match d {

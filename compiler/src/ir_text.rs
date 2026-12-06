@@ -15,6 +15,8 @@ const WORDS: &[&str] = &[
     "ir", "struct", "enum", "copy", "func", "test", "uses", "mut", "take", "local", "drop", "swap",
     "call", "if", "else", "switch", "case", "loop", "break", "continue", "return", "crash", "move",
     "borrow", "const", "make", "tuple", "array", "conv", "held", "true", "false", "Array",
+    // опыт шага 3 (spec/ir-borrows.md)
+    "ref", "end", "await", "loans",
 ];
 
 fn reserved(s: &str) -> bool {
@@ -126,6 +128,19 @@ pub(crate) fn ty(t: &Type) -> String {
         Type::Tuple(items) => format!("({})", join(items, ty)),
         Type::Array(elem, n) => format!("Array[{}, {}]", ty(elem), n),
         Type::Named(n) => name(n),
+        Type::Ref {
+            mutable,
+            source,
+            target,
+        } => format!(
+            "{}ref{} {}",
+            if *mutable { "mut " } else { "" },
+            match source {
+                Some(s) => format!("({})", name(s)),
+                None => String::new(),
+            },
+            ty(target)
+        ),
     }
 }
 
@@ -155,12 +170,35 @@ fn after(s: &Option<State>) -> String {
     }
 }
 
+/// Состояние: `[held: …]`, а если есть живые заёмы — ещё `[loans: …]` (опыт шага 3).
 fn state(s: &State) -> String {
-    if s.held.is_empty() {
+    let mut out = if s.held.is_empty() {
         "[held:]".to_string()
     } else {
         format!("[held: {}]", join(&s.held, place))
+    };
+    if !s.loans.is_empty() {
+        out.push_str(&format!(" [loans: {}]", join(&s.loans, loan)));
     }
+    out
+}
+
+fn loan(l: &Loan) -> String {
+    format!(
+        "{} = {}{}",
+        name(&l.name),
+        if l.mutable { "mut " } else { "" },
+        place(&l.place)
+    )
+}
+
+fn call(func: &str, args: &[Operand], awaited: bool) -> String {
+    format!(
+        "{}call {}({})",
+        if awaited { "await " } else { "" },
+        func_name(func),
+        join(args, operand)
+    )
 }
 
 fn stmt(s: &Stmt, level: usize) -> String {
@@ -174,7 +212,12 @@ fn stmt(s: &Stmt, level: usize) -> String {
         Stmt::Assign { place: p, value } => format!("{} = {}", place(p), rhs(value)),
         Stmt::Drop(p) => format!("drop {}", place(p)),
         Stmt::Swap(a, b) => format!("swap {}, {}", place(a), place(b)),
-        Stmt::Call { func, args } => format!("call {}({})", func_name(func), join(args, operand)),
+        Stmt::Call {
+            func,
+            args,
+            awaited,
+        } => call(func, args, *awaited),
+        Stmt::End(r) => format!("end {}", name(r)),
         Stmt::If {
             cond,
             then,
@@ -253,7 +296,11 @@ fn rhs(r: &Rhs) -> String {
         Rhs::Conv { from, to, arg } => {
             format!("conv.{}.{}({})", from.name(), to.name(), operand(arg))
         }
-        Rhs::Call { func, args } => format!("call {}({})", func_name(func), join(args, operand)),
+        Rhs::Call {
+            func,
+            args,
+            awaited,
+        } => call(func, args, *awaited),
         Rhs::Make { ty, variant, args } => {
             let mut out = format!("make {}", name(ty));
             if let Some(v) = variant {
@@ -289,7 +336,11 @@ fn operand(v: &Operand) -> String {
 
 /// Место в текстовой форме — для сообщений.
 pub(crate) fn place(p: &Place) -> String {
-    let mut out = name(&p.base);
+    let mut out = if p.deref {
+        format!("*{}", name(&p.base))
+    } else {
+        name(&p.base)
+    };
     for s in &p.path {
         match s {
             Seg::Field(f) => {
@@ -515,6 +566,7 @@ fn lex(text: &str) -> Res<Vec<Lexed>> {
                     ':' => ":",
                     '=' => "=",
                     '.' => ".",
+                    '*' => "*",
                     _ => return err(line, format!("неожиданный знак «{}»", c)),
                 }
             };
@@ -686,7 +738,11 @@ impl Parser {
     }
 
     fn at_name(&self) -> bool {
-        match self.peek() {
+        Self::is_name(self.peek())
+    }
+
+    fn is_name(t: &Tok) -> bool {
+        match t {
             Tok::Word(w) => !reserved(w),
             Tok::Quoted(_) => true,
             _ => false,
@@ -943,6 +999,32 @@ impl Parser {
             self.expect_punct("]")?;
             return Ok(Type::Array(Box::new(elem), n));
         }
+        // опыт шага 3: `ref T`, `mut ref T`, у результата функции — `ref(a) T`
+        let mutable = self.at_word("mut") && matches!(self.peek_at(1), Tok::Word(w) if w == "ref");
+        if mutable {
+            self.advance();
+        }
+        if self.eat_word("ref") {
+            // `ref(a) T` — источник; `ref (T, U)` и `ref ()` — ссылка на кортеж и на `()`.
+            // В скобках одно имя типом быть не может, поэтому `(имя)` — всегда источник.
+            let source = if self.at_punct("(")
+                && Self::is_name(self.peek_at(1))
+                && matches!(self.peek_at(2), Tok::Punct(")"))
+            {
+                self.advance();
+                let s = self.name()?;
+                self.advance();
+                Some(s)
+            } else {
+                None
+            };
+            let target = Box::new(self.ty()?);
+            return Ok(Type::Ref {
+                mutable,
+                source,
+                target,
+            });
+        }
         if self.at_name() {
             return Ok(Type::Named(self.name()?));
         }
@@ -976,7 +1058,31 @@ impl Parser {
             }
         }
         self.expect_punct("]")?;
-        Ok(State { held })
+        // опыт шага 3: живые заёмы — `[loans: r = x.f, m = mut y]`, только непустые
+        let mut loans = Vec::new();
+        if self.at_punct("[") && matches!(self.peek_at(1), Tok::Word(w) if w == "loans") {
+            self.advance();
+            self.advance();
+            self.expect_punct(":")?;
+            loans.push(self.loan()?);
+            while self.eat_punct(",") {
+                loans.push(self.loan()?);
+            }
+            self.expect_punct("]")?;
+        }
+        Ok(State { held, loans })
+    }
+
+    fn loan(&mut self) -> Res<Loan> {
+        let name = self.name()?;
+        self.expect_punct("=")?;
+        let mutable = self.eat_word("mut");
+        let place = self.place()?;
+        Ok(Loan {
+            name,
+            place,
+            mutable,
+        })
     }
 
     fn after(&mut self) -> Res<Option<State>> {
@@ -1005,7 +1111,23 @@ impl Parser {
         }
         if self.eat_word("call") {
             let (func, args) = self.call_tail()?;
-            return Ok(Stmt::Call { func, args });
+            return Ok(Stmt::Call {
+                func,
+                args,
+                awaited: false,
+            });
+        }
+        if self.eat_word("await") {
+            self.expect_word("call")?;
+            let (func, args) = self.call_tail()?;
+            return Ok(Stmt::Call {
+                func,
+                args,
+                awaited: true,
+            });
+        }
+        if self.eat_word("end") {
+            return Ok(Stmt::End(self.name()?));
         }
         if self.eat_word("if") {
             let cond = self.place()?;
@@ -1070,10 +1192,10 @@ impl Parser {
         if self.eat_word("crash") {
             return Ok(Stmt::Crash(self.string()?));
         }
-        if !self.at_name() {
+        if !self.at_name() && !self.at_punct("*") {
             return self.fail("инструкция");
         }
-        if matches!(self.peek_at(1), Tok::Punct(":")) {
+        if self.at_name() && matches!(self.peek_at(1), Tok::Punct(":")) {
             let name = self.name()?;
             self.advance();
             let ty = self.ty()?;
@@ -1133,7 +1255,20 @@ impl Parser {
         }
         if self.eat_word("call") {
             let (func, args) = self.call_tail()?;
-            return Ok(Rhs::Call { func, args });
+            return Ok(Rhs::Call {
+                func,
+                args,
+                awaited: false,
+            });
+        }
+        if self.eat_word("await") {
+            self.expect_word("call")?;
+            let (func, args) = self.call_tail()?;
+            return Ok(Rhs::Call {
+                func,
+                args,
+                awaited: true,
+            });
         }
         if self.eat_word("make") {
             let line = self.line();
@@ -1214,7 +1349,7 @@ impl Parser {
             }
         }
         self.fail(
-            "значение: copy, move, borrow, const, call, make, tuple, array, conv или операция",
+            "значение: copy, move, borrow, const, call, await call, make, tuple, array, conv или операция",
         )
     }
 
@@ -1297,6 +1432,8 @@ impl Parser {
     }
 
     fn place(&mut self) -> Res<Place> {
+        // опыт шага 3: `*r` — то, на что ведёт ссылка; `*` стоит только перед переменной
+        let deref = self.eat_punct("*");
         let base = self.name()?;
         let mut path = Vec::new();
         loop {
@@ -1314,7 +1451,7 @@ impl Parser {
                 }
                 self.expect_punct("]")?;
             } else {
-                return Ok(Place { base, path });
+                return Ok(Place { base, deref, path });
             }
         }
     }
