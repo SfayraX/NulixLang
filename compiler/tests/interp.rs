@@ -47,24 +47,6 @@ fn invalid_with(r: Result<Value, Stop>, fragment: &str) {
     }
 }
 
-/// Опыт шага 3 (`spec/ir-borrows.md`): пока исполнения ссылок нет, интерпретатор отказывает
-/// модулю с любой записью опыта как неверному IR.
-#[test]
-fn step3_experiment_is_not_run_yet() {
-    let cases = [
-        "func f(a: i64) -> i64 {\n  end r\n  return copy a\n}",
-        "func f(a: i64) -> i64 {\n  x: i64 = copy *a\n  return copy x\n}",
-        "func g() { }\n\nfunc f(a: i64) -> i64 {\n  await call g()\n  return copy a\n}",
-        "func f(a: i64) -> i64 uses (suspend) {\n  return copy a\n}",
-        "func f(a: i64) -> i64 {\n  r: ref i64 = borrow a\n  return copy a\n}",
-        "func f(a: i64) -> i64 {\n  loop L [held:] [loans: r = a] {\n    break L\n  } [held:]\n  return copy a\n}",
-    ];
-    for body in cases {
-        let m = module(&format!("ir 1\n\n{}\n", body));
-        invalid_with(call(&m, "f", vec![i64v(1)]), "опыт шага 3");
-    }
-}
-
 /// Генератор splitmix64 с постоянным зерном: прогон повторяется в точности.
 struct Rng(u64);
 
@@ -1162,7 +1144,11 @@ fn invalid_ir_stops_with_a_reason() {
         ("bad_label", vec![], "нет цикла Nowhere"),
         ("big_const", vec![], "не помещается в u8"),
         ("f32_inexact", vec![], "не точное значение f32"),
-        ("borrow_value", vec![], "только аргументом вызова"),
+        (
+            "borrow_value",
+            vec![],
+            "заимствование даёт ref, а тип — i64",
+        ),
         ("unknown", vec![], "нет функции nobody"),
         ("arity", vec![], "берёт аргументов: 1; дано: 0"),
         ("wrong_mode", vec![], "к режиму параметра"),
@@ -1294,5 +1280,977 @@ fn a_module_with_a_repeated_name_does_not_run() {
     match interp::run_tests(&m, Limits::default()) {
         Err(Stop::InvalidIr(msg)) => assert!(msg.contains("объявлен дважды"), "{}", msg),
         other => panic!("{:?}", other),
+    }
+}
+
+// ───────── опыт шага 3: ссылки ─────────
+
+/// Программы со ссылками опыта шага 3 (`spec/ir-borrows.md`): ссылки ведут на места, заём
+/// кончает `end`, результат `ref(a)` переходит на место аргумента, `await` — обычный вызов.
+/// Проверщик их пока не принимает: его правила — часть 3 опыта.
+const REFS: &str = r##"ir 1
+
+struct Pair { a: i64, b: i64 }
+
+struct Cell { v: i64 }
+
+struct Grid { cells: Array[i64, 3], n: i64 }
+
+struct Holder { n: i64, arr: Array[i64, 4] }
+
+func sum_through(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  r2: ref i64 = copy r
+  t0: i64 = copy *r
+  t1: i64 = copy p.b
+  t2: i64 = copy *r2
+  end r2
+  t3: i64 = add.i64(copy t0, copy t1)
+  t4: i64 = add.i64(copy t3, copy t2)
+  q: Pair = move p
+  drop q
+  return copy t4
+}
+
+func write_through(p: Pair take, c: bool) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  if c {
+    *m = const 5
+  } else { } [held: p] [loans: m = mut p.a]
+  t0: i64 = copy *m
+  t1: i64 = mul.i64(copy t0, const 10)
+  *m = add.i64(copy t1, const 1)
+  end m
+  t2: i64 = copy p.a
+  drop p
+  return copy t2
+}
+
+func through_paths(g: Grid take, i: i64) -> i64 {
+  m: mut ref Grid = borrow mut g
+  m2: mut ref Grid = move m
+  *m2.cells[i] = const 7
+  t0: i64 = copy *m2.cells[i]
+  t1: i64 = copy *m2.n
+  *m2.n = add.i64(copy t1, copy t0)
+  end m2
+  t2: i64 = copy g.n
+  drop g
+  return copy t2
+}
+
+func reborrow(c: Cell take) -> i64 {
+  m: mut ref Cell = borrow mut c
+  r: ref i64 = borrow *m.v
+  t0: i64 = copy *r
+  end r
+  *m.v = add.i64(copy t0, const 1)
+  m2: mut ref i64 = borrow mut *m.v
+  *m2 = mul.i64(copy *m2, const 2)
+  end m2
+  end m
+  t1: i64 = copy c.v
+  drop c
+  return copy t1
+}
+
+func swap_through(c: Cell take, d: Cell take) -> i64 {
+  m: mut ref Cell = borrow mut c
+  swap *m, d
+  end m
+  t0: i64 = copy c.v
+  t1: i64 = copy d.v
+  t2: i64 = sub.i64(copy t0, copy t1)
+  drop c
+  drop d
+  return copy t2
+}
+
+func branch_through(f: bool, x: i64, y: i64) -> i64 {
+  r: ref bool = borrow f
+  local out: i64
+  if *r {
+    out = copy x
+  } else {
+    out = copy y
+  } [held:] [loans: r = f]
+  end r
+  return copy out
+}
+
+func sibling(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  t0: i64 = move p.b
+  t1: i64 = copy *r
+  end r
+  t2: i64 = sub.i64(copy t1, copy t0)
+  drop p
+  return copy t2
+}
+
+func walk(a: Array[i64, 4]) -> i64 {
+  r: ref Array[i64, 4] = borrow a
+  i: i64 = const 0
+  s: i64 = const 0
+  loop L [held:] [loans: r = a] {
+    t0: bool = lt.i64(copy i, const 4)
+    if t0 { } else {
+      break L
+    } [held:] [loans: r = a]
+    t1: i64 = copy *r[i]
+    s = add.i64(copy s, copy t1)
+    i = add.i64(copy i, const 1)
+  } [held:] [loans: r = a]
+  end r
+  return copy s
+}
+
+func walk_mut(a: Array[i64, 4] take) -> i64 {
+  i: i64 = const 0
+  loop L [held:] {
+    t0: bool = lt.i64(copy i, const 4)
+    if t0 { } else {
+      break L
+    } [held:]
+    m: mut ref i64 = borrow mut a[i]
+    t1: i64 = copy *m
+    *m = mul.i64(copy t1, copy t1)
+    end m
+    i = add.i64(copy i, const 1)
+  } [held:]
+  t2: i64 = copy a[1]
+  t3: i64 = copy a[3]
+  t4: i64 = mul.i64(copy t2, const 100)
+  t5: i64 = add.i64(copy t4, copy t3)
+  drop a
+  return copy t5
+}
+
+func first(a: Array[i64, 4]) -> ref(a) i64 {
+  r: ref i64 = borrow a[0]
+  return copy r
+}
+
+func use_first(a: Array[i64, 4] take) -> i64 {
+  x: ref i64 = call first(borrow a)
+  v: i64 = copy *x
+  end x
+  a[1] = copy v
+  t0: i64 = copy a[1]
+  drop a
+  return copy t0
+}
+
+func first_via(a: Array[i64, 4] take) -> i64 {
+  r: ref Array[i64, 4] = borrow a
+  x: ref i64 = call first(borrow *r)
+  v: i64 = copy *x
+  end x
+  end r
+  drop a
+  return copy v
+}
+
+func first_field(h: Holder take) -> i64 {
+  x: ref i64 = call first(borrow h.arr)
+  v: i64 = copy *x
+  end x
+  drop h
+  return copy v
+}
+
+func pick(a: Array[i64, 4] mut, i: i64) -> mut ref(a) i64 {
+  m: mut ref i64 = borrow mut a[i]
+  t0: i64 = copy *m
+  t1: bool = gt.i64(copy t0, const 0)
+  if t1 {
+    return move m
+  } else {
+    end m
+  } [held:]
+  a[0] = const 1
+  m2: mut ref i64 = borrow mut a[0]
+  return move m2
+}
+
+func use_pick(a: Array[i64, 4] take, i: i64) -> i64 {
+  m: mut ref i64 = call pick(borrow mut a, copy i)
+  t0: i64 = copy *m
+  *m = add.i64(copy t0, const 100)
+  end m
+  t1: i64 = copy a[0]
+  t2: i64 = copy a[i]
+  t3: i64 = mul.i64(copy t1, const 1000)
+  t4: i64 = add.i64(copy t3, copy t2)
+  drop a
+  return copy t4
+}
+
+func pick_field(h: Holder take, i: i64) -> i64 {
+  m: mut ref i64 = call pick(borrow mut h.arr, copy i)
+  *m = const 42
+  end m
+  t0: i64 = copy h.arr[i]
+  t1: i64 = copy h.arr[0]
+  t2: i64 = add.i64(copy t0, copy t1)
+  drop h
+  return copy t2
+}
+
+func tick() uses (suspend) { }
+
+func await_read(p: Pair) -> i64 uses (suspend) {
+  r: ref i64 = borrow p.a
+  await call tick()
+  t0: i64 = copy *r
+  end r
+  t1: i64 = copy p.b
+  t2: i64 = add.i64(copy t0, copy t1)
+  return copy t2
+}
+
+func inner(q: Pair take, s: Cell mut) -> i64 uses (suspend) {
+  r: ref i64 = borrow q.a
+  m: mut ref i64 = borrow mut s.v
+  *m = const 7
+  await call tick()
+  t0: i64 = copy *r
+  end m
+  end r
+  drop q
+  return copy t0
+}
+
+func outer(p: Pair take, p2: Pair take) -> i64 uses (suspend) {
+  b: Cell = make Cell(v: const 1)
+  x: ref i64 = borrow p.b
+  t0: i64 = await call inner(move p2, borrow mut b)
+  t1: i64 = copy *x
+  end x
+  t2: i64 = add.i64(copy t0, copy t1)
+  t3: i64 = copy b.v
+  t4: i64 = add.i64(copy t2, copy t3)
+  drop b
+  drop p
+  return copy t4
+}
+
+func deep(c: Cell take) -> i64 uses (suspend) {
+  local r: ref i64
+  m: mut ref Cell = borrow mut c
+  r = borrow *m.v
+  await call tick()
+  t0: i64 = copy *r
+  end r
+  end m
+  drop c
+  return copy t0
+}
+
+test "ожидание" {
+  p: Pair = make Pair(a: const 1, b: const 2)
+  t0: i64 = await call await_read(borrow p)
+  t1: bool = eq.i64(copy t0, const 3)
+  if t1 { } else {
+    crash "await_read"
+  } [held: p]
+  drop p
+}
+"##;
+
+fn pair(a: i64, b: i64) -> Value {
+    Value::Struct("Pair".to_string(), vec![Some(i64v(a)), Some(i64v(b))])
+}
+
+fn cell(v: i64) -> Value {
+    Value::Struct("Cell".to_string(), vec![Some(i64v(v))])
+}
+
+fn arr(xs: &[i64]) -> Value {
+    Value::Array(xs.iter().map(|x| Some(i64v(*x))).collect())
+}
+
+#[test]
+fn references_lead_to_places() {
+    let m = module(REFS);
+    let grid = Value::Struct(
+        "Grid".to_string(),
+        vec![Some(arr(&[1, 2, 3])), Some(i64v(10))],
+    );
+    let cases = [
+        ("sum_through", vec![pair(1, 2)], 4),
+        ("write_through", vec![pair(3, 4), Value::Bool(true)], 51),
+        ("write_through", vec![pair(3, 4), Value::Bool(false)], 31),
+        ("through_paths", vec![grid, i64v(1)], 17),
+        ("reborrow", vec![cell(4)], 10),
+        ("swap_through", vec![cell(1), cell(5)], 4),
+        (
+            "branch_through",
+            vec![Value::Bool(true), i64v(1), i64v(2)],
+            1,
+        ),
+        (
+            "branch_through",
+            vec![Value::Bool(false), i64v(1), i64v(2)],
+            2,
+        ),
+        // заём p.a не мешает забрать p.b: места не пересекаются
+        ("sibling", vec![pair(9, 4)], 5),
+        // заём через весь цикл и заём на каждый проход
+        ("walk", vec![arr(&[1, 2, 3, 4])], 10),
+        ("walk_mut", vec![arr(&[1, 2, 3, 4])], 416),
+    ];
+    for (func, args, want) in cases {
+        assert_eq!(call(&m, func, args), Ok(i64v(want)), "{}", func);
+    }
+}
+
+#[test]
+fn a_reference_result_moves_to_the_argument_place() {
+    let m = module(REFS);
+    assert_eq!(
+        call(&m, "use_first", vec![arr(&[7, 8, 9, 10])]),
+        Ok(i64v(7))
+    );
+    assert_eq!(
+        call(&m, "first_via", vec![arr(&[7, 8, 9, 10])]),
+        Ok(i64v(7))
+    );
+    // аргумент — поле записи: ссылка ведёт внутрь этого поля
+    let holder =
+        |xs: &[i64]| Value::Struct("Holder".to_string(), vec![Some(i64v(0)), Some(arr(xs))]);
+    assert_eq!(
+        call(&m, "first_field", vec![holder(&[7, 8, 9, 10])]),
+        Ok(i64v(7))
+    );
+    assert_eq!(
+        call(&m, "pick_field", vec![holder(&[5, 6, 7, 8]), i64v(2)]),
+        Ok(i64v(47))
+    );
+    assert_eq!(
+        call(&m, "pick_field", vec![holder(&[5, 6, -7, 8]), i64v(2)]),
+        Ok(i64v(35))
+    );
+    // a[2] > 0: ссылка на a[2]; иначе a[0] = 1 и ссылка на a[0]
+    assert_eq!(
+        call(&m, "use_pick", vec![arr(&[5, 6, 7, 8]), i64v(2)]),
+        Ok(i64v(5107))
+    );
+    assert_eq!(
+        call(&m, "use_pick", vec![arr(&[5, 6, -7, 8]), i64v(2)]),
+        Ok(i64v(100_993))
+    );
+    // ссылку из интерпретатора вернуть некуда
+    invalid_with(
+        call(&m, "first", vec![arr(&[1, 2, 3, 4])]),
+        "результат — ссылка, вернуть её из интерпретатора некуда",
+    );
+}
+
+#[test]
+fn await_runs_as_a_call() {
+    let m = module(REFS);
+    assert_eq!(call(&m, "await_read", vec![pair(1, 2)]), Ok(i64v(3)));
+    assert_eq!(
+        call(&m, "outer", vec![pair(1, 2), pair(10, 20)]),
+        Ok(i64v(19))
+    );
+    assert_eq!(call(&m, "deep", vec![cell(6)]), Ok(i64v(6)));
+    let results = interp::run_tests(&m, Limits::default()).expect("модуль исполняется");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].stop, None, "{:?}", results[0]);
+}
+
+fn cancelled(m: &Module, func: &str, args: Vec<Value>, at: u64) -> Result<Value, Stop> {
+    interp::call_cancelled_at(m, func, args, at, Limits::default())
+}
+
+/// Решение 5 опыта: отмена в `await` уничтожает состояние, как выход из области (9.41), —
+/// от вызываемой функции к входной, переменные в порядке, обратном объявлению (10.4). Заём
+/// кончается раньше, чем уничтожается его место, а перезаём — раньше родителя.
+#[test]
+fn cancelling_at_an_await_destroys_the_state_in_order() {
+    let m = module(REFS);
+    let log = |xs: &[&str]| Err(Stop::Cancelled(xs.iter().map(|x| x.to_string()).collect()));
+    // первый await — вызов inner: аргументы переданы, тело не начато; q принадлежит inner,
+    // а b после возврата значения параметра mut уничтожает outer
+    assert_eq!(
+        cancelled(&m, "outer", vec![pair(1, 2), pair(10, 20)], 1),
+        log(&[
+            "inner: drop q",
+            "outer: end x",
+            "outer: drop b",
+            "outer: drop p",
+        ])
+    );
+    // второй await — внутри inner, при живых заёмах r и m
+    assert_eq!(
+        cancelled(&m, "outer", vec![pair(1, 2), pair(10, 20)], 2),
+        log(&[
+            "inner: end m",
+            "inner: end r",
+            "inner: drop q",
+            "outer: end x",
+            "outer: drop b",
+            "outer: drop p",
+        ])
+    );
+    // третьего await нет: вызов кончается как обычно
+    assert_eq!(
+        cancelled(&m, "outer", vec![pair(1, 2), pair(10, 20)], 3),
+        Ok(i64v(19))
+    );
+    // параметр чтения функции не принадлежит
+    assert_eq!(
+        cancelled(&m, "await_read", vec![pair(1, 2)], 1),
+        log(&["await_read: end r"])
+    );
+    // держатель перезайма объявлен раньше родителя, а перезаём всё равно кончается первым
+    assert_eq!(
+        cancelled(&m, "deep", vec![cell(6)], 1),
+        log(&["deep: end r", "deep: end m", "deep: drop c"])
+    );
+    assert_eq!(
+        cancelled(&m, "use_first", vec![arr(&[7, 8, 9, 10])], 1),
+        Ok(i64v(7))
+    );
+}
+
+/// Неверное исполнение ссылок — остановка «неверный IR», а не авария: ссылка пережила бы своё
+/// место, держатель кончившегося займа, запись через ссылку для чтения, заём к концу функции.
+const REFS_INVALID: &str = r##"ir 1
+
+struct Pair { a: i64, b: i64 }
+
+struct Cell { v: i64 }
+
+func bump_cell(c: Cell mut) {
+  t0: i64 = copy c.v
+  c.v = add.i64(copy t0, const 1)
+}
+
+func first(a: Array[i64, 4]) -> ref(a) i64 {
+  r: ref i64 = borrow a[0]
+  return copy r
+}
+
+func use_after_end(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  end r
+  t0: i64 = copy *r
+  drop p
+  return copy t0
+}
+
+func use_copy_after_end(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  r2: ref i64 = copy r
+  end r2
+  t0: i64 = copy *r
+  drop p
+  return copy t0
+}
+
+func copy_holder_after_end(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  end r
+  r2: ref i64 = copy r
+  drop p
+  return const 0
+}
+
+func end_twice(p: Pair take) {
+  r: ref i64 = borrow p.a
+  r2: ref i64 = copy r
+  end r
+  end r2
+  drop p
+}
+
+func end_not_ref(a: i64) {
+  end a
+}
+
+func move_under_loan(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  q: Pair = move p
+  end r
+  drop q
+  return const 0
+}
+
+func drop_under_loan(p: Pair take) {
+  r: ref i64 = borrow p.a
+  drop p
+  end r
+}
+
+func drop_part_under_loan(p: Pair take) {
+  r: ref Pair = borrow p
+  drop p.a
+  end r
+  drop p
+}
+
+func redeclare_under_loan() {
+  x: i64 = const 1
+  r: ref i64 = borrow x
+  x: i64 = const 2
+  end r
+}
+
+func move_arg_under_result(a: Array[i64, 4] take) -> i64 {
+  x: ref i64 = call first(borrow a)
+  b: Array[i64, 4] = move a
+  end x
+  drop b
+  return const 0
+}
+
+func write_through_read(p: Pair take) {
+  r: ref i64 = borrow p.a
+  *r = const 1
+  end r
+  drop p
+}
+
+func mut_borrow_through_read(p: Pair take) {
+  r: ref Pair = borrow p
+  m: mut ref i64 = borrow mut *r.a
+  end m
+  end r
+  drop p
+}
+
+func mut_arg_through_read(c: Cell take) {
+  r: ref Cell = borrow c
+  call bump_cell(borrow mut *r)
+  end r
+  drop c
+}
+
+func swap_through_read(c: Cell take, d: Cell take) {
+  r: ref Cell = borrow c
+  swap *r, d
+  end r
+  drop c
+  drop d
+}
+
+func move_through_ref(c: Cell take) {
+  m: mut ref Cell = borrow mut c
+  d: Cell = move *m
+  end m
+  drop d
+  drop c
+}
+
+func drop_through_ref(c: Cell take) {
+  m: mut ref Cell = borrow mut c
+  drop *m
+  end m
+  drop c
+}
+
+func copy_mut_ref(p: Pair take) {
+  m: mut ref i64 = borrow mut p.a
+  m2: mut ref i64 = copy m
+  end m
+  drop p
+}
+
+func use_moved_mut_ref(p: Pair take) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  m2: mut ref i64 = move m
+  t0: i64 = copy *m
+  end m2
+  drop p
+  return copy t0
+}
+
+func end_parent_first(c: Cell take) {
+  m: mut ref Cell = borrow mut c
+  r: ref i64 = borrow *m.v
+  end m
+  end r
+  drop c
+}
+
+func end_parent_of_result(a: Array[i64, 4] take) -> i64 {
+  r: ref Array[i64, 4] = borrow a
+  x: ref i64 = call first(borrow *r)
+  end r
+  end x
+  drop a
+  return const 0
+}
+
+func loan_left_open(p: Pair) -> i64 {
+  r: ref i64 = borrow p.a
+  t0: i64 = copy *r
+  return copy t0
+}
+
+func holder_dropped(p: Pair) {
+  r: ref i64 = borrow p.a
+  drop r
+}
+
+func ref_to_local(a: i64) -> ref(a) i64 {
+  x: i64 = const 1
+  r: ref i64 = borrow x
+  return copy r
+}
+
+func ref_wrong_param(a: i64, b: i64) -> ref(a) i64 {
+  r: ref i64 = borrow b
+  return copy r
+}
+
+func ref_no_source(a: i64) -> ref i64 {
+  r: ref i64 = borrow a
+  return copy r
+}
+
+func ref_bad_source(a: i64) -> ref(b) i64 {
+  r: ref i64 = borrow a
+  return copy r
+}
+
+func ref_into_mut(a: i64 mut) -> ref(a) i64 {
+  r: ref i64 = borrow a
+  return copy r
+}
+
+func mut_into_read(a: i64) -> mut ref(a) i64 {
+  m: mut ref i64 = borrow mut a
+  return move m
+}
+
+func ref_into_take(a: i64 take) -> ref(a) i64 {
+  r: ref i64 = borrow a
+  return copy r
+}
+
+func call_ref_to_local() -> i64 {
+  y: i64 = const 5
+  x: ref i64 = call ref_to_local(borrow y)
+  t0: i64 = copy *x
+  end x
+  return copy t0
+}
+
+func call_ref_wrong_param() -> i64 {
+  y: i64 = const 5
+  z: i64 = const 6
+  x: ref i64 = call ref_wrong_param(borrow y, borrow z)
+  t0: i64 = copy *x
+  end x
+  return copy t0
+}
+
+func call_ref_no_source() -> i64 {
+  y: i64 = const 5
+  x: ref i64 = call ref_no_source(borrow y)
+  end x
+  return const 0
+}
+
+func call_ref_bad_source() -> i64 {
+  y: i64 = const 5
+  x: ref i64 = call ref_bad_source(borrow y)
+  end x
+  return const 0
+}
+
+func call_ref_into_mut() -> i64 {
+  y: i64 = const 5
+  x: ref i64 = call ref_into_mut(borrow mut y)
+  end x
+  return const 0
+}
+
+func call_mut_into_read() -> i64 {
+  y: i64 = const 5
+  x: mut ref i64 = call mut_into_read(borrow y)
+  end x
+  return const 0
+}
+
+func call_ref_into_take() -> i64 {
+  y: i64 = const 5
+  x: ref i64 = call ref_into_take(copy y)
+  end x
+  return const 0
+}
+
+func copy_arg_for_result() -> i64 {
+  y: Array[i64, 4] = array(const 1, const 2, const 3, const 4)
+  x: ref i64 = call first(copy y)
+  t0: i64 = copy *x
+  end x
+  return copy t0
+}
+
+func ref_param(r: ref i64) -> i64 {
+  return const 0
+}
+
+func tuple_with_ref() {
+  local x: (ref i64, i64)
+}
+
+func ref_to_ref() {
+  local x: ref ref i64
+}
+
+func local_with_source(a: i64) {
+  r: ref(a) i64 = borrow a
+  end r
+}
+
+func borrow_kind_mismatch(p: Pair take) {
+  r: ref i64 = borrow mut p.a
+  end r
+  drop p
+}
+
+func borrow_target_mismatch(p: Pair take) {
+  r: ref i64 = borrow p
+  end r
+  drop p
+}
+
+func borrow_empty(p: Pair take) {
+  q: Pair = move p
+  r: ref Pair = borrow p
+  end r
+  drop q
+}
+
+func borrow_partial(p: Pair take) {
+  t: i64 = move p.a
+  r: ref Pair = borrow p
+  end r
+  drop p
+}
+
+func mut_borrow_read_param(a: i64) {
+  m: mut ref i64 = borrow mut a
+  end m
+}
+
+func ref_as_condition(f: bool) {
+  r: ref bool = borrow f
+  if r { } else { } [held:] [loans: r = f]
+  end r
+}
+
+func deref_non_ref(a: i64) -> i64 {
+  t: i64 = copy *a
+  return copy t
+}
+"##;
+
+#[test]
+fn reference_misuse_is_invalid_ir() {
+    let m = module(REFS_INVALID);
+    let cases: [(&str, Vec<Value>, &str); 42] = [
+        (
+            "use_after_end",
+            vec![pair(1, 2)],
+            "заём r кончился, r больше не годится",
+        ),
+        (
+            "use_copy_after_end",
+            vec![pair(1, 2)],
+            "заём r кончился, r больше не годится",
+        ),
+        (
+            "copy_holder_after_end",
+            vec![pair(1, 2)],
+            "заём r кончился, r больше не годится",
+        ),
+        ("end_twice", vec![pair(1, 2)], "end r2 — заём r уже кончился"),
+        ("end_not_ref", vec![i64v(1)], "end a — в a нет ссылки"),
+        (
+            "move_under_loan",
+            vec![pair(1, 2)],
+            "move p при живом займе r — ссылка пережила бы своё место",
+        ),
+        (
+            "drop_under_loan",
+            vec![pair(1, 2)],
+            "drop p при живом займе r — ссылка пережила бы своё место",
+        ),
+        (
+            "drop_part_under_loan",
+            vec![pair(1, 2)],
+            "drop p.a при живом займе r",
+        ),
+        (
+            "redeclare_under_loan",
+            vec![],
+            "x объявлена заново при живом займе r — ссылка пережила бы своё место",
+        ),
+        (
+            "move_arg_under_result",
+            vec![arr(&[1, 2, 3, 4])],
+            "move a при живом займе x",
+        ),
+        (
+            "write_through_read",
+            vec![pair(1, 2)],
+            "запись в *r: r — ссылка для чтения",
+        ),
+        (
+            "mut_borrow_through_read",
+            vec![pair(1, 2)],
+            "borrow mut *r.a: r — ссылка для чтения",
+        ),
+        (
+            "mut_arg_through_read",
+            vec![cell(1)],
+            "borrow mut *r: r — ссылка для чтения",
+        ),
+        (
+            "swap_through_read",
+            vec![cell(1), cell(2)],
+            "swap *r: r — ссылка для чтения",
+        ),
+        (
+            "move_through_ref",
+            vec![cell(1)],
+            "move *m: через ссылку значение не забирают",
+        ),
+        (
+            "drop_through_ref",
+            vec![cell(1)],
+            "drop *m: через ссылку значение не уничтожают",
+        ),
+        (
+            "copy_mut_ref",
+            vec![pair(1, 2)],
+            "copy m: тип mut ref i64 не простой",
+        ),
+        ("use_moved_mut_ref", vec![pair(1, 2)], "в m нет ссылки"),
+        (
+            "end_parent_first",
+            vec![cell(1)],
+            "end m — жив перезаём r, он пережил бы родителя",
+        ),
+        (
+            "end_parent_of_result",
+            vec![arr(&[1, 2, 3, 4])],
+            "end r — жив перезаём x, он пережил бы родителя",
+        ),
+        ("loan_left_open", vec![pair(1, 2)], "заём r не кончен"),
+        ("holder_dropped", vec![pair(1, 2)], "заём r не кончен"),
+        (
+            "call_ref_to_local",
+            vec![],
+            "результат ведёт на локальную переменную x: ссылка пережила бы своё место, а в сигнатуре — ref(a)",
+        ),
+        (
+            "call_ref_wrong_param",
+            vec![],
+            "результат ведёт внутрь параметра b, а в сигнатуре — ref(a)",
+        ),
+        (
+            "call_ref_no_source",
+            vec![],
+            "не назван параметр, внутрь которого ведёт ссылка",
+        ),
+        ("call_ref_bad_source", vec![], "нет параметра b"),
+        ("call_ref_into_mut", vec![], "параметр a не для чтения"),
+        ("call_mut_into_read", vec![], "параметр a не mut"),
+        ("call_ref_into_take", vec![], "параметр a не для чтения"),
+        (
+            "copy_arg_for_result",
+            vec![],
+            "результат ведёт внутрь параметра a, а аргумент передан не заимствованием",
+        ),
+        (
+            "ref_param",
+            vec![i64v(1)],
+            "тип ref i64 — ссылки бывают только у переменных функции и в её результате",
+        ),
+        (
+            "tuple_with_ref",
+            vec![],
+            "ссылки бывают только у переменных функции",
+        ),
+        ("ref_to_ref", vec![], "ссылки бывают только у переменных функции"),
+        (
+            "local_with_source",
+            vec![i64v(1)],
+            "источник (a) пишется только у результата функции",
+        ),
+        (
+            "borrow_kind_mismatch",
+            vec![pair(1, 2)],
+            "borrow mut p.a: заимствование даёт mut ref, а тип — ref i64",
+        ),
+        (
+            "borrow_target_mismatch",
+            vec![pair(1, 2)],
+            "borrow p: место типа Pair, а ссылка на i64",
+        ),
+        ("borrow_empty", vec![pair(1, 2)], "в p нет значения"),
+        (
+            "borrow_partial",
+            vec![pair(1, 2)],
+            "в p часть значения перемещена",
+        ),
+        (
+            "mut_borrow_read_param",
+            vec![i64v(1)],
+            "borrow mut a: a — параметр для чтения",
+        ),
+        (
+            "ref_as_condition",
+            vec![Value::Bool(true)],
+            "r — не вариант и не целое, символ или bool",
+        ),
+        (
+            "deref_non_ref",
+            vec![i64v(1)],
+            "a — не ссылка, места *a нет",
+        ),
+        (
+            "first",
+            vec![arr(&[1, 2, 3, 4])],
+            "вернуть её из интерпретатора некуда",
+        ),
+    ];
+    for (func, args, fragment) in cases {
+        invalid_with(call(&m, func, args), fragment);
+    }
+}
+
+/// Ссылки бывают только у переменных функции и в её результате: модуль со ссылкой в поле
+/// записи или в варианте и с требованием, кроме `suspend`, не исполняется.
+#[test]
+fn references_stay_out_of_data_types() {
+    let cases = [
+        (
+            "struct S { r: ref i64 }",
+            "поле S.r: тип ref i64 — ссылки бывают только у переменных функции",
+        ),
+        (
+            "enum E { A(mut ref i64), B }",
+            "вариант E.A: тип mut ref i64",
+        ),
+        (
+            "func f() uses (alloc) { }",
+            "требования uses (alloc) нет; в опыте шага 3 есть только suspend",
+        ),
+    ];
+    for (decl, fragment) in cases {
+        let m = module(&format!("ir 1\n\n{}\n", decl));
+        match interp::run_tests(&m, Limits::default()) {
+            Err(Stop::InvalidIr(msg)) => assert!(msg.contains(fragment), "{}", msg),
+            other => panic!("{}: {:?}", decl, other),
+        }
     }
 }

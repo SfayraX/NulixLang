@@ -510,6 +510,11 @@ fn verifier_accepts_nothing_the_interpreter_finds_invalid() {
                         Some(Stop::InvalidIr(msg)) => report(format!("тест «{}»", r.name), msg),
                         Some(Stop::Crash(_)) => st.run_crash += 1,
                         Some(Stop::OutOfSteps) => st.run_steps += 1,
+                        // крючка отмены фаззер не ставит: отмена здесь — ошибка интерпретатора
+                        Some(Stop::Cancelled(log)) => report(
+                            format!("тест «{}»", r.name),
+                            format!("отмена без крючка: {:?}", log),
+                        ),
                         None => st.run_ok += 1,
                     }
                 }
@@ -541,6 +546,10 @@ fn verifier_accepts_nothing_the_interpreter_finds_invalid() {
                         Err(Stop::InvalidIr(msg)) => report(format!("функция {}", f.name), msg),
                         Err(Stop::Crash(_)) => st.run_crash += 1,
                         Err(Stop::OutOfSteps) => st.run_steps += 1,
+                        Err(Stop::Cancelled(log)) => report(
+                            format!("функция {}", f.name),
+                            format!("отмена без крючка: {:?}", log),
+                        ),
                         Ok(_) => st.run_ok += 1,
                     }
                 }
