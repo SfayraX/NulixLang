@@ -18,6 +18,7 @@ const DATA: &str = include_str!("ir/data.ir");
 const ORDER: &str = include_str!("ir/order.ir");
 const RUNNER: &str = include_str!("ir/runner.ir");
 const REFS: &str = include_str!("ir/refs.ir");
+const BORROWS: &str = include_str!("ir/borrows.ir");
 const INVALID: &str = include_str!("ir/invalid.ir");
 const REJECTED: &str = include_str!("ir/rejected.ir");
 
@@ -47,6 +48,7 @@ fn corpus() -> Vec<(&'static str, Module)> {
         ("order.ir", module(ORDER)),
         ("runner.ir", module(RUNNER)),
         ("refs.ir", module(REFS)),
+        ("borrows.ir", module(BORROWS)),
         ("gcd из spec/ir-core.md", gcd_example()),
     ]
 }
@@ -2268,14 +2270,23 @@ const BORROW_SPOILS_OF_CORPUS: [(&str, BorrowSpoil, &[&str]); 9] = [
     ),
 ];
 
+/// Порчи раздела 5 — на корпусе со ссылками и на самих функциях опыта.
 #[test]
 fn every_borrow_spoil_of_the_corpus_is_rejected() {
-    let m = module(REFS);
-    assert_eq!(verify(&m), Ok(()));
     let mut counts = [0usize; BORROW_SPOILS_OF_CORPUS.len()];
-    for a in addrs(&m) {
+    for m in [module(REFS), module(BORROWS)] {
+        assert_eq!(verify(&m), Ok(()));
+        spoil_borrows(&m, &mut counts);
+    }
+    for (k, (what, _, _)) in BORROW_SPOILS_OF_CORPUS.iter().enumerate() {
+        assert!(counts[k] > 0, "порча «{}» ни разу не применена", what);
+    }
+}
+
+fn spoil_borrows(m: &Module, counts: &mut [usize]) {
+    for a in addrs(m) {
         for (k, (what, spoil, fragments)) in BORROW_SPOILS_OF_CORPUS.iter().enumerate() {
-            for s in spoil(&m, &a) {
+            for s in spoil(m, &a) {
                 counts[k] += 1;
                 match verify(&s) {
                     Err(e) if fragments.iter().any(|f| e.message.contains(f)) => {}
@@ -2290,9 +2301,6 @@ fn every_borrow_spoil_of_the_corpus_is_rejected() {
                 }
             }
         }
-    }
-    for (k, (what, _, _)) in BORROW_SPOILS_OF_CORPUS.iter().enumerate() {
-        assert!(counts[k] > 0, "порча «{}» ни разу не применена", what);
     }
 }
 

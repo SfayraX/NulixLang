@@ -1,0 +1,194 @@
+ir 1
+
+; Функции опыта шага 3 (spec/ir-borrows.md, раздел 5), записанные вручную. Проверщик принимает
+; их за один проход, интерпретатор исполняет. Эквиваленты на Rust и сверка результатов —
+; compiler/tests/borrows.rs; функцию 4 и эквиваленты порч rustc отвергает — compiler/tests/rust.
+
+struct Pair { a: i64, b: i64 }
+
+struct Cell { v: i64 }
+
+func add2(x: i64, y: i64) -> i64 {
+  t0: i64 = add.i64(copy x, copy y)
+  return copy t0
+}
+
+func consume(p: Pair take) -> i64 {
+  t0: i64 = copy p.a
+  t1: i64 = copy p.b
+  t2: i64 = sub.i64(copy t0, copy t1)
+  drop p
+  return copy t2
+}
+
+; 1. Заём поля для чтения держится через несколько инструкций и вызов; владельца читают, пока
+; заём жив; после end его перемещают.
+func sum_pair(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  t0: i64 = copy *r
+  t1: i64 = call add2(borrow p.b, borrow *r)
+  t2: i64 = copy p.a
+  t3: i64 = add.i64(copy t0, copy t1)
+  t4: i64 = add.i64(copy t3, copy t2)
+  end r
+  t5: i64 = call consume(move p)
+  t6: i64 = add.i64(copy t4, copy t5)
+  return copy t6
+}
+
+; 2. Изменяемый заём поля, две записи через ссылку, потом чтение владельца.
+func bump(p: Pair take, k: i64) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  t0: i64 = copy *m
+  *m = add.i64(copy t0, copy k)
+  t1: i64 = copy *m
+  *m = mul.i64(copy t1, const 2)
+  end m
+  t2: i64 = copy p.a
+  t3: i64 = copy p.b
+  t4: i64 = add.i64(copy t2, copy t3)
+  drop p
+  return copy t4
+}
+
+; 3. Заём кончается на ветках в разных местах; после if заёмов нет (случай 2 из RFC о NLL).
+func choose(p: Pair take, c: bool) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  local out: i64
+  if c {
+    t0: i64 = copy *m
+    *m = add.i64(copy t0, const 1)
+    end m
+    out = copy p.a
+  } else {
+    end m
+    p.a = const 0
+    out = copy p.b
+  } [held: p, out]
+  t1: i64 = copy p.a
+  t2: i64 = add.i64(copy out, copy t1)
+  drop p
+  return copy t2
+}
+
+; 4. Ссылка возвращается на одном пути, а на другом заём кончается и место переписывается
+; (случай 3 из RFC о NLL).
+func pick(a: Array[i64, 4] mut, i: i64) -> mut ref(a) i64 {
+  m: mut ref i64 = borrow mut a[i]
+  t0: i64 = copy *m
+  t1: bool = gt.i64(copy t0, const 0)
+  if t1 {
+    return move m
+  } else {
+    end m
+  } [held:]
+  a[0] = const 1
+  m2: mut ref i64 = borrow mut a[0]
+  return move m2
+}
+
+func use_pick(a: Array[i64, 4] take, i: i64) -> i64 {
+  m: mut ref i64 = call pick(borrow mut a, copy i)
+  t0: i64 = copy *m
+  *m = add.i64(copy t0, const 100)
+  end m
+  t1: i64 = copy a[0]
+  t2: i64 = copy a[i]
+  t3: i64 = mul.i64(copy t1, const 1000)
+  t4: i64 = add.i64(copy t3, copy t2)
+  drop a
+  return copy t4
+}
+
+; 5. Заём через весь цикл — в записанном заголовке; заём на каждый проход.
+func walk(a: Array[i64, 4]) -> i64 {
+  r: ref Array[i64, 4] = borrow a
+  i: i64 = const 0
+  s: i64 = const 0
+  loop L [held: i, s] [loans: r = a] {
+    t0: bool = lt.i64(copy i, const 4)
+    if t0 { } else {
+      break L
+    } [held: i, s] [loans: r = a]
+    t1: i64 = copy *r[i]
+    s = add.i64(copy s, copy t1)
+    i = add.i64(copy i, const 1)
+  } [held: s] [loans: r = a]
+  end r
+  return copy s
+}
+
+func walk_mut(a: Array[i64, 4] take) -> i64 {
+  i: i64 = const 0
+  loop L [held: a, i] {
+    t0: bool = lt.i64(copy i, const 4)
+    if t0 { } else {
+      break L
+    } [held: a, i]
+    m: mut ref i64 = borrow mut a[i]
+    t1: i64 = copy *m
+    *m = mul.i64(copy t1, copy t1)
+    end m
+    i = add.i64(copy i, const 1)
+  } [held: a]
+  t2: i64 = copy a[1]
+  t3: i64 = copy a[3]
+  t4: i64 = mul.i64(copy t2, const 100)
+  t5: i64 = add.i64(copy t4, copy t3)
+  drop a
+  return copy t5
+}
+
+; 6. Перезаём для чтения из изменяемой ссылки на время вызова, потом запись через исходную.
+func peek(x: i64) -> i64 {
+  t0: i64 = mul.i64(copy x, const 10)
+  return copy t0
+}
+
+func reborrow(c: Cell take) -> i64 {
+  m: mut ref Cell = borrow mut c
+  r: ref i64 = borrow *m.v
+  t0: i64 = call peek(borrow *r)
+  end r
+  *m.v = add.i64(copy t0, const 1)
+  end m
+  t1: i64 = copy c.v
+  drop c
+  return copy t1
+}
+
+; 7. Заём для чтения через await; отмена в этом await уничтожает состояние, как выход из
+; области.
+func tick() uses (suspend) { }
+
+func await_read(p: Pair take) -> i64 uses (suspend) {
+  q: Pair = make Pair(a: const 10, b: const 20)
+  r: ref i64 = borrow p.a
+  await call tick()
+  t0: i64 = copy *r
+  end r
+  t1: i64 = copy q.b
+  t2: i64 = add.i64(copy t0, copy t1)
+  drop q
+  drop p
+  return copy t2
+}
+
+; 8. Ссылка-результат внутрь параметра; вызывающий держит заём, пока читает.
+func first(a: Array[i64, 4]) -> ref(a) i64 {
+  r: ref i64 = borrow a[0]
+  return copy r
+}
+
+func use_first(a: Array[i64, 4] take) -> i64 {
+  x: ref i64 = call first(borrow a)
+  v: i64 = copy *x
+  t0: i64 = copy a[3]
+  w: i64 = copy *x
+  end x
+  a[1] = add.i64(copy v, copy t0)
+  t1: i64 = copy a[1]
+  t2: i64 = add.i64(copy t1, copy w)
+  drop a
+  return copy t2
+}

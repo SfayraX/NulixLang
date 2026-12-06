@@ -1,7 +1,7 @@
 //! Дифференциальный фаззер проверщика IR. Из комплекта внешней оценки проверщика (20–21 ноября 2026).
 //!
 //! Идея: проверщик не вправе принять то, что интерпретатор находит неверным. Фаззер берёт
-//! правильный IR из `tests/ir/{data,flow,order,runner,refs}.ir`, портит его случайно по строкам
+//! правильный IR из `tests/ir/{data,flow,order,runner,refs,borrows}.ir`, портит его случайно по строкам
 //! (удалить, продублировать, поменять местами, заменить move/copy/borrow, подменить имя,
 //! поправить список `[held: …]`, вставить строку из другого места, сменить константу, вставить
 //! или убрать `drop`, вставить `swap` двух мест из операндов функции — в четверти случаев
@@ -30,12 +30,13 @@ use nulixc::ir_text::parse;
 use nulixc::verify::verify;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-const FILES: [(&str, &str); 5] = [
+const FILES: [(&str, &str); 6] = [
     ("data", include_str!("ir/data.ir")),
     ("flow", include_str!("ir/flow.ir")),
     ("order", include_str!("ir/order.ir")),
     ("runner", include_str!("ir/runner.ir")),
     ("refs", include_str!("ir/refs.ir")),
+    ("borrows", include_str!("ir/borrows.ir")),
 ];
 
 struct Rng(u64);
