@@ -1287,6 +1287,16 @@ func merge_name_holds_other(c: bool) -> i64 {
   return copy t
 }
 
+func forgotten_copy_after_merge(c: bool) -> i64 {
+  x: i64 = const 1
+  r: ref i64 = borrow x
+  r2: ref i64 = copy r
+  if c { } else { } [held: x] [loans: r = x]
+  t0: i64 = copy *r2
+  end r
+  return copy t0
+}
+
 func order_differs_after_merge(c: bool) {
   if c {
     x: Pair = make Pair(a: const 1, b: const 1)
@@ -1553,6 +1563,11 @@ fn every_borrow_spoil_is_rejected_with_its_message() {
             (
                 "holder_redeclared_after_merge",
                 "в r ссылка живого займа r, и других держателей у него нет",
+            ),
+            // копии ссылки после слияния забываются (решение 1): сообщение это объясняет
+            (
+                "forgotten_copy_after_merge",
+                "r2 не держит ссылки: копию ссылки займа r забыли при слиянии — после слияния заём держит r",
             ),
             // порядок уничтожения при отмене в await (поправка к решению 2, 7 декабря 2026)
             (
