@@ -784,6 +784,10 @@ func pick(a: Array[i64, 4] mut, i: i64) -> mut ref(a) i64 {
   return move m
 }
 
+func peek(x: i64) -> i64 {
+  return copy x
+}
+
 func end_removed_before_move(p: Pair take) -> i64 {
   r: ref i64 = borrow p.a
   t0: i64 = copy *r
@@ -1353,6 +1357,157 @@ func exits_order_differs(c: bool) {
   drop b
 }
 
+func stale_variant_after_rebind(e: Opt, e2: Opt) -> i64 {
+  r: ref Opt = borrow e
+  local out: i64
+  switch *r {
+    case Some {
+      end r
+      r = borrow e2
+      out = copy *r.Some.0
+      end r
+    }
+    case None {
+      end r
+      out = const 0
+    }
+  } [held: out]
+  return copy out
+}
+
+func parent_moved_written_under_child(c: Cell take) {
+  m: mut ref Cell = borrow mut c
+  r: ref i64 = borrow *m.v
+  m2: mut ref Cell = move m
+  *m2.v = const 1
+  end r
+  end m2
+  drop c
+}
+
+func borrow_wrong_type(p: Pair take) -> i64 {
+  r: ref i64 = borrow p
+  t0: i64 = copy *r
+  end r
+  drop p
+  return copy t0
+}
+
+func mut_under_read(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  m: mut ref i64 = borrow mut p.a
+  *m = const 5
+  end m
+  t0: i64 = copy *r
+  end r
+  drop p
+  return copy t0
+}
+
+func ref_from_deref(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  r2: ref i64 = copy *r
+  t0: i64 = copy *r2
+  end r
+  drop p
+  return copy t0
+}
+
+func copy_ref_wrong_type(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  r2: ref Pair = copy r
+  t0: i64 = copy *r2.b
+  end r
+  drop p
+  return copy t0
+}
+
+func mut_result_into_read_ref(a: Array[i64, 4] take) -> i64 {
+  x: ref i64 = call pick(borrow mut a, const 0)
+  t0: i64 = copy *x
+  end x
+  drop a
+  return copy t0
+}
+
+func return_wrong_target(p: Pair) -> ref(p) i64 {
+  r: ref Pair = borrow p
+  return copy r
+}
+
+func local_last_holder(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  local r: ref i64
+  t0: i64 = copy *r
+  end r
+  drop p
+  return copy t0
+}
+
+func ref_return_extra_loan(a: Array[i64, 4]) -> ref(a) i64 {
+  r: ref i64 = borrow a[0]
+  r2: ref i64 = borrow a[1]
+  return copy r
+}
+
+func switch_under_mut(e: Opt take) -> i64 {
+  m: mut ref Opt = borrow mut e
+  local out: i64
+  switch e {
+    case Some {
+      out = const 1
+    }
+    case None {
+      out = const 2
+    }
+  } [held: e, out] [loans: m = mut e]
+  end m
+  return copy out
+}
+
+func if_under_mut(c: bool take) -> i64 {
+  m: mut ref bool = borrow mut c
+  local out: i64
+  if c {
+    out = const 1
+  } else {
+    out = const 2
+  } [held: c, out] [loans: m = mut c]
+  end m
+  return copy out
+}
+
+func borrow_arg_under_mut(p: Pair take) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  t0: i64 = call peek(borrow p.a)
+  end m
+  drop p
+  return copy t0
+}
+
+func loop_borrow_mut_variant(e: Opt take) -> i64 {
+  switch e {
+    case Some {
+    }
+    case None {
+      return const 0
+    }
+  } [held: e]
+  i: i64 = const 0
+  loop L [held: e, i] {
+    t: i64 = copy e.Some.0
+    m: mut ref Opt = borrow mut e
+    *m = make Opt.None
+    end m
+    c: bool = lt.i64(copy i, const 1)
+    if c { } else {
+      break L
+    } [held: e, i]
+    i = add.i64(copy i, const 1)
+  } [held: e]
+  return const 1
+}
+
 func holder_redeclared_after_merge(c: bool) {
   x: i64 = const 1
   r: ref i64 = borrow x
@@ -1568,6 +1723,48 @@ fn every_borrow_spoil_is_rejected_with_its_message() {
             (
                 "forgotten_copy_after_merge",
                 "r2 не держит ссылки: копию ссылки займа r забыли при слиянии — после слияния заём держит r",
+            ),
+            // ослабления, которые тесты не ловили, — случаи независимого ревью шага 3
+            ("stale_variant_after_rebind", "*r.Some.0: вариант в *r здесь неизвестен"),
+            (
+                "parent_moved_written_under_child",
+                "запись в *m2.v: место под живым займом для чтения r — его только читают",
+            ),
+            ("borrow_wrong_type", "значение типа Pair там, где ждут i64"),
+            (
+                "mut_under_read",
+                "borrow mut p.a: место под живым займом для чтения r — его только читают",
+            ),
+            ("ref_from_deref", "copy *r: ссылку берут из переменной-ссылки"),
+            (
+                "copy_ref_wrong_type",
+                "значение типа ref i64 там, где ждут ref Pair",
+            ),
+            (
+                "mut_result_into_read_ref",
+                "значение типа mut ref(a) i64 там, где ждут ref i64",
+            ),
+            (
+                "return_wrong_target",
+                "значение типа ref Pair там, где ждут ref i64",
+            ),
+            (
+                "local_last_holder",
+                "в r ссылка живого займа r, и других держателей у него нет",
+            ),
+            ("ref_return_extra_loan", "заём r2 не кончен к return"),
+            (
+                "switch_under_mut",
+                "switch e: место под живым изменяемым займом m",
+            ),
+            ("if_under_mut", "условие c: место под живым изменяемым займом m"),
+            (
+                "borrow_arg_under_mut",
+                "borrow p.a: место под живым изменяемым займом m",
+            ),
+            (
+                "loop_borrow_mut_variant",
+                "e.Some.0: вариант в e здесь неизвестен",
             ),
             // порядок уничтожения при отмене в await (поправка к решению 2, 7 декабря 2026)
             (

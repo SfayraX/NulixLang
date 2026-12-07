@@ -1452,6 +1452,14 @@ fn cancelling_at_an_await_destroys_the_state_in_order() {
         cancelled(&m, "outer", vec![pair(1, 2), pair(10, 20)], 3),
         Ok(i64v(19))
     );
+    // ссылка объявлена раньше значения: заём на x кончается раньше drop x (случай ревью)
+    assert_eq!(
+        cancelled(&m, "cancel_ref_declared_first", vec![], 1),
+        log(&[
+            "cancel_ref_declared_first: end r",
+            "cancel_ref_declared_first: drop x",
+        ])
+    );
     // переменные, объявленные в ветках в одном порядке, отмена уничтожает одинаково на любом
     // пути (поправка к решению 2, 7 декабря 2026)
     for c in [true, false] {

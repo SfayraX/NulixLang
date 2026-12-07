@@ -386,3 +386,26 @@ func body_var_after_loop() -> i64 {
   drop a
   return copy t
 }
+
+; Объявить заново переменную, чей заём перенесён в другую и ещё жив с перезаёмом: прежний заём
+; держит m2, а m свободна (случай независимого ревью шага 3, ослабление V07).
+func redeclare_moved_parent(c: Cell take) {
+  m: mut ref Cell = borrow mut c
+  r: ref i64 = borrow *m.v
+  m2: mut ref Cell = move m
+  local m: mut ref Cell
+  end r
+  end m2
+  drop c
+}
+
+; Переменная-ссылка объявлена раньше значения, на котором её заём: при отмене x уничтожается
+; первой, а заём r на x кончается раньше drop x (случай ревью, ослабление I11).
+func cancel_ref_declared_first() uses (suspend) {
+  local r: ref Pair
+  x: Pair = make Pair(a: const 1, b: const 2)
+  r = borrow x
+  await call tick()
+  end r
+  drop x
+}
