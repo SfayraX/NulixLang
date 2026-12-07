@@ -1452,6 +1452,16 @@ fn cancelling_at_an_await_destroys_the_state_in_order() {
         cancelled(&m, "outer", vec![pair(1, 2), pair(10, 20)], 3),
         Ok(i64v(19))
     );
+    // переменные, объявленные в ветках в одном порядке, отмена уничтожает одинаково на любом
+    // пути (поправка к решению 2, 7 декабря 2026)
+    for c in [true, false] {
+        assert_eq!(
+            cancelled(&m, "same_order", vec![Value::Bool(c)], 1),
+            log(&["same_order: drop y", "same_order: drop x"]),
+            "c = {}",
+            c
+        );
+    }
     // параметр чтения функции не принадлежит
     assert_eq!(
         cancelled(&m, "await_read", vec![pair(1, 2)], 1),

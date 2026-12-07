@@ -1287,6 +1287,62 @@ func merge_name_holds_other(c: bool) -> i64 {
   return copy t
 }
 
+func order_differs_after_merge(c: bool) {
+  if c {
+    x: Pair = make Pair(a: const 1, b: const 1)
+    y: Pair = make Pair(a: const 2, b: const 2)
+  } else {
+    y: Pair = make Pair(a: const 2, b: const 2)
+    x: Pair = make Pair(a: const 1, b: const 1)
+  } [held: x, y]
+  drop x
+  drop y
+}
+
+func write_undeclared(c: bool) {
+  if c {
+    x: Pair = make Pair(a: const 1, b: const 1)
+    drop x
+  } else { } [held:]
+  x = make Pair(a: const 2, b: const 2)
+  drop x
+}
+
+func redeclared_in_branch(c: bool) {
+  x: Pair = make Pair(a: const 1, b: const 1)
+  if c {
+    drop x
+    x: Pair = make Pair(a: const 2, b: const 2)
+  } else { } [held: x]
+  drop x
+}
+
+func redeclared_in_loop() {
+  x: Pair = make Pair(a: const 1, b: const 1)
+  loop L [held: x] {
+    drop x
+    x: Pair = make Pair(a: const 2, b: const 2)
+    break L
+  } [held: x]
+  drop x
+}
+
+func exits_order_differs(c: bool) {
+  loop L [held:] {
+    a: Pair = make Pair(a: const 1, b: const 1)
+    if c {
+      b: Pair = make Pair(a: const 2, b: const 2)
+      break L
+    } else { } [held: a]
+    drop a
+    b: Pair = make Pair(a: const 3, b: const 3)
+    a: Pair = make Pair(a: const 4, b: const 4)
+    break L
+  } [held: a, b]
+  drop a
+  drop b
+}
+
 func holder_redeclared_after_merge(c: bool) {
   x: i64 = const 1
   r: ref i64 = borrow x
@@ -1497,6 +1553,27 @@ fn every_borrow_spoil_is_rejected_with_its_message() {
             (
                 "holder_redeclared_after_merge",
                 "в r ссылка живого займа r, и других держателей у него нет",
+            ),
+            // порядок уничтожения при отмене в await (поправка к решению 2, 7 декабря 2026)
+            (
+                "order_differs_after_merge",
+                "в конце ветки else: x и y объявлены не в том порядке, что на другом пути в слияние",
+            ),
+            (
+                "write_undeclared",
+                "запись в x: x на этом пути не объявлена",
+            ),
+            (
+                "redeclared_in_branch",
+                "x объявлена до ветвления или цикла и заново внутри него",
+            ),
+            (
+                "redeclared_in_loop",
+                "x объявлена до ветвления или цикла и заново внутри него",
+            ),
+            (
+                "exits_order_differs",
+                "на выходе из цикла L через break: a и b объявлены не в том порядке",
             ),
         ],
     );

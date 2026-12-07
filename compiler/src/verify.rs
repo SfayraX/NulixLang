@@ -47,6 +47,7 @@ fn verify_module(m: &Module) -> R<()> {
                 for p in &f.params {
                     b.types.insert(p.name.clone(), p.ty.clone());
                     b.modes.insert(p.name.clone(), p.mode);
+                    st.site.insert(b.ids.name(&p.name), b.next_site());
                     if p.mode == Mode::Take {
                         b.fill(&mut st, &p.name);
                     }
@@ -838,6 +839,11 @@ struct St {
     refs: PMap<Hold>,
     /// Живые заёмы по местам: по номеру пути — от переменной или займа-родителя к месту.
     places: PMap<Count>,
+    /// Где объявлена переменная на этом пути: номер места объявления — инструкции `local` или
+    /// определения, по порядку текста; у параметров — заголовок функции. При отмене в `await`
+    /// переменные уничтожаются в порядке, обратном объявлению (10.4), и правила ниже делают его
+    /// порядком этих мест на любом пути.
+    site: PMap<u64>,
 }
 
 /// Номера имён функции и путей внутри переменных — ключи деревьев `St`. Номер дают при первой
@@ -996,6 +1002,9 @@ struct LoopFrame {
     after: Option<St>,
     /// Сколько было известных вариантов при входе в цикл.
     facts: usize,
+    /// Переменные, объявленные в теле и держащие значение после цикла, — в порядке объявления
+    /// на пути первого выхода.
+    exit: Option<Vec<usize>>,
 }
 
 /// Известный вариант места: внутри ветки `case` и после `switch`, к слиянию которого дошла
@@ -1050,6 +1059,10 @@ struct Body<'d, 'm> {
     ids: Ids,
     /// Номер начала следующего займа.
     seq: Cell<u64>,
+    /// Номер следующего места объявления.
+    sites: Cell<u64>,
+    /// Номера мест объявления на входе в объемлющие `if`, `switch` и циклы — изнутри наружу.
+    constructs: Vec<u64>,
     /// Путь к текущей инструкции — для сообщений.
     path: Vec<String>,
 }
@@ -1070,6 +1083,8 @@ impl<'d, 'm> Body<'d, 'm> {
             killed: Vec::new(),
             ids: Ids::default(),
             seq: Cell::new(0),
+            sites: Cell::new(0),
+            constructs: Vec::new(),
             path: Vec::new(),
         }
     }
@@ -1159,6 +1174,90 @@ impl<'d, 'm> Body<'d, 'm> {
         let seq = self.seq.get();
         self.seq.set(seq + 1);
         seq
+    }
+
+    fn next_site(&self) -> u64 {
+        let site = self.sites.get();
+        self.sites.set(site + 1);
+        site
+    }
+
+    /// Важен ли для отмены порядок объявления: переменная держит непростое значение или заём.
+    fn ordered(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Ref { .. }) || !self.d.is_copy(ty)
+    }
+
+    /// Непростое значение или ссылку пишут только в переменную, объявленную на этом пути:
+    /// иначе при отмене в `await` её уничтожали бы на одних путях и не уничтожали на других.
+    fn declared_here(&self, st: &St, base: &str, what: &str) -> R<()> {
+        match self.ids.find(base).and_then(|id| st.site.get(id)) {
+            Some(_) => Ok(()),
+            None => self.fail(format!(
+                "{}: {} на этом пути не объявлена — значение непростого типа или ссылку пишут только в объявленную переменную",
+                what, base
+            )),
+        }
+    }
+
+    /// Переменные, которые после слияния держат непростое значение или заём.
+    fn live_after(&self, r: &St) -> Vec<usize> {
+        let mut live: Vec<usize> = r.owning.entries().into_iter().map(|(id, _)| id).collect();
+        live.extend(r.loans.entries().into_iter().map(|(id, _)| id));
+        live.sort_unstable();
+        live.dedup();
+        live
+    }
+
+    /// Порядок объявления в слиянии. Переменная, которая держит после него непростое значение
+    /// или заём, объявлена до ветвления — её место одно на всех путях — или на каждом пути
+    /// внутри ветвей, и тогда такие переменные объявлены на всех путях в одном порядке. Итог —
+    /// они в этом порядке: после слияния они получают новые места.
+    fn settle_sites(
+        &self,
+        before: &PMap<u64>,
+        ends: &[(String, &PMap<u64>)],
+        live: &[usize],
+        context: &str,
+    ) -> R<Vec<usize>> {
+        let inside: Vec<usize> = live
+            .iter()
+            .copied()
+            .filter(|v| before.get(*v).is_none())
+            .collect();
+        let mut first: Option<Vec<usize>> = None;
+        for (from, sites) in ends {
+            let mut order: Vec<(u64, usize)> = Vec::with_capacity(inside.len());
+            for &v in &inside {
+                match sites.get(v) {
+                    Some(&s) => order.push((s, v)),
+                    None => {
+                        return self.fail(format!(
+                            "{} {}: {} держит значение после слияния, а на этом пути не объявлена",
+                            context,
+                            from,
+                            self.ids.text(v)
+                        ))
+                    }
+                }
+            }
+            order.sort_unstable();
+            let order: Vec<usize> = order.into_iter().map(|(_, v)| v).collect();
+            match &first {
+                None => first = Some(order),
+                Some(f) => {
+                    if let Some(k) = (0..order.len()).find(|&k| order[k] != f[k]) {
+                        return self.fail(format!(
+                            "{} {}: {} и {} объявлены не в том порядке, что на другом пути в слияние — при отмене в await порядок уничтожения зависел бы от пути",
+                            context,
+                            from,
+                            self.ids.text(f[k]),
+                            self.ids.text(order[k])
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(first.unwrap_or_default())
     }
 
     /// Новый живой заём: у родителя — ещё один перезаём, у места — ещё один заём.
@@ -2538,6 +2637,20 @@ impl<'d, 'm> Body<'d, 'm> {
         };
         self.access(st, &var, Use::Take, &format!("объявление {}", name))?;
         self.put_held(st, name, Held::Empty);
+        // переменную непростого типа или ссылку, объявленную до if, switch или цикла, внутри
+        // него заново не объявляют: иначе её место объявления зависело бы от пути
+        let id = self.ids.name(name);
+        if self.ordered(ty) {
+            if let (Some(&was), Some(&inside)) = (st.site.get(id), self.constructs.last()) {
+                if was < inside {
+                    return self.fail(format!(
+                        "{} объявлена до ветвления или цикла и заново внутри него — при отмене в await порядок уничтожения зависел бы от пути",
+                        name
+                    ));
+                }
+            }
+        }
+        st.site.insert(id, self.next_site());
         Ok(())
     }
 
@@ -2981,9 +3094,19 @@ impl<'d, 'm> Body<'d, 'm> {
                 what
             )),
             (Some(rec), false) => {
-                let r = self.record(rec)?;
+                let mut r = self.record(rec)?;
                 for (from, s) in &ends {
                     self.fits_state(s, &r, &format!("в конце ветки {}", from))?;
+                }
+                let sites: Vec<(String, &PMap<u64>)> = ends
+                    .iter()
+                    .map(|(from, s)| (from.clone(), &s.site))
+                    .collect();
+                let fresh =
+                    self.settle_sites(&st.site, &sites, &self.live_after(&r), "в конце ветки")?;
+                r.site = st.site.clone();
+                for v in fresh {
+                    r.site.insert(v, self.next_site());
                 }
                 *st = r;
                 Ok(true)
@@ -3028,6 +3151,7 @@ impl<'d, 'm> Body<'d, 'm> {
         after: &Option<State>,
     ) -> R<bool> {
         self.if_cond(st, cond)?;
+        self.constructs.push(self.sites.get());
         // известен после if только вариант, известный в конце каждой дошедшей ветки
         let saved = self.killed.len();
         let mut known: Option<Vec<usize>> = None;
@@ -3042,6 +3166,7 @@ impl<'d, 'm> Body<'d, 'm> {
             }
             self.undo_kills(saved);
         }
+        self.constructs.pop();
         self.if_end(st, after, ends, known)
     }
 
@@ -3166,6 +3291,24 @@ impl<'d, 'm> Body<'d, 'm> {
                     }
                 };
                 self.fits_state(st, &after, &format!("на выходе из цикла {}", l))?;
+                // порядок объявления переменных тела, которые держат значение после цикла, один на
+                // всех выходах
+                let context = format!("на выходе из цикла {}", l);
+                let live = self.live_after(&after);
+                let head = self.loops[i].head.site.clone();
+                let mut ends: Vec<(String, &PMap<u64>)> = Vec::new();
+                let first: PMap<u64>;
+                if let Some(order) = &self.loops[i].exit {
+                    let mut m = PMap::default();
+                    for (k, v) in order.iter().enumerate() {
+                        m.insert(*v, k as u64);
+                    }
+                    first = m;
+                    ends.push(("первый выход".to_string(), &first));
+                }
+                ends.push(("через break".to_string(), &st.site));
+                let order = self.settle_sites(&head, &ends, &live, &context)?;
+                self.loops[i].exit = Some(order);
                 self.loops[i].after = Some(after);
                 return Ok(false);
             }
@@ -3218,6 +3361,7 @@ impl<'d, 'm> Body<'d, 'm> {
         if let Type::Ref { .. } = ty {
             // переменная-ссылка получает другой заём; прежний теряет держателя
             let loan = self.ref_rhs(st, value, &ty, &place.base)?;
+            self.declared_here(st, &place.base, &format!("запись в {}", text))?;
             self.bind(st, &place.base, &loan)?;
             self.kill_facts(place);
             return Ok(());
@@ -3262,6 +3406,9 @@ impl<'d, 'm> Body<'d, 'm> {
                         "в {} ещё есть непростое значение: сначала drop",
                         at
                     ));
+                }
+                if !place.deref && !self.d.is_copy(&ty) {
+                    self.declared_here(st, &place.base, &format!("запись в {}", text))?;
                 }
                 if !place.deref && self.modes.get(&place.base) != Some(&Mode::Mut) {
                     self.set(st, &place.base, &steps, Held::Full)?;
@@ -3329,6 +3476,7 @@ impl<'d, 'm> Body<'d, 'm> {
         after: &Option<State>,
     ) -> R<bool> {
         let labels = self.switch_labels(st, on, cases, otherwise)?;
+        self.constructs.push(self.sites.get());
         // известен после switch только вариант, известный в конце каждой дошедшей ветки
         let saved = self.killed.len();
         let mut known: Option<Vec<usize>> = None;
@@ -3364,6 +3512,7 @@ impl<'d, 'm> Body<'d, 'm> {
             }
             self.undo_kills(saved);
         }
+        self.constructs.pop();
         self.switch_end(st, on, after, ends, kept, known)
     }
 
@@ -3523,8 +3672,21 @@ impl<'d, 'm> Body<'d, 'm> {
         if self.labels.contains_key(label) {
             return self.fail(format!("цикл {} вложен в цикл с той же меткой", label));
         }
-        let h = self.record(head)?;
+        let mut h = self.record(head)?;
         self.fits_state(st, &h, &format!("на входе в цикл {}", label))?;
+        // в начале прохода объявлено то, что объявлено до цикла: тело не объявляет заново
+        // переменные непростого типа и ссылки, объявленные до него
+        h.site = st.site.clone();
+        let context = format!("на входе в цикл {}:", label);
+        for v in self.live_after(&h) {
+            if st.site.get(v).is_none() {
+                return self.fail(format!(
+                    "{} {} держит значение, а не объявлена",
+                    context,
+                    self.ids.text(v)
+                ));
+            }
+        }
         // варианты, которые тело может сделать неизвестными, неизвестны уже в начале прохода.
         // Варианты, известные при входе во внешний цикл, он уже проверил по своему телу, а оно
         // включает и это: тело обходят, только если с тех пор стал известен новый вариант
@@ -3546,6 +3708,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 label
             );
         }
+        self.constructs.push(self.sites.get());
         self.labels.insert(label.to_string(), self.loops.len());
         self.loops.push(LoopFrame {
             label: label.to_string(),
@@ -3553,6 +3716,7 @@ impl<'d, 'm> Body<'d, 'm> {
             after_text: after.clone(),
             after: None,
             facts: self.facts.len(),
+            exit: None,
         });
         Ok(h)
     }
@@ -3579,8 +3743,15 @@ impl<'d, 'm> Body<'d, 'm> {
             None => return self.fail("цикл потерян".to_string()),
         };
         self.labels.remove(&frame.label);
+        self.constructs.pop();
         match (frame.after, frame.after_text.is_some()) {
-            (Some(a), _) => {
+            (Some(mut a), _) => {
+                // после цикла объявлено то, что до него, и переменные тела, которые держат
+                // значение после цикла, — в порядке объявления
+                a.site = frame.head.site.clone();
+                for v in frame.exit.unwrap_or_default() {
+                    a.site.insert(v, self.next_site());
+                }
                 *st = a;
                 Ok(true)
             }
