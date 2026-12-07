@@ -6,6 +6,8 @@ struct Pair { a: Token, b: Token }
 
 struct Other { id: i64 }
 
+struct Duo { a: i64, b: i64 }
+
 enum Opt { No, Yes(Token) }
 
 enum Shape { Circle(f64), Rect(w: f64, h: f64), Dot }
@@ -55,6 +57,13 @@ func half_ok() {
 }
 
 ; осталась непростая часть — значение не отдано
+; Простую часть целого непростого значения не забывают: запись называет только p.b, а p целая
+; и непростая (находка независимого ревью шага 3, 7 декабря 2026)
+func forget_simple_part(c: bool) {
+  p: Duo = make Duo(a: const 1, b: const 2)
+  if c { } else { } [held: p.b]
+}
+
 func half_leak() {
   t1: Token = make Token(id: const 1)
   t2: Token = make Token(id: const 2)

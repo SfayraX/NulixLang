@@ -1138,6 +1138,11 @@ fn invalid_ir_stops_with_a_reason() {
         ("overwrite", vec![], "сначала drop"),
         ("leak", vec![], "не отдано и не уничтожено"),
         ("half_leak", vec![], "значение в p не отдано"),
+        (
+            "forget_simple_part",
+            vec![Value::Bool(true)],
+            "значение в p не отдано",
+        ),
         ("no_return", vec![], "конец тела достигнут"),
         ("bare_return", vec![], "return без значения"),
         ("no_case", vec![i64v(2)], "нет ветки"),
