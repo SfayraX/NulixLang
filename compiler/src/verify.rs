@@ -76,6 +76,11 @@ struct Decls<'m> {
     fields: HashMap<&'m str, HashMap<&'m str, usize>>,
     variants: HashMap<&'m str, HashMap<&'m str, usize>>,
     payload_fields: HashMap<&'m str, Vec<HashMap<&'m str, usize>>>,
+    /// Сколько полей каждой записи и значений каждого варианта непростые: столько частей держат
+    /// непростое у целого, расщеплённого на части. Считается один раз, а не при каждом
+    /// расщеплении.
+    owned_fields: HashMap<&'m str, usize>,
+    owned_payloads: HashMap<&'m str, Vec<usize>>,
 }
 
 /// Номер по имени; при повторе — первый.
@@ -142,6 +147,8 @@ impl<'m> Decls<'m> {
             fields: HashMap::new(),
             variants: HashMap::new(),
             payload_fields: HashMap::new(),
+            owned_fields: HashMap::new(),
+            owned_payloads: HashMap::new(),
         };
         for decl in &m.decls {
             match decl {
@@ -187,7 +194,59 @@ impl<'m> Decls<'m> {
             }
         }
         d.no_recursion()?;
+        let owned_fields = d
+            .structs
+            .iter()
+            .map(|(n, s)| (*n, s.fields.iter().filter(|f| !d.is_copy(&f.ty)).count()))
+            .collect();
+        let owned_payloads = d
+            .enums
+            .iter()
+            .map(|(n, e)| {
+                let counts = e.variants.iter().map(|v| match &v.payload {
+                    Payload::None => 0,
+                    Payload::One(t) => usize::from(!d.is_copy(t)),
+                    Payload::Fields(fs) => fs.iter().filter(|f| !d.is_copy(&f.ty)).count(),
+                });
+                (*n, counts.collect())
+            })
+            .collect();
+        d.owned_fields = owned_fields;
+        d.owned_payloads = owned_payloads;
         Ok(d)
+    }
+
+    /// Сколько частей у записи или кортежа и сколько из них непростые; `None` — частей нет.
+    fn parts_of(&self, t: &Type) -> Option<(usize, usize)> {
+        match t {
+            Type::Tuple(ts) => Some((ts.len(), ts.iter().filter(|t| !self.is_copy(t)).count())),
+            Type::Named(n) => {
+                let s = self.structs.get(n.as_str())?;
+                let owned = self.owned_fields.get(n.as_str()).copied().unwrap_or(0);
+                Some((s.fields.len(), owned))
+            }
+            _ => None,
+        }
+    }
+
+    /// То же для значений варианта `vi`.
+    fn payload_of(&self, t: &Type, vi: usize) -> Option<(usize, usize)> {
+        let Type::Named(n) = t else {
+            return None;
+        };
+        let v = self.enums.get(n.as_str())?.variants.get(vi)?;
+        let count = match &v.payload {
+            Payload::None => 0,
+            Payload::One(_) => 1,
+            Payload::Fields(fs) => fs.len(),
+        };
+        let owned = self
+            .owned_payloads
+            .get(n.as_str())
+            .and_then(|c| c.get(vi))
+            .copied()
+            .unwrap_or(0);
+        Some((count, owned))
     }
 
     fn field(&self, record: &str, name: &str) -> Option<usize> {
@@ -636,8 +695,82 @@ fn written(b: &Block, out: &mut Vec<Place>) {
 enum Held {
     Empty,
     Full,
-    Parts(Vec<Held>),
-    Variant(usize, Vec<Held>),
+    Parts(Parts),
+    Variant(usize, Parts),
+}
+
+/// Части значения. Хранятся только части, отличные от заполнения: целое расщепляется на части
+/// и собирается обратно за постоянное время, сколько бы частей ни было. Счётчики говорят,
+/// сколько частей целы и сколько держат непростое, — без обхода частей.
+#[derive(Debug, Clone)]
+struct Parts {
+    /// Сколько частей.
+    n: usize,
+    /// Части, которых нет в `odd`, целы (`true`) или пусты (`false`).
+    fill: bool,
+    /// Части, отличные от заполнения, по номеру.
+    odd: PMap<Held>,
+    /// Сколько частей целы.
+    full: usize,
+    /// Сколько частей держат непростое.
+    owned: usize,
+}
+
+impl Parts {
+    /// Части целого (`fill`) или пустого значения; `owned` — сколько частей целого непростые.
+    fn new(n: usize, fill: bool, owned: usize) -> Self {
+        Parts {
+            n,
+            fill,
+            odd: PMap::default(),
+            full: if fill { n } else { 0 },
+            owned: if fill { owned } else { 0 },
+        }
+    }
+
+    fn filler(&self) -> Held {
+        if self.fill {
+            Held::Full
+        } else {
+            Held::Empty
+        }
+    }
+
+    /// Что держит часть `k`; за пределами частей — ничего.
+    fn get(&self, k: usize) -> Held {
+        if k >= self.n {
+            return Held::Empty;
+        }
+        match self.odd.get(k) {
+            Some(h) => h.clone(),
+            None => self.filler(),
+        }
+    }
+
+    /// Часть `k` держит `h`; счётчики правит тот, кто знает типы.
+    fn put(&mut self, k: usize, h: Held) {
+        if h == self.filler() {
+            self.odd.remove(k);
+        } else {
+            self.odd.insert(k, h);
+        }
+    }
+}
+
+/// Части равны, если равна каждая часть.
+impl PartialEq for Parts {
+    fn eq(&self, other: &Self) -> bool {
+        self.n == other.n && (0..self.n).all(|k| self.get(k) == other.get(k))
+    }
+}
+
+/// Части, все целые, — это целое значение.
+fn normalize(h: &mut Held) {
+    if let Held::Parts(p) | Held::Variant(_, p) = h {
+        if p.n > 0 && p.full == p.n {
+            *h = Held::Full;
+        }
+    }
 }
 
 /// Живой заём (`spec/ir-borrows.md`, раздел 4). Имя — переменная, которая его получила.
@@ -793,15 +926,6 @@ impl Ids {
     }
 }
 
-/// Части, все целые, — это целое значение.
-fn normalize(h: &mut Held) {
-    if let Held::Parts(cs) | Held::Variant(_, cs) = h {
-        if !cs.is_empty() && cs.iter().all(|c| *c == Held::Full) {
-            *h = Held::Full;
-        }
-    }
-}
-
 /// Как обращаются к месту при живых заёмах: читают (и заимствуют для чтения), пишут (и
 /// заимствуют для изменения) или забирают — `move`, `drop`, объявление заново.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -823,21 +947,17 @@ enum Step {
 }
 
 fn get_in(h: &Held, steps: &[Step]) -> Held {
-    let mut cur = h;
+    let mut cur = h.clone();
     for s in steps {
-        let next = match (cur, s) {
+        cur = match (&cur, s) {
             (Held::Full, _) => return Held::Full,
             (Held::Empty, _) => return Held::Empty,
-            (Held::Parts(cs), Step::Field(k) | Step::Pos(k)) => cs.get(*k),
-            (Held::Variant(vi, cs), Step::Variant(vj, k)) if vi == vj => cs.get(*k),
-            _ => None,
-        };
-        cur = match next {
-            Some(c) => c,
-            None => return Held::Empty,
+            (Held::Parts(p), Step::Field(k) | Step::Pos(k)) if *k < p.n => p.get(*k),
+            (Held::Variant(vi, p), Step::Variant(vj, k)) if vi == vj && *k < p.n => p.get(*k),
+            _ => return Held::Empty,
         };
     }
-    cur.clone()
+    cur
 }
 
 /// Какие операции есть у какого скаляра (решения 19 и 20 ноября 2026).
@@ -1109,60 +1229,36 @@ impl<'d, 'm> Body<'d, 'm> {
         }
     }
 
-    /// Есть ли на пути целое значение непростого типа — от переменной до места.
-    fn whole_on_path(&self, h: &Held, ty: &Type, steps: &[Step]) -> bool {
-        let (mut node, mut t) = (h, ty);
-        for step in steps {
-            let (cs, k) = match (node, step) {
-                (Held::Full, _) => return !self.d.is_copy(t),
-                (Held::Parts(cs), Step::Field(k) | Step::Pos(k)) => (cs, *k),
-                (Held::Variant(vi, cs), Step::Variant(vj, k)) if vi == vj => (cs, *k),
-                _ => return false,
-            };
-            match (cs.get(k), self.d.child_type(t, step)) {
-                (Some(c), Some(next)) => {
-                    node = c;
-                    t = next;
-                }
-                _ => return false,
-            }
-        }
-        *node == Held::Full && !self.d.is_copy(t)
-    }
-
-    /// Есть ли в значении непростая часть — как `first_owned`, без строк. Тип записи и
-    /// варианта ищется один раз на узел, пустые части отсекаются сразу.
+    /// Есть ли в значении непростая часть — как `first_owned`, без строк и обхода: у частей
+    /// это счётчик.
     fn has_owned(&self, h: &Held, ty: &Type) -> bool {
         match h {
             Held::Empty => false,
             Held::Full => !self.d.is_copy(ty),
-            Held::Parts(cs) => match ty {
-                Type::Tuple(ts) => cs.iter().zip(ts).any(|(c, t)| self.has_owned(c, t)),
-                Type::Named(n) => self.d.structs.get(n.as_str()).is_some_and(|s| {
-                    !s.copy
-                        && cs
-                            .iter()
-                            .zip(&s.fields)
-                            .any(|(c, f)| self.has_owned(c, &f.ty))
-                }),
-                _ => false,
-            },
-            Held::Variant(vi, cs) => match ty {
-                Type::Named(n) => self.d.enums.get(n.as_str()).is_some_and(|e| {
-                    !e.copy
-                        && match e.variants.get(*vi).map(|v| &v.payload) {
-                            Some(Payload::One(t)) => {
-                                cs.first().is_some_and(|c| self.has_owned(c, t))
-                            }
-                            Some(Payload::Fields(fs)) => {
-                                cs.iter().zip(fs).any(|(c, f)| self.has_owned(c, &f.ty))
-                            }
-                            _ => false,
-                        }
-                }),
-                _ => false,
-            },
+            Held::Parts(p) | Held::Variant(_, p) => p.owned > 0,
         }
+    }
+
+    /// Счётчики частей сходятся с самими частями — сверка отладочной сборки.
+    fn parts_consistent(&self, h: &Held, ty: &Type) -> bool {
+        let (p, kids): (&Parts, Vec<(Type, String)>) = match h {
+            Held::Parts(p) => (p, self.d.child_types(ty)),
+            Held::Variant(vi, p) => (p, self.d.variant_types(ty, *vi)),
+            _ => return true,
+        };
+        let (mut full, mut owned) = (0, 0);
+        for (k, (t, _)) in kids.iter().enumerate().take(p.n) {
+            let c = p.get(k);
+            if !self.parts_consistent(&c, t) {
+                return false;
+            }
+            full += usize::from(c == Held::Full);
+            owned += usize::from(self.has_owned(&c, t));
+        }
+        p.n == kids.len()
+            && p.full == full
+            && p.owned == owned
+            && p.odd.entries().iter().all(|(_, c)| **c != p.filler())
     }
 
     fn ty_of(&self, name: &str) -> Type {
@@ -1233,23 +1329,37 @@ impl<'d, 'm> Body<'d, 'm> {
         st.held.get(self.ids.find(name)?)
     }
 
+    /// Первое место внутри, где держится непростое значение, — если оно есть: есть ли, говорит
+    /// счётчик, а место ищется обходом только для сообщения.
+    fn owned_in(&self, h: &Held, ty: &Type, at: &str) -> Option<String> {
+        let fast = self.has_owned(h, ty);
+        if !fast && !cfg!(debug_assertions) {
+            return None;
+        }
+        let first = self.first_owned(h, ty, at.to_string());
+        debug_assert_eq!(fast, first.is_some(), "непростое в {}", at);
+        first
+    }
+
     /// Первое место внутри, где держится непростое значение.
     fn first_owned(&self, h: &Held, ty: &Type, at: String) -> Option<String> {
-        let inner = |cs: &[Held], ts: Vec<(Type, String)>| {
-            cs.iter()
-                .zip(ts)
-                .find_map(|(c, (t, s))| self.first_owned(c, &t, format!("{}{}", at, s)))
+        let inner = |p: &Parts, ts: Vec<(Type, String)>| {
+            ts.into_iter()
+                .take(p.n)
+                .enumerate()
+                .find_map(|(k, (t, s))| self.first_owned(&p.get(k), &t, format!("{}{}", at, s)))
         };
         match h {
             Held::Empty => None,
             Held::Full if self.d.is_copy(ty) => None,
             Held::Full => Some(at),
-            Held::Parts(cs) => inner(cs, self.d.child_types(ty)),
-            Held::Variant(vi, cs) => inner(cs, self.d.variant_types(ty, *vi)),
+            Held::Parts(p) => inner(p, self.d.child_types(ty)),
+            Held::Variant(vi, p) => inner(p, self.d.variant_types(ty, *vi)),
         }
     }
 
-    /// Меняет то, что держит место по пути; целое или пустое расщепляется на части.
+    /// Меняет то, что держит место по пути; целое или пустое расщепляется на части. Счётчики
+    /// частей правятся по изменившейся части — без обхода остальных.
     fn set_at(&self, h: &mut Held, ty: &Type, steps: &[Step], new: Held) -> R<()> {
         let (first, rest) = match steps.split_first() {
             Some(x) => x,
@@ -1258,26 +1368,28 @@ impl<'d, 'm> Body<'d, 'm> {
                 return Ok(());
             }
         };
-        match *first {
+        let (p, k) = match *first {
             Step::Field(k) | Step::Pos(k) => {
-                let ts = self.d.child_types(ty);
+                let Some((n, owned)) = self.d.parts_of(ty) else {
+                    return self.fail("путь не подходит к значению".to_string());
+                };
                 if matches!(h, Held::Full | Held::Empty) {
-                    *h = Held::Parts(vec![h.clone(); ts.len()]);
+                    *h = Held::Parts(Parts::new(n, *h == Held::Full, owned));
                 }
-                match (h.borrow_parts(), ts.get(k)) {
-                    (Some(cs), Some((t, _))) if k < cs.len() => self.set_at(&mut cs[k], t, rest, new)?,
+                match h {
+                    Held::Parts(p) if k < p.n => (p, k),
                     _ => return self.fail("путь не подходит к значению".to_string()),
                 }
             }
             Step::Variant(vi, k) => {
-                let ts = self.d.variant_types(ty, vi);
+                let Some((n, owned)) = self.d.payload_of(ty, vi) else {
+                    return self.fail("в месте другой вариант".to_string());
+                };
                 if matches!(h, Held::Full | Held::Empty) {
-                    *h = Held::Variant(vi, vec![h.clone(); ts.len()]);
+                    *h = Held::Variant(vi, Parts::new(n, *h == Held::Full, owned));
                 }
-                match (&mut *h, ts.get(k)) {
-                    (Held::Variant(vj, cs), Some((t, _))) if *vj == vi && k < cs.len() => {
-                        self.set_at(&mut cs[k], t, rest, new)?
-                    }
+                match h {
+                    Held::Variant(vj, p) if *vj == vi && k < p.n => (p, k),
                     _ => return self.fail("в месте другой вариант".to_string()),
                 }
             }
@@ -1287,7 +1399,17 @@ impl<'d, 'm> Body<'d, 'm> {
                         .to_string(),
                 )
             }
-        }
+        };
+        let Some(t) = self.d.child_type(ty, first) else {
+            return self.fail("путь не подходит к значению".to_string());
+        };
+        let mut c = p.get(k);
+        let (was_full, was_owned) = (c == Held::Full, self.has_owned(&c, t));
+        self.set_at(&mut c, t, rest, new)?;
+        let (is_full, is_owned) = (c == Held::Full, self.has_owned(&c, t));
+        p.full = p.full + usize::from(is_full) - usize::from(was_full);
+        p.owned = p.owned + usize::from(is_owned) - usize::from(was_owned);
+        p.put(k, c);
         normalize(h);
         Ok(())
     }
@@ -1302,20 +1424,10 @@ impl<'d, 'm> Body<'d, 'm> {
             Some(h) => h,
             None => return self.fail("состояние переменной потеряно".to_string()),
         };
-        let before = st.owning.get(id).is_some();
-        // Меняются только узлы на пути: новое значение в конце пути, а выше — части, которые
-        // расщепились или снова стали целым. Целое непростого типа держит непростое, даже если
-        // все его части простые. Если раньше непростого не было, оно может появиться только на
-        // пути; иначе — пересмотр всего значения
-        let mut part = Some(&ty);
-        for step in steps {
-            part = part.and_then(|t| self.d.child_type(t, step));
-        }
-        let new_owned = part.is_some_and(|t| self.has_owned(&new, t));
         self.set_at(h, &ty, steps, new)?;
-        let after =
-            new_owned || self.whole_on_path(h, &ty, steps) || (before && self.has_owned(h, &ty));
-        debug_assert_eq!(after, self.has_owned(h, &ty), "непростое в {}", base);
+        debug_assert!(self.parts_consistent(h, &ty), "счётчики частей {}", base);
+        // непростое ли значение — по корню: у частей это счётчик
+        let after = self.has_owned(h, &ty);
         let empty = *h == Held::Empty;
         if after {
             st.owning.insert(id, ());
@@ -1399,15 +1511,18 @@ impl<'d, 'm> Body<'d, 'm> {
             )),
             Held::Parts(rs) => {
                 let ts = self.d.child_types(ty);
-                for (k, rk) in rs.iter().enumerate() {
+                for k in 0..rs.n {
+                    let rk = rs.get(k);
                     let sk = match s {
                         Held::Full => Held::Full,
                         Held::Empty => Held::Empty,
-                        Held::Parts(ss) => ss.get(k).cloned().unwrap_or(Held::Empty),
+                        Held::Parts(ss) => ss.get(k),
                         Held::Variant(..) => return Err(format!("{}: значение не того вида", at)),
                     };
                     match ts.get(k) {
-                        Some((t, suffix)) => self.fits(&sk, rk, t, &format!("{}{}", at, suffix))?,
+                        Some((t, suffix)) => {
+                            self.fits(&sk, &rk, t, &format!("{}{}", at, suffix))?
+                        }
                         None => return Err(format!("{}: значение не того вида", at)),
                     }
                 }
@@ -1416,6 +1531,47 @@ impl<'d, 'm> Body<'d, 'm> {
             Held::Variant(..) => {
                 Err("записанное состояние не называет значений вариантов".to_string())
             }
+        }
+    }
+
+    /// То же, что `fits`, без сообщений и по счётчикам частей: записанные части сверяются по
+    /// одной, а про остальные хватает счётчика. Время — по записанному, а не по ширине записи.
+    fn fits_ok(&self, s: &Held, r: &Held, ty: &Type) -> bool {
+        let rp = match r {
+            Held::Empty => return !self.has_owned(s, ty),
+            Held::Full => return *s == Held::Full,
+            Held::Parts(_) if *s == Held::Full && !self.d.is_copy(ty) => return false,
+            Held::Parts(rp) => rp,
+            Held::Variant(..) => return false,
+        };
+        // сколько частей в s целы и сколько держат непростое
+        let (full, owned) = match s {
+            Held::Full => (rp.n, 0),
+            Held::Empty => (0, 0),
+            Held::Parts(sp) => (sp.full, sp.owned),
+            Held::Variant(..) => return rp.n == 0,
+        };
+        let (mut named_full, mut named_owned) = (0, 0);
+        for (k, rk) in rp.odd.entries() {
+            let Some(t) = self.d.child_type(ty, &Step::Pos(k)) else {
+                return false;
+            };
+            let sk = match s {
+                Held::Parts(sp) => sp.get(k),
+                other => other.clone(),
+            };
+            if !self.fits_ok(&sk, rk, t) {
+                return false;
+            }
+            named_full += usize::from(sk == Held::Full);
+            named_owned += usize::from(self.has_owned(&sk, t));
+        }
+        if rp.fill {
+            // остальные записаны целыми — целы и здесь
+            full - named_full == rp.n - rp.odd.len()
+        } else {
+            // остальные не названы — непростого в них нет
+            owned == named_owned
         }
     }
 
@@ -1441,7 +1597,7 @@ impl<'d, 'm> Body<'d, 'm> {
         for (id, rh) in r.held.entries() {
             let sh = s.held.get(id).unwrap_or(&Held::Empty);
             let ty = self.ty_of(&self.ids.text(id));
-            if self.fits(sh, rh, &ty, "").is_err() {
+            if !self.fits_ok(sh, rh, &ty) {
                 return false;
             }
             if self.has_owned(sh, &ty) {
@@ -2365,13 +2521,14 @@ impl<'d, 'm> Body<'d, 'm> {
                 self.types.insert(name.to_string(), ty.clone());
             }
         }
-        if let Some(h) = self.held_of(st, name) {
-            if let Some(at) = self.first_owned(h, ty, name.to_string()) {
-                return self.fail(format!(
-                    "в {} ещё есть непростое значение: сначала drop",
-                    at
-                ));
-            }
+        if let Some(at) = self
+            .held_of(st, name)
+            .and_then(|h| self.owned_in(h, ty, name))
+        {
+            return self.fail(format!(
+                "в {} ещё есть непростое значение: сначала drop",
+                at
+            ));
         }
         // объявление заново уничтожает прежнее место: при живом заёме на нём нельзя (правило 2)
         let var = Place {
@@ -3100,7 +3257,7 @@ impl<'d, 'm> Body<'d, 'm> {
                     }
                 }
                 let old = self.held_at(st, place, &steps);
-                if let Some(at) = self.first_owned(&old, &ty, text.clone()) {
+                if let Some(at) = self.owned_in(&old, &ty, &text) {
                     return self.fail(format!(
                         "в {} ещё есть непростое значение: сначала drop",
                         at
@@ -3432,15 +3589,6 @@ impl<'d, 'm> Body<'d, 'm> {
                 label
             )),
             (None, false) => Ok(false),
-        }
-    }
-}
-
-impl Held {
-    fn borrow_parts(&mut self) -> Option<&mut Vec<Held>> {
-        match self {
-            Held::Parts(cs) => Some(cs),
-            _ => None,
         }
     }
 }

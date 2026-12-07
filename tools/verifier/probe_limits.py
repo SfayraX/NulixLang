@@ -14,8 +14,9 @@
 линейно с длиной функции. Добавлены пробы со ссылками и пробы мест, где проверщик рос
 квадратично: много одновременно живых заёмов, перезаёмы, широкие записанные состояния,
 вложенные ветки после многих имён или кончившихся заёмов, известные варианты после `switch`,
-широкая запись `[held: …]`, аргументы одного вызова. Последняя проба — широкая запись, поля
-которой уничтожаются по одному, — пока растёт квадратично.
+широкая запись `[held: …]`, аргументы одного вызова, запись из многих полей: поля уничтожают
+по одному, забирают и возвращают, одно поле забирают и возвращают много раз, в слияниях
+называют одну оставшуюся часть.
 
 Запуск из корня репозитория, нужен bash:
     python3 tools/verifier/probe_limits.py            # собирает пример и гонит все пробы
@@ -214,12 +215,39 @@ def gen_call_args(n):
     return "\n".join(s) + "\n"
 
 
+def big_record(n, field="Box"):
+    return ["ir 1", "", "struct Box { v: i64 }", "",
+            "struct Big { " + ", ".join(f"g{i}: {field}" for i in range(n)) + " }", ""]
+
+
 def gen_wide_drops(n):
-    s = ["ir 1", "", "struct Box { v: i64 }", "",
-         "struct Big { " + ", ".join(f"g{i}: Box" for i in range(n)) + " }", "",
-         "func f(x: Big take) {"]
+    s = big_record(n) + ["func f(x: Big take) {"]
     s += [f"  drop x.g{i}" for i in range(n)]
     s.append("}")
+    return "\n".join(s) + "\n"
+
+
+def gen_wide_refill(n):
+    s = big_record(n, "i64") + ["func f(x: Big take) {"]
+    s += [f"  t{i}: i64 = move x.g{i}" for i in range(n)]
+    s += [f"  x.g{i} = const 1" for i in range(n)]
+    s += ["  drop x", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_wide_cycles(n):
+    s = big_record(n) + ["func f(x: Big take) {"]
+    for i in range(n):
+        s += [f"  b{i}: Box = move x.g0", f"  x.g0 = move b{i}"]
+    s += ["  drop x", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_wide_merges(n):
+    s = big_record(n) + ["func f(x: Big take, c: bool) {"]
+    s += [f"  drop x.g{i}" for i in range(1, n)]
+    s += ["  if c { } else { } [held: x.g0]"] * n
+    s += ["  drop x", "}"]
     return "\n".join(s) + "\n"
 
 
@@ -245,7 +273,10 @@ PROBES = [
     ("варианты после switch", [10000, 40000], gen_known_variants),
     ("широкая запись held", [10000, 40000], gen_wide_held),
     ("аргументы одного вызова", [10000, 40000], gen_call_args),
-    ("широкая запись: drop полей", [2000, 4000, 8000], gen_wide_drops),
+    ("широкая запись: drop полей", [10000, 40000], gen_wide_drops),
+    ("широкая запись: забрать и вернуть", [10000, 40000], gen_wide_refill),
+    ("широкая запись: одно поле туда-обратно", [10000, 40000], gen_wide_cycles),
+    ("широкая запись: слияния с одной частью", [10000, 40000], gen_wide_merges),
 ]
 
 
