@@ -1109,6 +1109,27 @@ impl<'d, 'm> Body<'d, 'm> {
         }
     }
 
+    /// Есть ли на пути целое значение непростого типа — от переменной до места.
+    fn whole_on_path(&self, h: &Held, ty: &Type, steps: &[Step]) -> bool {
+        let (mut node, mut t) = (h, ty);
+        for step in steps {
+            let (cs, k) = match (node, step) {
+                (Held::Full, _) => return !self.d.is_copy(t),
+                (Held::Parts(cs), Step::Field(k) | Step::Pos(k)) => (cs, *k),
+                (Held::Variant(vi, cs), Step::Variant(vj, k)) if vi == vj => (cs, *k),
+                _ => return false,
+            };
+            match (cs.get(k), self.d.child_type(t, step)) {
+                (Some(c), Some(next)) => {
+                    node = c;
+                    t = next;
+                }
+                _ => return false,
+            }
+        }
+        *node == Held::Full && !self.d.is_copy(t)
+    }
+
     /// Есть ли в значении непростая часть — как `first_owned`, без строк. Тип записи и
     /// варианта ищется один раз на узел, пустые части отсекаются сразу.
     fn has_owned(&self, h: &Held, ty: &Type) -> bool {
@@ -1282,15 +1303,18 @@ impl<'d, 'm> Body<'d, 'm> {
             None => return self.fail("состояние переменной потеряно".to_string()),
         };
         let before = st.owning.get(id).is_some();
-        // новое непростое значение — переменная его держит; если раньше непростого не было, а
-        // новое простое или пустое, то и теперь нет; иначе — пересмотр всего значения
+        // Меняются только узлы на пути: новое значение в конце пути, а выше — части, которые
+        // расщепились или снова стали целым. Целое непростого типа держит непростое, даже если
+        // все его части простые. Если раньше непростого не было, оно может появиться только на
+        // пути; иначе — пересмотр всего значения
         let mut part = Some(&ty);
         for step in steps {
             part = part.and_then(|t| self.d.child_type(t, step));
         }
         let new_owned = part.is_some_and(|t| self.has_owned(&new, t));
         self.set_at(h, &ty, steps, new)?;
-        let after = new_owned || (before && self.has_owned(h, &ty));
+        let after =
+            new_owned || self.whole_on_path(h, &ty, steps) || (before && self.has_owned(h, &ty));
         debug_assert_eq!(after, self.has_owned(h, &ty), "непростое в {}", base);
         let empty = *h == Held::Empty;
         if after {

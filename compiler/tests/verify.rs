@@ -760,6 +760,10 @@ struct Cell { v: i64 }
 
 copy enum Opt { Some(i64), None }
 
+copy struct Duo { v: i64, w: i64 }
+
+copy enum Three { X, Y, Z }
+
 func bump_cell(c: Cell mut) {
   t0: i64 = copy c.v
   c.v = add.i64(copy t0, const 1)
@@ -1191,6 +1195,100 @@ func variant_after_mut_reborrow(o: Opt take) -> i64 {
   drop o
   return copy out
 }
+
+func refill_simple_part(p: Pair take) {
+  x: i64 = move p.b
+  p.b = const 1
+}
+
+func stale_copy_new_loan() -> i64 {
+  x: i64 = const 1
+  y: i64 = const 2
+  r: ref i64 = borrow x
+  r2: ref i64 = copy r
+  end r
+  r: ref i64 = borrow y
+  t0: i64 = copy *r2
+  end r
+  return copy t0
+}
+
+func moved_holder_redeclared() {
+  x: i64 = const 1
+  m: mut ref i64 = borrow mut x
+  m2: mut ref i64 = move m
+  local m2: mut ref i64
+  crash "конец"
+}
+
+func else_rewrites_variant(e: Opt take, k: Three) -> i64 {
+  switch e {
+    case Some {
+    }
+    case None {
+      return const 0
+    }
+  } [held: e]
+  switch k {
+    case X {
+    }
+    else {
+      e = make Opt.None
+    }
+  } [held: e]
+  t: i64 = copy e.Some.0
+  return copy t
+}
+
+func inner_continue_head() -> i64 {
+  x: i64 = const 1
+  i: i64 = const 0
+  loop L1 [held: i, x] {
+    c1: bool = lt.i64(copy i, const 1)
+    if c1 { } else {
+      break L1
+    } [held: i, x]
+    i = add.i64(copy i, const 1)
+    r: ref i64 = borrow x
+    loop L2 [held: i, x] [loans: r = x] {
+      t: i64 = copy *r
+      end r
+      continue L2
+    }
+  } [held: i, x]
+  return copy i
+}
+
+func whole_read_under_mut_part() -> i64 {
+  c: Duo = make Duo(v: const 1, w: const 2)
+  m: mut ref i64 = borrow mut c.v
+  t: Duo = copy c
+  *m = const 5
+  end m
+  return copy t.v
+}
+
+func merge_name_holds_other(c: bool) -> i64 {
+  x: i64 = const 1
+  y: i64 = const 2
+  r: ref i64 = borrow x
+  q: ref i64 = borrow y
+  r2: ref i64 = copy r
+  r = copy q
+  if c { } else { } [held: x, y] [loans: r = x, q = y]
+  t: i64 = copy *r
+  end r
+  end q
+  return copy t
+}
+
+func holder_redeclared_after_merge(c: bool) {
+  x: i64 = const 1
+  r: ref i64 = borrow x
+  if c { } else { } [held: x] [loans: r = x]
+  local r: ref i64
+  crash "конец"
+}
 "##;
 
 #[test]
@@ -1360,6 +1458,40 @@ fn every_borrow_spoil_is_rejected_with_its_message() {
             (
                 "variant_after_mut_reborrow",
                 "*m.Some.0: вариант в *m здесь неизвестен",
+            ),
+            // устройство проверщика с критерия 6.4: постоянное состояние, указатели заёмов,
+            // журнал известных вариантов, таблица меток (находки независимого ревью
+            // 7 декабря 2026)
+            // простую часть вернули: значение снова целое и непростое
+            ("refill_simple_part", "значение в p не отдано и не уничтожено"),
+            // копия кончившегося займа не держит новый заём с тем же именем
+            ("stale_copy_new_loan", "заём r кончился, r2 больше не годится"),
+            // move ссылки уносит держателя
+            (
+                "moved_holder_redeclared",
+                "в m2 ссылка живого займа m, и других держателей у него нет",
+            ),
+            // вариант, ставший неизвестным в else, неизвестен и после switch
+            (
+                "else_rewrites_variant",
+                "e.Some.0: вариант в e здесь неизвестен",
+            ),
+            // continue сверяется с заголовком своего цикла
+            (
+                "inner_continue_head",
+                "при переходе к следующему проходу цикла L2: записанное состояние называет заём r, а он не жив",
+            ),
+            // изменяемый заём части мешает читать целое
+            (
+                "whole_read_under_mut_part",
+                "copy c: место под живым изменяемым займом m",
+            ),
+            // после слияния заём держит переменная с его именем, а не другой заём
+            ("merge_name_holds_other", "в конце ветки then: заём r держит не r"),
+            // после слияния у займа один держатель
+            (
+                "holder_redeclared_after_merge",
+                "в r ссылка живого займа r, и других держателей у него нет",
             ),
         ],
     );
