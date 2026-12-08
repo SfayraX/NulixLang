@@ -18,6 +18,7 @@ pub mod lower;
 pub mod moves;
 pub mod parser;
 pub mod patterns;
+mod pmap;
 pub mod stack;
 pub mod token;
 pub mod verify;

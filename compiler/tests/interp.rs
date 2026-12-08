@@ -1138,6 +1138,11 @@ fn invalid_ir_stops_with_a_reason() {
         ("overwrite", vec![], "сначала drop"),
         ("leak", vec![], "не отдано и не уничтожено"),
         ("half_leak", vec![], "значение в p не отдано"),
+        (
+            "forget_simple_part",
+            vec![Value::Bool(true)],
+            "значение в p не отдано",
+        ),
         ("no_return", vec![], "конец тела достигнут"),
         ("bare_return", vec![], "return без значения"),
         ("no_case", vec![i64v(2)], "нет ветки"),
@@ -1447,6 +1452,37 @@ fn cancelling_at_an_await_destroys_the_state_in_order() {
         cancelled(&m, "outer", vec![pair(1, 2), pair(10, 20)], 3),
         Ok(i64v(19))
     );
+    // ссылка объявлена раньше значения: заём на x кончается раньше drop x (случай ревью)
+    assert_eq!(
+        cancelled(&m, "cancel_ref_declared_first", vec![], 1),
+        log(&[
+            "cancel_ref_declared_first: end r",
+            "cancel_ref_declared_first: drop x",
+        ])
+    );
+    // переменные, объявленные в ветках в одном порядке, отмена уничтожает одинаково на любом
+    // пути (поправка к решению 2, 7 декабря 2026)
+    for c in [true, false] {
+        assert_eq!(
+            cancelled(&m, "same_order", vec![Value::Bool(c)], 1),
+            log(&["same_order: drop y", "same_order: drop x"]),
+            "c = {}",
+            c
+        );
+    }
+    // простые части, записанные обратно после слияния, снова делают значения непростыми: p и q
+    // объявлены на обоих путях в одном порядке, и отмена уничтожает их одинаково
+    for c in [true, false] {
+        assert_eq!(
+            cancelled(&m, "refill_parts_after_merge", vec![Value::Bool(c)], 1),
+            log(&[
+                "refill_parts_after_merge: drop q",
+                "refill_parts_after_merge: drop p",
+            ]),
+            "c = {}",
+            c
+        );
+    }
     // параметр чтения функции не принадлежит
     assert_eq!(
         cancelled(&m, "await_read", vec![pair(1, 2)], 1),

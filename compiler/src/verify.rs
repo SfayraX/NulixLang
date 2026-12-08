@@ -12,7 +12,10 @@
 
 use crate::ir::*;
 use crate::ir_text;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::pmap::PMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 /// Почему IR отвергнут.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,8 +48,11 @@ fn verify_module(m: &Module) -> R<()> {
                 for p in &f.params {
                     b.types.insert(p.name.clone(), p.ty.clone());
                     b.modes.insert(p.name.clone(), p.mode);
+                    if b.ordered(&p.ty) {
+                        st.site.insert(b.ids.name(&p.name), b.next_site());
+                    }
                     if p.mode == Mode::Take {
-                        st.held.insert(p.name.clone(), Held::Full);
+                        b.fill(&mut st, &p.name);
                     }
                 }
                 b.body(st, &f.body)?;
@@ -74,6 +80,11 @@ struct Decls<'m> {
     fields: HashMap<&'m str, HashMap<&'m str, usize>>,
     variants: HashMap<&'m str, HashMap<&'m str, usize>>,
     payload_fields: HashMap<&'m str, Vec<HashMap<&'m str, usize>>>,
+    /// Сколько полей каждой записи и значений каждого варианта непростые: столько частей держат
+    /// непростое у целого, расщеплённого на части. Считается один раз, а не при каждом
+    /// расщеплении.
+    owned_fields: HashMap<&'m str, usize>,
+    owned_payloads: HashMap<&'m str, Vec<usize>>,
 }
 
 /// Номер по имени; при повторе — первый.
@@ -140,6 +151,8 @@ impl<'m> Decls<'m> {
             fields: HashMap::new(),
             variants: HashMap::new(),
             payload_fields: HashMap::new(),
+            owned_fields: HashMap::new(),
+            owned_payloads: HashMap::new(),
         };
         for decl in &m.decls {
             match decl {
@@ -185,7 +198,59 @@ impl<'m> Decls<'m> {
             }
         }
         d.no_recursion()?;
+        let owned_fields = d
+            .structs
+            .iter()
+            .map(|(n, s)| (*n, s.fields.iter().filter(|f| !d.is_copy(&f.ty)).count()))
+            .collect();
+        let owned_payloads = d
+            .enums
+            .iter()
+            .map(|(n, e)| {
+                let counts = e.variants.iter().map(|v| match &v.payload {
+                    Payload::None => 0,
+                    Payload::One(t) => usize::from(!d.is_copy(t)),
+                    Payload::Fields(fs) => fs.iter().filter(|f| !d.is_copy(&f.ty)).count(),
+                });
+                (*n, counts.collect())
+            })
+            .collect();
+        d.owned_fields = owned_fields;
+        d.owned_payloads = owned_payloads;
         Ok(d)
+    }
+
+    /// Сколько частей у записи или кортежа и сколько из них непростые; `None` — частей нет.
+    fn parts_of(&self, t: &Type) -> Option<(usize, usize)> {
+        match t {
+            Type::Tuple(ts) => Some((ts.len(), ts.iter().filter(|t| !self.is_copy(t)).count())),
+            Type::Named(n) => {
+                let s = self.structs.get(n.as_str())?;
+                let owned = self.owned_fields.get(n.as_str()).copied().unwrap_or(0);
+                Some((s.fields.len(), owned))
+            }
+            _ => None,
+        }
+    }
+
+    /// То же для значений варианта `vi`.
+    fn payload_of(&self, t: &Type, vi: usize) -> Option<(usize, usize)> {
+        let Type::Named(n) = t else {
+            return None;
+        };
+        let v = self.enums.get(n.as_str())?.variants.get(vi)?;
+        let count = match &v.payload {
+            Payload::None => 0,
+            Payload::One(_) => 1,
+            Payload::Fields(fs) => fs.len(),
+        };
+        let owned = self
+            .owned_payloads
+            .get(n.as_str())
+            .and_then(|c| c.get(vi))
+            .copied()
+            .unwrap_or(0);
+        Some((count, owned))
     }
 
     fn field(&self, record: &str, name: &str) -> Option<usize> {
@@ -452,6 +517,33 @@ impl<'m> Decls<'m> {
         }
     }
 
+    /// Тип части по шагу пути — без строк и копий: поле записи или элемент кортежа (`Field`,
+    /// `Pos`), значение варианта, элемент массива.
+    fn child_type<'t>(&self, t: &'t Type, step: &Step) -> Option<&'t Type>
+    where
+        'm: 't,
+    {
+        match (step, t) {
+            (Step::Field(k) | Step::Pos(k), Type::Tuple(ts)) => ts.get(*k),
+            (Step::Field(k) | Step::Pos(k), Type::Named(n)) => self
+                .structs
+                .get(n.as_str())
+                .copied()
+                .and_then(|s| s.fields.get(*k))
+                .map(|f| &f.ty),
+            (Step::Variant(vi, k), Type::Named(n)) => {
+                let e: &'m EnumDecl = self.enums.get(n.as_str()).copied()?;
+                match &e.variants.get(*vi)?.payload {
+                    Payload::None => None,
+                    Payload::One(t) => (*k == 0).then_some(t),
+                    Payload::Fields(fs) => fs.get(*k).map(|f| &f.ty),
+                }
+            }
+            (Step::Elem, Type::Array(t, _)) => Some(t),
+            _ => None,
+        }
+    }
+
     /// Части записи или кортежа: тип и то, как часть дописывается к месту.
     fn child_types(&self, t: &Type) -> Vec<(Type, String)> {
         match t {
@@ -520,6 +612,18 @@ fn index_vars(p: &Place) -> impl Iterator<Item = &str> {
         Seg::Elem(Index::Var(v)) => Some(v.as_str()),
         _ => None,
     })
+}
+
+/// Переменные, запись в которые может сделать вариант места неизвестным: его основание и
+/// переменные-номера элементов на пути к нему.
+fn fact_vars(p: &Place) -> Vec<String> {
+    let mut vars = vec![p.base.clone()];
+    for v in index_vars(p) {
+        if !vars.iter().any(|x| x == v) {
+            vars.push(v.to_string());
+        }
+    }
+    vars
 }
 
 /// Места, которые блок может переписать: записи, определения, оба места `swap` и места, отданные
@@ -595,20 +699,98 @@ fn written(b: &Block, out: &mut Vec<Place>) {
 enum Held {
     Empty,
     Full,
-    Parts(Vec<Held>),
-    Variant(usize, Vec<Held>),
+    Parts(Parts),
+    Variant(usize, Parts),
+}
+
+/// Части значения. Хранятся только части, отличные от заполнения: целое расщепляется на части
+/// и собирается обратно за постоянное время, сколько бы частей ни было. Счётчики говорят,
+/// сколько частей целы и сколько держат непростое, — без обхода частей.
+#[derive(Debug, Clone)]
+struct Parts {
+    /// Сколько частей.
+    n: usize,
+    /// Части, которых нет в `odd`, целы (`true`) или пусты (`false`).
+    fill: bool,
+    /// Части, отличные от заполнения, по номеру.
+    odd: PMap<Held>,
+    /// Сколько частей целы.
+    full: usize,
+    /// Сколько частей держат непростое.
+    owned: usize,
+}
+
+impl Parts {
+    /// Части целого (`fill`) или пустого значения; `owned` — сколько частей целого непростые.
+    fn new(n: usize, fill: bool, owned: usize) -> Self {
+        Parts {
+            n,
+            fill,
+            odd: PMap::default(),
+            full: if fill { n } else { 0 },
+            owned: if fill { owned } else { 0 },
+        }
+    }
+
+    fn filler(&self) -> Held {
+        if self.fill {
+            Held::Full
+        } else {
+            Held::Empty
+        }
+    }
+
+    /// Что держит часть `k`; за пределами частей — ничего.
+    fn get(&self, k: usize) -> Held {
+        if k >= self.n {
+            return Held::Empty;
+        }
+        match self.odd.get(k) {
+            Some(h) => h.clone(),
+            None => self.filler(),
+        }
+    }
+
+    /// Часть `k` держит `h`; счётчики правит тот, кто знает типы.
+    fn put(&mut self, k: usize, h: Held) {
+        if h == self.filler() {
+            self.odd.remove(k);
+        } else {
+            self.odd.insert(k, h);
+        }
+    }
+}
+
+/// Части равны, если равна каждая часть.
+impl PartialEq for Parts {
+    fn eq(&self, other: &Self) -> bool {
+        self.n == other.n && (0..self.n).all(|k| self.get(k) == other.get(k))
+    }
+}
+
+/// Части, все целые, — это целое значение.
+fn normalize(h: &mut Held) {
+    if let Held::Parts(p) | Held::Variant(_, p) = h {
+        if p.n > 0 && p.full == p.n {
+            *h = Held::Full;
+        }
+    }
 }
 
 /// Живой заём (`spec/ir-borrows.md`, раздел 4). Имя — переменная, которая его получила.
 /// Место — прямое (`x.f`) или через родителя (`*p.f`, где `p` — имя родительского займа);
 /// элемент массива заимствуется как весь массив, поэтому путь обрывается перед ним (правило 6).
-/// Держатели — переменные с его ссылкой.
 #[derive(Debug, Clone, PartialEq)]
 struct Live {
     name: String,
     place: Place,
     mutable: bool,
-    holders: BTreeSet<String>,
+    /// Номер начала: из нескольких заёмов сообщение называет начатый раньше.
+    seq: u64,
+    /// Сколько переменных держат его ссылку; кто они — в `St::refs`.
+    holders: usize,
+    /// Сколько живых перезаёмов идёт через него.
+    children: usize,
 }
 
 impl Live {
@@ -626,35 +808,135 @@ impl Live {
     }
 }
 
-/// Что держат переменные функции и какие заёмы живы.
+/// Заём, который держит или держала переменная-ссылка: номер имени займа и номер его начала.
+/// Если живого займа с этим именем и номером начала нет, заём кончился.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Hold {
+    loan: usize,
+    seq: u64,
+}
+
+/// Сколько живых заёмов стоит на месте и под ним — изменяемых и для чтения.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Count {
+    here_mut: usize,
+    here_read: usize,
+    under_mut: usize,
+    under_read: usize,
+}
+
+/// Что держат переменные функции и какие заёмы живы. Всё — постоянные деревья по номерам
+/// имён и путей (`pmap.rs`, `Ids`): ветка получает копию за одну ссылку, а слияние сверяет
+/// записанное, не обходя всего, что держится.
 #[derive(Debug, Clone, Default)]
 struct St {
     /// Только переменные, которыми функция владеет: локальные и забранные параметры, кроме
     /// ссылок — их ведут заёмы. Параметры чтения и `mut` всегда целы.
-    held: BTreeMap<String, Held>,
-    /// Живые заёмы в порядке начала: родитель раньше перезайма.
-    loans: Vec<Live>,
-    /// Держатели кончившихся займов — для сообщений: переменная и имя займа.
-    ended: BTreeMap<String, String>,
+    held: PMap<Held>,
+    /// Переменные из `held`, которые держат непростое значение.
+    owning: PMap<()>,
+    /// Живые заёмы по имени.
+    loans: PMap<Live>,
+    /// Переменные-ссылки: какой заём держат — или держали, пока он не кончился. Держатели
+    /// кончившихся займов нужны только для сообщений.
+    refs: PMap<Hold>,
+    /// Живые заёмы по местам: по номеру пути — от переменной или займа-родителя к месту.
+    places: PMap<Count>,
+    /// Где объявлена переменная на этом пути: номер места объявления — инструкции `local` или
+    /// определения, по порядку текста; у параметров — заголовок функции. При отмене в `await`
+    /// переменные уничтожаются в порядке, обратном объявлению (10.4), и правила ниже делают его
+    /// порядком этих мест на любом пути.
+    site: PMap<u64>,
+    /// Держатели ссылок на путях, которые пришли в последнее слияние, — только для сообщения
+    /// о копии ссылки, забытой при слиянии. Копируется одной ссылкой.
+    merged: Option<Rc<Vec<PMap<Hold>>>>,
+    /// Переменные, объявленные или привязанные к займу после этого слияния.
+    rebound: PMap<()>,
 }
 
-impl St {
-    fn loan(&self, name: &str) -> Option<&Live> {
-        self.loans.iter().find(|l| l.name == name)
-    }
-
-    /// Живой заём, который держит переменная.
-    fn holder(&self, var: &str) -> Option<&Live> {
-        self.loans.iter().find(|l| l.holders.contains(var))
-    }
+/// Номера имён функции и путей внутри переменных — ключи деревьев `St`. Номер дают при первой
+/// встрече и больше не меняют.
+#[derive(Default)]
+struct Ids {
+    names: RefCell<HashMap<String, usize>>,
+    texts: RefCell<Vec<String>>,
+    /// Начало пути: номер имени и `*` — через ссылку или в самой переменной.
+    roots: RefCell<HashMap<(usize, bool), usize>>,
+    /// Шаг пути: номер пути до него и поле или номер.
+    steps: RefCell<HashMap<(usize, Seg), usize>>,
+    paths: Cell<usize>,
 }
 
-/// Части, все целые, — это целое значение.
-fn normalize(h: &mut Held) {
-    if let Held::Parts(cs) | Held::Variant(_, cs) = h {
-        if !cs.is_empty() && cs.iter().all(|c| *c == Held::Full) {
-            *h = Held::Full;
+impl Ids {
+    fn name(&self, s: &str) -> usize {
+        let found = self.names.borrow().get(s).copied();
+        if let Some(id) = found {
+            return id;
         }
+        let mut texts = self.texts.borrow_mut();
+        let id = texts.len();
+        texts.push(s.to_string());
+        self.names.borrow_mut().insert(s.to_string(), id);
+        id
+    }
+
+    fn find(&self, s: &str) -> Option<usize> {
+        self.names.borrow().get(s).copied()
+    }
+
+    fn text(&self, id: usize) -> String {
+        self.texts.borrow().get(id).cloned().unwrap_or_default()
+    }
+
+    fn new_path(&self) -> usize {
+        let id = self.paths.get();
+        self.paths.set(id + 1);
+        id
+    }
+
+    fn root(&self, base: usize, deref: bool) -> usize {
+        let found = self.roots.borrow().get(&(base, deref)).copied();
+        match found {
+            Some(id) => id,
+            None => {
+                let id = self.new_path();
+                self.roots.borrow_mut().insert((base, deref), id);
+                id
+            }
+        }
+    }
+
+    fn find_root(&self, base: usize, deref: bool) -> Option<usize> {
+        self.roots.borrow().get(&(base, deref)).copied()
+    }
+
+    fn step(&self, path: usize, seg: &Seg) -> usize {
+        let key = (path, seg.clone());
+        let found = self.steps.borrow().get(&key).copied();
+        match found {
+            Some(id) => id,
+            None => {
+                let id = self.new_path();
+                self.steps.borrow_mut().insert(key, id);
+                id
+            }
+        }
+    }
+
+    fn find_step(&self, path: usize, seg: &Seg) -> Option<usize> {
+        self.steps.borrow().get(&(path, seg.clone())).copied()
+    }
+
+    /// Номера пути к месту и всех его начал — от переменной к самому месту.
+    fn path(&self, p: &Place) -> Vec<usize> {
+        let mut id = self.root(self.name(&p.base), p.deref);
+        let mut out = Vec::with_capacity(p.path.len() + 1);
+        out.push(id);
+        for seg in &p.path {
+            id = self.step(id, seg);
+            out.push(id);
+        }
+        out
     }
 }
 
@@ -679,21 +961,17 @@ enum Step {
 }
 
 fn get_in(h: &Held, steps: &[Step]) -> Held {
-    let mut cur = h;
+    let mut cur = h.clone();
     for s in steps {
-        let next = match (cur, s) {
+        cur = match (&cur, s) {
             (Held::Full, _) => return Held::Full,
             (Held::Empty, _) => return Held::Empty,
-            (Held::Parts(cs), Step::Field(k) | Step::Pos(k)) => cs.get(*k),
-            (Held::Variant(vi, cs), Step::Variant(vj, k)) if vi == vj => cs.get(*k),
-            _ => None,
-        };
-        cur = match next {
-            Some(c) => c,
-            None => return Held::Empty,
+            (Held::Parts(p), Step::Field(k) | Step::Pos(k)) if *k < p.n => p.get(*k),
+            (Held::Variant(vi, p), Step::Variant(vj, k)) if vi == vj && *k < p.n => p.get(*k),
+            _ => return Held::Empty,
         };
     }
-    cur.clone()
+    cur
 }
 
 /// Какие операции есть у какого скаляра (решения 19 и 20 ноября 2026).
@@ -730,6 +1008,13 @@ struct LoopFrame {
     /// Состояние после цикла: как записано и разобранное — при первом выходе.
     after_text: Option<State>,
     after: Option<St>,
+    /// Сколько было известных вариантов при входе в цикл.
+    facts: usize,
+    /// Переменные, объявленные в теле и держащие значение после цикла, — в порядке объявления
+    /// на пути первого выхода.
+    exit: Option<Vec<usize>>,
+    /// Держатели ссылок на путях выхода — для сообщений после цикла.
+    exits: Vec<PMap<Hold>>,
 }
 
 /// Известный вариант места: внутри ветки `case` и после `switch`, к слиянию которого дошла
@@ -740,6 +1025,26 @@ struct Fact {
     live: bool,
 }
 
+/// Места, уже отданные вызову заимствованием, по порядку — и по переменным: все и отданные
+/// для изменения.
+#[derive(Default)]
+struct Lent {
+    active: Vec<(Place, bool)>,
+    all: HashMap<String, Vec<usize>>,
+    writers: HashMap<String, Vec<usize>>,
+}
+
+impl Lent {
+    fn push(&mut self, p: &Place, for_mut: bool) {
+        let k = self.active.len();
+        self.all.entry(p.base.clone()).or_default().push(k);
+        if for_mut {
+            self.writers.entry(p.base.clone()).or_default().push(k);
+        }
+        self.active.push((p.clone(), for_mut));
+    }
+}
+
 struct Body<'d, 'm> {
     d: &'d Decls<'m>,
     what: String,
@@ -748,7 +1053,26 @@ struct Body<'d, 'm> {
     types: HashMap<String, Type>,
     modes: HashMap<String, Mode>,
     loops: Vec<LoopFrame>,
+    /// Номер цикла в `loops` по метке: метки вложенных циклов не повторяются.
+    labels: HashMap<String, usize>,
+    /// Известные варианты — стопкой: варианты блока уходят в его конце.
     facts: Vec<Fact>,
+    /// Номера известных вариантов по переменным: по основанию места и по переменным-номерам
+    /// элементов на пути — кого может сделать неизвестным запись в переменную.
+    facts_by_var: HashMap<String, Vec<usize>>,
+    /// Номера известных вариантов по месту, последний сверху.
+    facts_by_place: HashMap<Place, Vec<usize>>,
+    /// Какие известные варианты стали неизвестны, по порядку: ветка начинается с того, что было
+    /// до неё, — журнал отматывается, а не копируются флаги.
+    killed: Vec<usize>,
+    /// Номера имён и путей для `St`.
+    ids: Ids,
+    /// Номер начала следующего займа.
+    seq: Cell<u64>,
+    /// Номер следующего места объявления.
+    sites: Cell<u64>,
+    /// Номера мест объявления на входе в объемлющие `if`, `switch` и циклы — изнутри наружу.
+    constructs: Vec<u64>,
     /// Путь к текущей инструкции — для сообщений.
     path: Vec<String>,
 }
@@ -762,7 +1086,15 @@ impl<'d, 'm> Body<'d, 'm> {
             types: HashMap::new(),
             modes: HashMap::new(),
             loops: Vec::new(),
+            labels: HashMap::new(),
             facts: Vec::new(),
+            facts_by_var: HashMap::new(),
+            facts_by_place: HashMap::new(),
+            killed: Vec::new(),
+            ids: Ids::default(),
+            seq: Cell::new(0),
+            sites: Cell::new(0),
+            constructs: Vec::new(),
             path: Vec::new(),
         }
     }
@@ -794,28 +1126,273 @@ impl<'d, 'm> Body<'d, 'm> {
     /// `end r`: кончает заём, который держит `r`, вместе со всеми его держателями. Заём жив, а
     /// его перезаёмы уже кончились (правило 7).
     fn end(&self, st: &mut St, r: &str) -> R<()> {
-        let name = match st.holder(r) {
-            Some(l) => l.name.clone(),
+        let l = match self.holder(st, r) {
+            Some(l) => l.clone(),
             None => {
-                return match st.ended.get(r) {
+                return match self.ended(st, r) {
                     Some(name) => self.fail(format!("end {}: заём {} уже кончился", r, name)),
-                    None => self.fail(format!("end {}: {} не держит ссылки", r, r)),
+                    None => self.fail(format!(
+                        "end {}: {} не держит ссылки{}",
+                        r,
+                        r,
+                        self.forgotten(st, r)
+                    )),
                 }
             }
         };
-        if let Some(c) = st.loans.iter().find(|l| l.parent() == Some(name.as_str())) {
-            return self.fail(format!(
-                "end {}: жив перезаём {} — дочерний заём кончается раньше родителя",
-                r, c.name
-            ));
-        }
-        if let Some(k) = st.loans.iter().position(|l| l.name == name) {
-            let l = st.loans.remove(k);
-            for h in l.holders {
-                st.ended.insert(h, name.clone());
+        if l.children > 0 || cfg!(debug_assertions) {
+            let child = self
+                .loans_in_order(st)
+                .into_iter()
+                .find(|c| c.parent() == Some(l.name.as_str()));
+            debug_assert_eq!(l.children > 0, child.is_some(), "перезаёмы {}", l.name);
+            if let Some(c) = child {
+                return self.fail(format!(
+                    "end {}: жив перезаём {} — дочерний заём кончается раньше родителя",
+                    r, c.name
+                ));
             }
         }
+        self.drop_loan(st, &l);
         Ok(())
+    }
+
+    // ── состояние по номерам ──
+
+    fn loan<'s>(&self, st: &'s St, name: &str) -> Option<&'s Live> {
+        st.loans.get(self.ids.find(name)?)
+    }
+
+    /// Живой заём, который держит переменная.
+    fn holder<'s>(&self, st: &'s St, var: &str) -> Option<&'s Live> {
+        let h = st.refs.get(self.ids.find(var)?)?;
+        st.loans.get(h.loan).filter(|l| l.seq == h.seq)
+    }
+
+    /// Кончившийся заём, который держала переменная, — для сообщений.
+    fn ended(&self, st: &St, var: &str) -> Option<String> {
+        let h = st.refs.get(self.ids.find(var)?)?;
+        match st.loans.get(h.loan) {
+            Some(l) if l.seq == h.seq => None,
+            _ => Some(self.ids.text(h.loan)),
+        }
+    }
+
+    /// Живые заёмы в порядке начала. Заёмы записанного состояния начинаются в порядке записи,
+    /// поэтому после слияния перезаём может идти раньше родителя. Порядок выбирает только, какой
+    /// заём назвать в сообщении.
+    fn loans_in_order<'s>(&self, st: &'s St) -> Vec<&'s Live> {
+        let mut all: Vec<&Live> = st.loans.entries().into_iter().map(|(_, l)| l).collect();
+        all.sort_unstable_by_key(|l| l.seq);
+        all
+    }
+
+    fn next_seq(&self) -> u64 {
+        let seq = self.seq.get();
+        self.seq.set(seq + 1);
+        seq
+    }
+
+    fn next_site(&self) -> u64 {
+        let site = self.sites.get();
+        self.sites.set(site + 1);
+        site
+    }
+
+    /// Важен ли для отмены порядок объявления: переменная держит непростое значение или заём.
+    fn ordered(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Ref { .. }) || !self.d.is_copy(ty)
+    }
+
+    /// То же по номеру имени переменной.
+    fn ordered_id(&self, id: usize) -> bool {
+        let texts = self.ids.texts.borrow();
+        texts
+            .get(id)
+            .and_then(|name| self.types.get(name.as_str()))
+            .is_some_and(|t| self.ordered(t))
+    }
+
+    /// Непростое значение или ссылку пишут только в переменную, объявленную на этом пути:
+    /// иначе при отмене в `await` её уничтожали бы на одних путях и не уничтожали на других.
+    fn declared_here(&self, st: &St, base: &str, what: &str) -> R<()> {
+        match self.ids.find(base).and_then(|id| st.site.get(id)) {
+            Some(_) => Ok(()),
+            None => self.fail(format!(
+                "{}: {} на этом пути не объявлена — значение непростого типа или ссылку пишут только в объявленную переменную",
+                what, base
+            )),
+        }
+    }
+
+    /// Переменные, которые после слияния держат значение непростого типа — целиком или частью —
+    /// или заём. Частью — тоже: если простые части записать обратно, значение снова станет
+    /// целым и непростым, а записи простой части правило «пишут только в объявленную на пути
+    /// переменную» не касается.
+    fn live_after(&self, r: &St) -> Vec<usize> {
+        let mut live: Vec<usize> = r
+            .held
+            .entries()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|&id| self.ordered_id(id))
+            .collect();
+        live.extend(r.loans.entries().into_iter().map(|(id, _)| id));
+        live.sort_unstable();
+        live.dedup();
+        live
+    }
+
+    /// Порядок объявления в слиянии. Переменная, которая держит после него значение непростого
+    /// типа — целиком или частью — или заём, объявлена до ветвления — её место одно на всех
+    /// путях — или на каждом пути внутри ветвей, и тогда такие переменные объявлены на всех
+    /// путях в одном порядке. Итог — они в этом порядке: после слияния они получают новые места.
+    fn settle_sites(
+        &self,
+        before: &PMap<u64>,
+        ends: &[(&str, &PMap<u64>)],
+        live: &[usize],
+        context: &str,
+    ) -> R<Vec<usize>> {
+        let inside: Vec<usize> = live
+            .iter()
+            .copied()
+            .filter(|v| before.get(*v).is_none())
+            .collect();
+        let mut first: Option<Vec<usize>> = None;
+        for (from, sites) in ends {
+            let mut order: Vec<(u64, usize)> = Vec::with_capacity(inside.len());
+            for &v in &inside {
+                match sites.get(v) {
+                    Some(&s) => order.push((s, v)),
+                    None => {
+                        return self.fail(format!(
+                            "{} {}: {} держит значение после слияния, а на этом пути не объявлена",
+                            context,
+                            from,
+                            self.ids.text(v)
+                        ))
+                    }
+                }
+            }
+            order.sort_unstable();
+            let order: Vec<usize> = order.into_iter().map(|(_, v)| v).collect();
+            match &first {
+                None => first = Some(order),
+                Some(f) => {
+                    if let Some(k) = (0..order.len()).find(|&k| order[k] != f[k]) {
+                        return self.fail(format!(
+                            "{} {}: {} и {} объявлены не в том порядке, что на другом пути в слияние — при отмене в await порядок уничтожения зависел бы от пути",
+                            context,
+                            from,
+                            self.ids.text(f[k]),
+                            self.ids.text(order[k])
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(first.unwrap_or_default())
+    }
+
+    /// Новый живой заём: у родителя — ещё один перезаём, у места — ещё один заём.
+    fn add_loan(&self, st: &mut St, l: Live) {
+        if let Some(parent) = l.parent() {
+            if let Some(p) = st.loans.get_mut(self.ids.name(parent)) {
+                p.children += 1;
+            }
+        }
+        self.index_loan(st, &l, true);
+        st.loans.insert(self.ids.name(&l.name), l);
+    }
+
+    /// Заём кончился. Его держатели остаются в `refs`: так сообщение назовёт кончившийся заём.
+    fn drop_loan(&self, st: &mut St, l: &Live) {
+        if let Some(parent) = l.parent() {
+            if let Some(p) = st.loans.get_mut(self.ids.name(parent)) {
+                p.children -= 1;
+            }
+        }
+        self.index_loan(st, l, false);
+        st.loans.remove(self.ids.name(&l.name));
+    }
+
+    /// Заём на месте и под каждым началом места — в указателе мест.
+    fn index_loan(&self, st: &mut St, l: &Live, add: bool) {
+        let path = self.ids.path(&l.place);
+        let last = path.len() - 1;
+        for (k, id) in path.into_iter().enumerate() {
+            let mut c = st.places.get(id).copied().unwrap_or_default();
+            let n = match (k == last, l.mutable) {
+                (true, true) => &mut c.here_mut,
+                (true, false) => &mut c.here_read,
+                (false, true) => &mut c.under_mut,
+                (false, false) => &mut c.under_read,
+            };
+            if add {
+                *n += 1;
+            } else {
+                *n -= 1;
+            }
+            if c == Count::default() {
+                st.places.remove(id);
+            } else {
+                st.places.insert(id, c);
+            }
+        }
+    }
+
+    /// Переменная держит всё значение: объявление с значением или забранный параметр.
+    fn fill(&self, st: &mut St, name: &str) {
+        self.put_held(st, name, Held::Full);
+    }
+
+    /// Что держит переменная — целиком; множество держащих непростое идёт следом.
+    fn put_held(&self, st: &mut St, name: &str, h: Held) {
+        let ty = self.ty_of(name);
+        let id = self.ids.name(name);
+        if self.has_owned(&h, &ty) {
+            st.owning.insert(id, ());
+        } else {
+            st.owning.remove(id);
+        }
+        if h == Held::Empty {
+            st.held.remove(id);
+        } else {
+            st.held.insert(id, h);
+        }
+    }
+
+    /// Есть ли в значении непростая часть — как `first_owned`, без строк и обхода: у частей
+    /// это счётчик.
+    fn has_owned(&self, h: &Held, ty: &Type) -> bool {
+        match h {
+            Held::Empty => false,
+            Held::Full => !self.d.is_copy(ty),
+            Held::Parts(p) | Held::Variant(_, p) => p.owned > 0,
+        }
+    }
+
+    /// Счётчики частей сходятся с самими частями — сверка отладочной сборки.
+    fn parts_consistent(&self, h: &Held, ty: &Type) -> bool {
+        let (p, kids): (&Parts, Vec<(Type, String)>) = match h {
+            Held::Parts(p) => (p, self.d.child_types(ty)),
+            Held::Variant(vi, p) => (p, self.d.variant_types(ty, *vi)),
+            _ => return true,
+        };
+        let (mut full, mut owned) = (0, 0);
+        for (k, (t, _)) in kids.iter().enumerate().take(p.n) {
+            let c = p.get(k);
+            if !self.parts_consistent(&c, t) {
+                return false;
+            }
+            full += usize::from(c == Held::Full);
+            owned += usize::from(self.has_owned(&c, t));
+        }
+        p.n == kids.len()
+            && p.full == full
+            && p.owned == owned
+            && p.odd.entries().iter().all(|(_, c)| **c != p.filler())
     }
 
     fn ty_of(&self, name: &str) -> Type {
@@ -878,27 +1455,45 @@ impl<'d, 'm> Body<'d, 'm> {
     fn get(&self, st: &St, base: &str, steps: &[Step]) -> Held {
         match self.modes.get(base) {
             Some(Mode::Read) | Some(Mode::Mut) => Held::Full,
-            _ => get_in(st.held.get(base).unwrap_or(&Held::Empty), steps),
+            _ => get_in(self.held_of(st, base).unwrap_or(&Held::Empty), steps),
         }
+    }
+
+    fn held_of<'s>(&self, st: &'s St, name: &str) -> Option<&'s Held> {
+        st.held.get(self.ids.find(name)?)
+    }
+
+    /// Первое место внутри, где держится непростое значение, — если оно есть: есть ли, говорит
+    /// счётчик, а место ищется обходом только для сообщения.
+    fn owned_in(&self, h: &Held, ty: &Type, at: &str) -> Option<String> {
+        let fast = self.has_owned(h, ty);
+        if !fast && !cfg!(debug_assertions) {
+            return None;
+        }
+        let first = self.first_owned(h, ty, at.to_string());
+        debug_assert_eq!(fast, first.is_some(), "непростое в {}", at);
+        first
     }
 
     /// Первое место внутри, где держится непростое значение.
     fn first_owned(&self, h: &Held, ty: &Type, at: String) -> Option<String> {
-        let inner = |cs: &[Held], ts: Vec<(Type, String)>| {
-            cs.iter()
-                .zip(ts)
-                .find_map(|(c, (t, s))| self.first_owned(c, &t, format!("{}{}", at, s)))
+        let inner = |p: &Parts, ts: Vec<(Type, String)>| {
+            ts.into_iter()
+                .take(p.n)
+                .enumerate()
+                .find_map(|(k, (t, s))| self.first_owned(&p.get(k), &t, format!("{}{}", at, s)))
         };
         match h {
             Held::Empty => None,
             Held::Full if self.d.is_copy(ty) => None,
             Held::Full => Some(at),
-            Held::Parts(cs) => inner(cs, self.d.child_types(ty)),
-            Held::Variant(vi, cs) => inner(cs, self.d.variant_types(ty, *vi)),
+            Held::Parts(p) => inner(p, self.d.child_types(ty)),
+            Held::Variant(vi, p) => inner(p, self.d.variant_types(ty, *vi)),
         }
     }
 
-    /// Меняет то, что держит место по пути; целое или пустое расщепляется на части.
+    /// Меняет то, что держит место по пути; целое или пустое расщепляется на части. Счётчики
+    /// частей правятся по изменившейся части — без обхода остальных.
     fn set_at(&self, h: &mut Held, ty: &Type, steps: &[Step], new: Held) -> R<()> {
         let (first, rest) = match steps.split_first() {
             Some(x) => x,
@@ -907,26 +1502,28 @@ impl<'d, 'm> Body<'d, 'm> {
                 return Ok(());
             }
         };
-        match *first {
+        let (p, k) = match *first {
             Step::Field(k) | Step::Pos(k) => {
-                let ts = self.d.child_types(ty);
+                let Some((n, owned)) = self.d.parts_of(ty) else {
+                    return self.fail("путь не подходит к значению".to_string());
+                };
                 if matches!(h, Held::Full | Held::Empty) {
-                    *h = Held::Parts(vec![h.clone(); ts.len()]);
+                    *h = Held::Parts(Parts::new(n, *h == Held::Full, owned));
                 }
-                match (h.borrow_parts(), ts.get(k)) {
-                    (Some(cs), Some((t, _))) if k < cs.len() => self.set_at(&mut cs[k], t, rest, new)?,
+                match h {
+                    Held::Parts(p) if k < p.n => (p, k),
                     _ => return self.fail("путь не подходит к значению".to_string()),
                 }
             }
             Step::Variant(vi, k) => {
-                let ts = self.d.variant_types(ty, vi);
+                let Some((n, owned)) = self.d.payload_of(ty, vi) else {
+                    return self.fail("в месте другой вариант".to_string());
+                };
                 if matches!(h, Held::Full | Held::Empty) {
-                    *h = Held::Variant(vi, vec![h.clone(); ts.len()]);
+                    *h = Held::Variant(vi, Parts::new(n, *h == Held::Full, owned));
                 }
-                match (&mut *h, ts.get(k)) {
-                    (Held::Variant(vj, cs), Some((t, _))) if *vj == vi && k < cs.len() => {
-                        self.set_at(&mut cs[k], t, rest, new)?
-                    }
+                match h {
+                    Held::Variant(vj, p) if *vj == vi && k < p.n => (p, k),
                     _ => return self.fail("в месте другой вариант".to_string()),
                 }
             }
@@ -936,17 +1533,43 @@ impl<'d, 'm> Body<'d, 'm> {
                         .to_string(),
                 )
             }
-        }
+        };
+        let Some(t) = self.d.child_type(ty, first) else {
+            return self.fail("путь не подходит к значению".to_string());
+        };
+        let mut c = p.get(k);
+        let (was_full, was_owned) = (c == Held::Full, self.has_owned(&c, t));
+        self.set_at(&mut c, t, rest, new)?;
+        let (is_full, is_owned) = (c == Held::Full, self.has_owned(&c, t));
+        p.full = p.full + usize::from(is_full) - usize::from(was_full);
+        p.owned = p.owned + usize::from(is_owned) - usize::from(was_owned);
+        p.put(k, c);
         normalize(h);
         Ok(())
     }
 
     fn set(&self, st: &mut St, base: &str, steps: &[Step], new: Held) -> R<()> {
         let ty = self.ty_of(base);
-        let h = st.held.entry(base.to_string()).or_insert(Held::Empty);
+        let id = self.ids.name(base);
+        if st.held.get(id).is_none() {
+            st.held.insert(id, Held::Empty);
+        }
+        let h = match st.held.get_mut(id) {
+            Some(h) => h,
+            None => return self.fail("состояние переменной потеряно".to_string()),
+        };
         self.set_at(h, &ty, steps, new)?;
-        if *h == Held::Empty {
-            st.held.remove(base);
+        debug_assert!(self.parts_consistent(h, &ty), "счётчики частей {}", base);
+        // непростое ли значение — по корню: у частей это счётчик
+        let after = self.has_owned(h, &ty);
+        let empty = *h == Held::Empty;
+        if after {
+            st.owning.insert(id, ());
+        } else {
+            st.owning.remove(id);
+        }
+        if empty {
+            st.held.remove(id);
         }
         Ok(())
     }
@@ -965,12 +1588,33 @@ impl<'d, 'm> Body<'d, 'm> {
     }
 
     fn no_owned(&self, st: &St) -> R<()> {
-        for (name, h) in &st.held {
-            if let Some(at) = self.first_owned(h, &self.ty_of(name), name.clone()) {
+        if st.owning.len() > 0 || cfg!(debug_assertions) {
+            // по счётчику непростое значение есть; сообщение называет первое по имени
+            let mut first = None;
+            for (name, h) in self.held_by_name(st) {
+                if let Some(at) = self.first_owned(h, &self.ty_of(&name), name.clone()) {
+                    first = Some(at);
+                    break;
+                }
+            }
+            debug_assert_eq!(st.owning.len() > 0, first.is_some(), "непростые значения");
+            if let Some(at) = first {
                 return self.fail(format!("значение в {} не отдано и не уничтожено", at));
             }
         }
         Ok(())
+    }
+
+    /// Всё, что держат переменные, по порядку имён — для сообщений, как раньше.
+    fn held_by_name<'s>(&self, st: &'s St) -> Vec<(String, &'s Held)> {
+        let mut all: Vec<(String, &Held)> = st
+            .held
+            .entries()
+            .into_iter()
+            .map(|(id, h)| (self.ids.text(id), h))
+            .collect();
+        all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        all
     }
 
     /// Сходится ли то, что держит место здесь, с записанным: записанное держится, а сверх
@@ -993,17 +1637,26 @@ impl<'d, 'm> Body<'d, 'm> {
                 "записанное состояние называет {} целиком, а часть значения перемещена",
                 at
             )),
+            // простую часть целого непростого значения не забывают: иначе после слияния оно
+            // выглядело бы частично перемещённым и ушло бы без drop
+            Held::Parts(_) if *s == Held::Full && !self.d.is_copy(ty) => Err(format!(
+                "в {} целое непростое значение, а записанное состояние называет только его части: его называют целиком",
+                at
+            )),
             Held::Parts(rs) => {
                 let ts = self.d.child_types(ty);
-                for (k, rk) in rs.iter().enumerate() {
+                for k in 0..rs.n {
+                    let rk = rs.get(k);
                     let sk = match s {
                         Held::Full => Held::Full,
                         Held::Empty => Held::Empty,
-                        Held::Parts(ss) => ss.get(k).cloned().unwrap_or(Held::Empty),
+                        Held::Parts(ss) => ss.get(k),
                         Held::Variant(..) => return Err(format!("{}: значение не того вида", at)),
                     };
                     match ts.get(k) {
-                        Some((t, suffix)) => self.fits(&sk, rk, t, &format!("{}{}", at, suffix))?,
+                        Some((t, suffix)) => {
+                            self.fits(&sk, &rk, t, &format!("{}{}", at, suffix))?
+                        }
                         None => return Err(format!("{}: значение не того вида", at)),
                     }
                 }
@@ -1015,20 +1668,110 @@ impl<'d, 'm> Body<'d, 'm> {
         }
     }
 
+    /// То же, что `fits`, без сообщений и по счётчикам частей: записанные части сверяются по
+    /// одной, а про остальные хватает счётчика. Время — по записанному, а не по ширине записи.
+    fn fits_ok(&self, s: &Held, r: &Held, ty: &Type) -> bool {
+        let rp = match r {
+            Held::Empty => return !self.has_owned(s, ty),
+            Held::Full => return *s == Held::Full,
+            Held::Parts(_) if *s == Held::Full && !self.d.is_copy(ty) => return false,
+            Held::Parts(rp) => rp,
+            Held::Variant(..) => return false,
+        };
+        // сколько частей в s целы и сколько держат непростое
+        let (full, owned) = match s {
+            Held::Full => (rp.n, 0),
+            Held::Empty => (0, 0),
+            Held::Parts(sp) => (sp.full, sp.owned),
+            Held::Variant(..) => return rp.n == 0,
+        };
+        let (mut named_full, mut named_owned) = (0, 0);
+        for (k, rk) in rp.odd.entries() {
+            let Some(t) = self.d.child_type(ty, &Step::Pos(k)) else {
+                return false;
+            };
+            let sk = match s {
+                Held::Parts(sp) => sp.get(k),
+                other => other.clone(),
+            };
+            if !self.fits_ok(&sk, rk, t) {
+                return false;
+            }
+            named_full += usize::from(sk == Held::Full);
+            named_owned += usize::from(self.has_owned(&sk, t));
+        }
+        if rp.fill {
+            // остальные записаны целыми — целы и здесь
+            full - named_full == rp.n - rp.odd.len()
+        } else {
+            // остальные не названы — непростого в них нет
+            owned == named_owned
+        }
+    }
+
     /// Сверка своего состояния с записанным. Живые заёмы — имена, места, виды — совпадают
     /// точно (правило 10). После слияния заём держит переменная с его именем, поэтому здесь
     /// она его и держит; другие копии ссылки забываются, как простые значения.
+    #[inline(never)]
     fn fits_state(&self, s: &St, r: &St, context: &str) -> R<()> {
-        let names: BTreeSet<&String> = s.held.keys().chain(r.held.keys()).collect();
-        for name in names {
-            let sh = s.held.get(name).unwrap_or(&Held::Empty);
-            let rh = r.held.get(name).unwrap_or(&Held::Empty);
+        let fast = self.fits_quickly(s, r);
+        if !fast || cfg!(debug_assertions) {
+            let slow = self.fits_fully(s, r, context);
+            debug_assert_eq!(fast, slow.is_ok(), "сверка состояний: {:?}", slow);
+            slow?;
+        }
+        Ok(())
+    }
+
+    /// Сверка по записанному: каждое записанное место и каждый записанный заём сходятся, а
+    /// непростых значений и живых заёмов не больше, чем записано. Время — по записанному, а не
+    /// по всему, что держится.
+    fn fits_quickly(&self, s: &St, r: &St) -> bool {
+        let mut named = 0;
+        for (id, rh) in r.held.entries() {
+            let sh = s.held.get(id).unwrap_or(&Held::Empty);
+            let ty = self.ty_of(&self.ids.text(id));
+            if !self.fits_ok(sh, rh, &ty) {
+                return false;
+            }
+            if self.has_owned(sh, &ty) {
+                named += 1;
+            }
+        }
+        if named != s.owning.len() || s.loans.len() != r.loans.len() {
+            return false;
+        }
+        r.loans
+            .entries()
+            .into_iter()
+            .all(|(id, rl)| match s.loans.get(id) {
+                Some(sl) => {
+                    sl.mutable == rl.mutable
+                        && sl.place == rl.place
+                        && s.refs
+                            .get(id)
+                            .is_some_and(|h| h.loan == id && h.seq == sl.seq)
+                }
+                None => false,
+            })
+    }
+
+    /// Сверка целиком, по порядку имён и начала заёмов: её сообщение называет первое
+    /// расхождение.
+    fn fits_fully(&self, s: &St, r: &St, context: &str) -> R<()> {
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for (id, _) in s.held.entries().into_iter().chain(r.held.entries()) {
+            names.insert(self.ids.text(id));
+        }
+        for name in &names {
+            let sh = self.held_of(s, name).unwrap_or(&Held::Empty);
+            let rh = self.held_of(r, name).unwrap_or(&Held::Empty);
             if let Err(e) = self.fits(sh, rh, &self.ty_of(name), name) {
                 return self.fail(format!("{}: {}", context, e));
             }
         }
-        for rl in &r.loans {
-            let sl = match s.loan(&rl.name) {
+        for rl in self.loans_in_order(r) {
+            let sl = match self.loan(s, &rl.name) {
                 Some(l) => l,
                 None => {
                     return self.fail(format!(
@@ -1055,14 +1798,18 @@ impl<'d, 'm> Body<'d, 'm> {
                     ir_text::place(&rl.place)
                 ));
             }
-            if !sl.holders.contains(&rl.name) {
+            if self.holder(s, &rl.name).is_none_or(|h| h.seq != sl.seq) {
                 return self.fail(format!(
                     "{}: заём {} держит не {}, а после слияния его держит переменная с именем займа",
                     context, rl.name, rl.name
                 ));
             }
         }
-        if let Some(sl) = s.loans.iter().find(|l| r.loan(&l.name).is_none()) {
+        if let Some(sl) = self
+            .loans_in_order(s)
+            .into_iter()
+            .find(|l| self.loan(r, &l.name).is_none())
+        {
             return self.fail(format!(
                 "{}: заём {} жив, а записанное состояние его не называет",
                 context, sl.name
@@ -1079,6 +1826,10 @@ impl<'d, 'm> Body<'d, 'm> {
     fn record(&self, rec: &State) -> R<St> {
         let mut st = St::default();
         let mut listed: Vec<(&Place, Vec<Step>)> = Vec::new();
+        // номера путей названных мест и их начал: два места пересекаются, если одно — начало
+        // другого (элементов массива и ссылок здесь нет)
+        let mut named: HashSet<usize> = HashSet::new();
+        let mut starts: HashSet<usize> = HashSet::new();
         for p in &rec.held {
             let text = ir_text::place(p);
             if p.deref || matches!(self.types.get(&p.base), Some(Type::Ref { .. })) {
@@ -1129,13 +1880,26 @@ impl<'d, 'm> Body<'d, 'm> {
                     }
                 }
             }
-            if let Some((q, _)) = listed.iter().find(|(q, _)| overlaps(p, q)) {
-                return self.fail(format!(
-                    "в записанном состоянии места {} и {} повторяются или пересекаются",
-                    ir_text::place(q),
-                    text
-                ));
+            let path = self.ids.path(p);
+            let Some((&own, above)) = path.split_last() else {
+                return self.fail("путь места потерян".to_string());
+            };
+            let fast = above.iter().any(|id| named.contains(id))
+                || named.contains(&own)
+                || starts.contains(&own);
+            if fast || cfg!(debug_assertions) {
+                let first = listed.iter().find(|(q, _)| overlaps(p, q));
+                debug_assert_eq!(fast, first.is_some(), "пересечение в записи {}", text);
+                if let Some((q, _)) = first {
+                    return self.fail(format!(
+                        "в записанном состоянии места {} и {} повторяются или пересекаются",
+                        ir_text::place(q),
+                        text
+                    ));
+                }
             }
+            named.insert(own);
+            starts.extend(above.iter().copied());
             self.set(&mut st, &p.base, &steps, Held::Full)?;
             listed.push((p, steps));
         }
@@ -1152,7 +1916,7 @@ impl<'d, 'm> Body<'d, 'm> {
             }
         }
         for l in &rec.loans {
-            if st.loan(&l.name).is_some() {
+            if self.loan(&st, &l.name).is_some() {
                 return self.fail(format!("в записанном состоянии заём {} повторён", l.name));
             }
             if l.place.path.iter().any(|s| matches!(s, Seg::Elem(_))) {
@@ -1166,16 +1930,25 @@ impl<'d, 'm> Body<'d, 'm> {
                     ir_text::place(&whole)
                 ));
             }
-            st.loans.push(Live {
-                name: l.name.clone(),
-                place: l.place.clone(),
-                mutable: l.mutable,
-                holders: BTreeSet::from([l.name.clone()]),
-            });
+            // после слияния заём держит переменная с его именем
+            let id = self.ids.name(&l.name);
+            let seq = self.next_seq();
+            st.loans.insert(
+                id,
+                Live {
+                    name: l.name.clone(),
+                    place: l.place.clone(),
+                    mutable: l.mutable,
+                    seq,
+                    holders: 1,
+                    children: 0,
+                },
+            );
+            st.refs.insert(id, Hold { loan: id, seq });
         }
-        for l in &st.loans {
-            if let Some(p) = l.parent() {
-                if st.loan(p).is_none() {
+        for l in &rec.loans {
+            if let Some(p) = l.place.deref.then_some(l.place.base.as_str()) {
+                if self.loan(&st, p).is_none() {
                     return self.fail(format!(
                         "в записанном состоянии заём {}: место {} — через заём {}, а его в состоянии нет",
                         l.name,
@@ -1185,32 +1958,160 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
             }
         }
+        // перезаёмы у родителей и заёмы по местам
+        for l in &rec.loans {
+            if let Some(live) = self.loan(&st, &l.name).cloned() {
+                if let Some(parent) = live.parent() {
+                    if let Some(p) = st.loans.get_mut(self.ids.name(parent)) {
+                        p.children += 1;
+                    }
+                }
+                self.index_loan(&mut st, &live, true);
+            }
+        }
         Ok(st)
     }
 
     // ── известные варианты ──
 
-    fn flags(&self) -> Vec<bool> {
-        self.facts.iter().map(|f| f.live).collect()
+    /// Вариант места известен, начиная отсюда.
+    #[inline(never)]
+    fn push_fact(&mut self, place: Place, variant: usize) {
+        let k = self.facts.len();
+        for v in fact_vars(&place) {
+            self.facts_by_var.entry(v).or_default().push(k);
+        }
+        self.facts_by_place
+            .entry(place.clone())
+            .or_default()
+            .push(k);
+        self.facts.push(Fact {
+            place,
+            variant,
+            live: true,
+        });
     }
 
-    fn set_flags(&mut self, flags: &[bool]) {
-        for (f, live) in self.facts.iter_mut().zip(flags) {
-            f.live = *live;
+    /// Варианты, ставшие известными после `mark`, уходят: кончился их блок.
+    #[inline(never)]
+    fn truncate_facts(&mut self, mark: usize) {
+        while self.facts.len() > mark {
+            let Some(f) = self.facts.pop() else {
+                break;
+            };
+            let k = self.facts.len();
+            for v in fact_vars(&f.place) {
+                if let Some(list) = self.facts_by_var.get_mut(&v) {
+                    if list.last() == Some(&k) {
+                        list.pop();
+                    }
+                    if list.is_empty() {
+                        self.facts_by_var.remove(&v);
+                    }
+                }
+            }
+            if let Some(list) = self.facts_by_place.get_mut(&f.place) {
+                if list.last() == Some(&k) {
+                    list.pop();
+                }
+                if list.is_empty() {
+                    self.facts_by_place.remove(&f.place);
+                }
+            }
         }
+    }
+
+    /// Последний известный вариант места. Запись делает неизвестными сразу все варианты одного
+    /// места, поэтому известные лежат у места сверху: если верхний неизвестен, неизвестны все.
+    fn known_variant(&self, p: &Place) -> Option<usize> {
+        let fast = self
+            .facts_by_place
+            .get(p)
+            .and_then(|list| list.last())
+            .and_then(|&k| self.facts.get(k))
+            .filter(|f| f.live)
+            .map(|f| f.variant);
+        if cfg!(debug_assertions) {
+            let slow = self
+                .facts
+                .iter()
+                .rev()
+                .find(|f| f.live && f.place == *p)
+                .map(|f| f.variant);
+            debug_assert_eq!(fast, slow, "известный вариант {:?}", p);
+        }
+        fast
     }
 
     /// После записи в место или его отдачи вызову для изменения неизвестны варианты мест,
     /// которые оно может содержать, и мест, номера элементов в которых берутся из него. Если
-    /// переписана сама переменная, неизвестны и варианты мест через её ссылку.
+    /// переписана сама переменная, неизвестны и варианты мест через её ссылку. Такие места
+    /// начинаются с этой переменной или берут из неё номер — их и смотрит указатель.
+    #[inline(never)]
     fn kill_facts(&mut self, written: &Place) {
         let var = !written.deref && written.path.is_empty();
-        for f in &mut self.facts {
-            if may_contain(written, &f.place)
-                || index_vars(&f.place).any(|v| v == written.base)
-                || (var && f.place.deref && f.place.base == written.base)
-            {
-                f.live = false;
+        let hits = |f: &Fact| {
+            f.live
+                && (may_contain(written, &f.place)
+                    || index_vars(&f.place).any(|v| v == written.base)
+                    || (var && f.place.deref && f.place.base == written.base))
+        };
+        let mut dead: Vec<usize> = match self.facts_by_var.get(&written.base) {
+            Some(list) => list
+                .iter()
+                .copied()
+                .filter(|&k| self.facts.get(k).is_some_and(hits))
+                .collect(),
+            None => Vec::new(),
+        };
+        dead.sort_unstable();
+        dead.dedup();
+        if cfg!(debug_assertions) {
+            let slow: Vec<usize> = (0..self.facts.len())
+                .filter(|&k| hits(&self.facts[k]))
+                .collect();
+            debug_assert_eq!(
+                dead, slow,
+                "неизвестные варианты после записи в {:?}",
+                written
+            );
+        }
+        self.kill(&dead);
+    }
+
+    #[inline(never)]
+    fn kill(&mut self, dead: &[usize]) {
+        for &k in dead {
+            if let Some(f) = self.facts.get_mut(k) {
+                if f.live {
+                    f.live = false;
+                    self.killed.push(k);
+                }
+            }
+        }
+    }
+
+    /// Какие варианты, известные до отметки журнала, стали с неё неизвестны.
+    #[inline(never)]
+    fn killed_since(&self, mark: usize) -> Vec<usize> {
+        let n = self.facts.len();
+        self.killed[mark..]
+            .iter()
+            .copied()
+            .filter(|&k| k < n)
+            .collect()
+    }
+
+    /// Варианты, ставшие неизвестными после отметки журнала, снова известны: следующая ветка
+    /// начинается с того же, что и эта. Варианты, ставшие известными в ветке, уже ушли с её
+    /// блоком, так что номера меньше длины стопки — это варианты, известные до отметки.
+    #[inline(never)]
+    fn undo_kills(&mut self, mark: usize) {
+        while self.killed.len() > mark {
+            if let Some(k) = self.killed.pop() {
+                if let Some(f) = self.facts.get_mut(k) {
+                    f.live = true;
+                }
             }
         }
     }
@@ -1220,12 +2121,39 @@ impl<'d, 'm> Body<'d, 'm> {
     /// Живой заём, который держит переменная. Держатель кончившегося займа не используется
     /// (правило 4).
     fn holding<'s>(&self, st: &'s St, var: &str) -> R<&'s Live> {
-        if let Some(l) = st.holder(var) {
+        if let Some(l) = self.holder(st, var) {
             return Ok(l);
         }
-        match st.ended.get(var) {
+        match self.ended(st, var) {
             Some(name) => self.fail(format!("заём {} кончился, {} больше не годится", name, var)),
-            None => self.fail(format!("{} не держит ссылки", var)),
+            None => self.fail(format!(
+                "{} не держит ссылки{}",
+                var,
+                self.forgotten(st, var)
+            )),
+        }
+    }
+
+    /// Пояснение, если переменная держала копию ссылки на пути в последнее слияние и с тех пор
+    /// её не объявляли и не привязывали: после слияния заём держит переменная с его именем, а
+    /// копии забываются (решение 1).
+    fn forgotten(&self, st: &St, var: &str) -> String {
+        let Some(id) = self.ids.find(var) else {
+            return String::new();
+        };
+        if st.rebound.get(id).is_some() {
+            return String::new();
+        }
+        let held = st.merged.as_ref().and_then(|maps| {
+            maps.iter()
+                .find_map(|m| m.get(id).map(|h| self.ids.text(h.loan)))
+        });
+        match held {
+            Some(loan) if loan != var => format!(
+                ": копию ссылки займа {} забыли при слиянии — после слияния заём держит {}",
+                loan, loan
+            ),
+            _ => String::new(),
         }
     }
 
@@ -1234,6 +2162,7 @@ impl<'d, 'm> Body<'d, 'm> {
     /// живом перезайме через родителя обращаются, как к месту под займом. Мимо ссылок: место
     /// под заёмом для чтения только читают, а к месту под изменяемым заёмом обращаются только
     /// через его ссылку.
+    #[inline(never)]
     fn access(&self, st: &St, p: &Place, kind: Use, what: &str) -> R<()> {
         let (base, under): (&str, bool) = if p.deref {
             let l = self.holding(st, &p.base)?;
@@ -1253,34 +2182,74 @@ impl<'d, 'm> Body<'d, 'm> {
         } else {
             (&p.base, false)
         };
+        let fast = self.blocked(st, base, under, &p.path, kind);
+        if !fast && !cfg!(debug_assertions) {
+            return Ok(());
+        }
+        // мешает живой заём: сообщение называет начатый раньше, как и прежний перебор
         let at = Place {
             base: base.to_string(),
             deref: under,
             path: p.path.clone(),
         };
-        for l in &st.loans {
-            if !overlaps(&l.place, &at) {
-                continue;
-            }
-            let whose = if under {
-                "перезаём"
-            } else {
-                "заём"
-            };
-            if l.mutable {
-                return self.fail(format!(
-                    "{}: место под живым изменяемым займом {} — к нему обращаются только через его ссылку ({})",
-                    what, l.name, whose
-                ));
-            }
-            if kind != Use::Read {
-                return self.fail(format!(
-                    "{}: место под живым займом для чтения {} — его только читают ({})",
-                    what, l.name, whose
-                ));
-            }
+        let first = self
+            .loans_in_order(st)
+            .into_iter()
+            .find(|l| overlaps(&l.place, &at) && (l.mutable || kind != Use::Read));
+        debug_assert_eq!(fast, first.is_some(), "обращение к {:?}", at);
+        let Some(l) = first else {
+            return Ok(());
+        };
+        let whose = if under {
+            "перезаём"
+        } else {
+            "заём"
+        };
+        if l.mutable {
+            return self.fail(format!(
+                "{}: место под живым изменяемым займом {} — к нему обращаются только через его ссылку ({})",
+                what, l.name, whose
+            ));
         }
-        Ok(())
+        self.fail(format!(
+            "{}: место под живым займом для чтения {} — его только читают ({})",
+            what, l.name, whose
+        ))
+    }
+
+    /// Мешает ли обращению живой заём — по указателю мест. Заём пересекается с местом, если
+    /// стоит на одном из его начал или, когда в пути нет элемента массива, под ним: место займа
+    /// обрывается перед элементом массива (правило 6). Время — по длине пути, а не по числу
+    /// живых заёмов.
+    fn blocked(&self, st: &St, base: &str, deref: bool, path: &[Seg], kind: Use) -> bool {
+        let Some(mut node) = self
+            .ids
+            .find(base)
+            .and_then(|b| self.ids.find_root(b, deref))
+        else {
+            return false;
+        };
+        let (mut writers, mut all) = (0, 0);
+        let mut k = 0;
+        loop {
+            let c = st.places.get(node).copied().unwrap_or_default();
+            writers += c.here_mut;
+            all += c.here_mut + c.here_read;
+            if k == path.len() {
+                writers += c.under_mut;
+                all += c.under_mut + c.under_read;
+                break;
+            }
+            if matches!(path[k], Seg::Elem(_)) {
+                break;
+            }
+            match self.ids.find_step(node, &path[k]) {
+                Some(next) => node = next,
+                None => break,
+            }
+            k += 1;
+        }
+        writers > 0 || (kind != Use::Read && all > 0)
     }
 
     /// Место займа: прямое или через имя родительского займа; путь обрывается перед элементом
@@ -1333,7 +2302,7 @@ impl<'d, 'm> Body<'d, 'm> {
 
     /// Заём с именем `dest` на месте `p`; держателей пока нет.
     fn new_loan(&mut self, st: &mut St, dest: &str, p: &Place, mutable: bool) -> R<String> {
-        if st.loan(dest).is_some() {
+        if self.loan(st, dest).is_some() {
             return self.fail(format!(
                 "заём {} ещё жив: новый заём с тем же именем — после end {}",
                 dest, dest
@@ -1344,25 +2313,32 @@ impl<'d, 'm> Body<'d, 'm> {
             // через изменяемую ссылку вариант в месте могут переписать
             self.kill_facts(p);
         }
-        st.loans.push(Live {
-            name: dest.to_string(),
-            place,
-            mutable,
-            holders: BTreeSet::new(),
-        });
+        let seq = self.next_seq();
+        self.add_loan(
+            st,
+            Live {
+                name: dest.to_string(),
+                place,
+                mutable,
+                seq,
+                holders: 0,
+                children: 0,
+            },
+        );
         Ok(dest.to_string())
     }
 
     /// Переменная-ссылка перестаёт держать свой заём: её переписывают или объявляют заново.
     /// Последнего держателя живого займа так не теряют: заём кончает `end`.
     fn unhold(&self, st: &mut St, var: &str) -> R<()> {
-        st.ended.remove(var);
-        let l = match st.loans.iter_mut().find(|l| l.holders.contains(var)) {
-            Some(l) => l,
-            None => return Ok(()),
+        let live = self.holder(st, var).map(|l| self.ids.name(&l.name));
+        st.refs.remove(self.ids.name(var));
+        st.rebound.insert(self.ids.name(var), ());
+        let Some(l) = live.and_then(|id| st.loans.get_mut(id)) else {
+            return Ok(());
         };
-        l.holders.remove(var);
-        if l.holders.is_empty() {
+        l.holders -= 1;
+        if l.holders == 0 {
             let name = l.name.clone();
             return self.fail(format!(
                 "в {} ссылка живого займа {}, и других держателей у него нет: сначала end {}",
@@ -1374,12 +2350,15 @@ impl<'d, 'm> Body<'d, 'm> {
 
     /// Переменная-ссылка `var` держит заём `loan`.
     fn bind(&self, st: &mut St, var: &str, loan: &str) -> R<()> {
-        if st.holder(var).is_some_and(|l| l.name == loan) {
+        if self.holder(st, var).is_some_and(|l| l.name == loan) {
             return Ok(());
         }
         self.unhold(st, var)?;
-        if let Some(l) = st.loans.iter_mut().find(|l| l.name == loan) {
-            l.holders.insert(var.to_string());
+        let id = self.ids.name(loan);
+        if let Some(l) = st.loans.get_mut(id) {
+            l.holders += 1;
+            let seq = l.seq;
+            st.refs.insert(self.ids.name(var), Hold { loan: id, seq });
         }
         Ok(())
     }
@@ -1425,9 +2404,10 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
                 let name = self.holding(st, &h.base)?.name.clone();
                 if moved {
-                    if let Some(l) = st.loans.iter_mut().find(|l| l.name == name) {
-                        l.holders.remove(&h.base);
+                    if let Some(l) = st.loans.get_mut(self.ids.name(&name)) {
+                        l.holders -= 1;
                     }
+                    st.refs.remove(self.ids.name(&h.base));
                 }
                 Ok(name)
             }
@@ -1487,10 +2467,19 @@ impl<'d, 'm> Body<'d, 'm> {
     /// К `return` и к концу тела все заёмы кончились, кроме займа возвращаемой ссылки
     /// (правило 8).
     fn no_loans(&self, st: &St, kept: Option<&str>, at: &str) -> R<()> {
-        match st.loans.iter().find(|l| Some(l.name.as_str()) != kept) {
-            Some(l) => self.fail(format!("заём {} не кончен к {}", l.name, at)),
-            None => Ok(()),
+        let n = st.loans.len();
+        let fast = n == 0 || (n == 1 && kept.is_some_and(|k| self.loan(st, k).is_some()));
+        if !fast || cfg!(debug_assertions) {
+            let first = self
+                .loans_in_order(st)
+                .into_iter()
+                .find(|l| Some(l.name.as_str()) != kept);
+            debug_assert_eq!(fast, first.is_none(), "заёмы к {}", at);
+            if let Some(l) = first {
+                return self.fail(format!("заём {} не кончен к {}", l.name, at));
+            }
         }
+        Ok(())
     }
 
     /// `return` ссылки: держатель отдаёт заём, который стоит на параметре, названном в
@@ -1606,14 +2595,14 @@ impl<'d, 'm> Body<'d, 'm> {
                         deref: p.deref,
                         path: p.path[..i].to_vec(),
                     };
-                    match self.facts.iter().rev().find(|f| f.live && f.place == prefix) {
-                        Some(f) if f.variant == vi => {}
-                        Some(f) => {
+                    match self.known_variant(&prefix) {
+                        Some(known) if known == vi => {}
+                        Some(known) => {
                             return self.fail(format!(
                                 "{}: в {} вариант {}",
                                 text,
                                 ir_text::place(&prefix),
-                                e.variants[f.variant].name
+                                e.variants[known].name
                             ))
                         }
                         None => {
@@ -1694,13 +2683,14 @@ impl<'d, 'm> Body<'d, 'm> {
                 self.types.insert(name.to_string(), ty.clone());
             }
         }
-        if let Some(h) = st.held.get(name) {
-            if let Some(at) = self.first_owned(h, ty, name.to_string()) {
-                return self.fail(format!(
-                    "в {} ещё есть непростое значение: сначала drop",
-                    at
-                ));
-            }
+        if let Some(at) = self
+            .held_of(st, name)
+            .and_then(|h| self.owned_in(h, ty, name))
+        {
+            return self.fail(format!(
+                "в {} ещё есть непростое значение: сначала drop",
+                at
+            ));
         }
         // объявление заново уничтожает прежнее место: при живом заёме на нём нельзя (правило 2)
         let var = Place {
@@ -1709,7 +2699,26 @@ impl<'d, 'm> Body<'d, 'm> {
             path: Vec::new(),
         };
         self.access(st, &var, Use::Take, &format!("объявление {}", name))?;
-        st.held.remove(name);
+        self.put_held(st, name, Held::Empty);
+        // переменную непростого типа или ссылку, объявленную до if, switch или цикла, внутри
+        // него заново не объявляют: иначе её место объявления зависело бы от пути
+        let id = self.ids.name(name);
+        if self.ordered(ty) {
+            if let (Some(&was), Some(&inside)) = (st.site.get(id), self.constructs.last()) {
+                if was < inside {
+                    return self.fail(format!(
+                        "{} объявлена до ветвления или цикла и заново внутри него — при отмене в await порядок уничтожения зависел бы от пути",
+                        name
+                    ));
+                }
+            }
+        }
+        if self.ordered(ty) {
+            st.site.insert(id, self.next_site());
+        }
+        if let Type::Ref { .. } = ty {
+            st.rebound.insert(id, ());
+        }
         Ok(())
     }
 
@@ -1989,7 +2998,26 @@ impl<'d, 'm> Body<'d, 'm> {
     /// изменения или забираемое не пересекается ни с каким из них, место для чтения — с
     /// заимствованием для изменения. Номера элементов места читаются, поэтому и их переменные
     /// не отданы для изменения.
-    fn lent_check(&self, active: &[(Place, bool)], p: &Place, exclusive: bool) -> R<()> {
+    /// Место аргумента не пересекается с местами, уже отданными этому вызову (правило 6
+    /// шага 2). Пересечься могут только места одной переменной, а номер элемента — только с
+    /// переменной, отданной для изменения: их и смотрит указатель `lent`.
+    fn lent_check(&self, lent: &Lent, p: &Place, exclusive: bool) -> R<()> {
+        let same = if exclusive {
+            lent.all.get(&p.base)
+        } else {
+            lent.writers.get(&p.base)
+        };
+        let fast = same.is_some_and(|ks| ks.iter().any(|&k| overlaps(p, &lent.active[k].0)))
+            || index_vars(p).any(|v| lent.writers.contains_key(v));
+        if fast || cfg!(debug_assertions) {
+            let slow = self.lent_conflict(&lent.active, p, exclusive);
+            debug_assert_eq!(fast, slow.is_err(), "аргумент {:?}", p);
+            slow?;
+        }
+        Ok(())
+    }
+
+    fn lent_conflict(&self, active: &[(Place, bool)], p: &Place, exclusive: bool) -> R<()> {
         for (q, for_mut) in active {
             if (exclusive || *for_mut) && overlaps(p, q) {
                 return self.fail(format!(
@@ -2018,11 +3046,11 @@ impl<'d, 'm> Body<'d, 'm> {
                 args.len()
             ));
         }
-        let mut active: Vec<(Place, bool)> = Vec::new();
+        let mut lent = Lent::default();
         for (p, a) in f.params.iter().zip(args) {
             match (p.mode, a) {
                 (Mode::Read, Operand::Borrow(place)) => {
-                    self.lent_check(&active, place, false)?;
+                    self.lent_check(&lent, place, false)?;
                     let (steps, ty) = self.resolve(st, place)?;
                     self.same_type(&ty, &p.ty)?;
                     if self.held_at(st, place, &steps) != Held::Full {
@@ -2033,15 +3061,15 @@ impl<'d, 'm> Body<'d, 'm> {
                     }
                     let what = format!("borrow {}", ir_text::place(place));
                     self.access(st, place, Use::Read, &what)?;
-                    active.push((place.clone(), false));
+                    lent.push(place, false);
                 }
                 (Mode::Read | Mode::Take, Operand::Copy(place)) => {
-                    self.lent_check(&active, place, false)?;
+                    self.lent_check(&lent, place, false)?;
                     self.operand(st, a, &p.ty)?;
                 }
                 (Mode::Read | Mode::Take, Operand::Const(_)) => self.operand(st, a, &p.ty)?,
                 (Mode::Mut, Operand::BorrowMut(place)) => {
-                    self.lent_check(&active, place, true)?;
+                    self.lent_check(&lent, place, true)?;
                     let (steps, ty) = self.resolve(st, place)?;
                     self.same_type(&ty, &p.ty)?;
                     if !place.deref && self.modes.get(&place.base) == Some(&Mode::Read) {
@@ -2061,10 +3089,10 @@ impl<'d, 'm> Body<'d, 'm> {
                     self.access(st, place, Use::Write, &what)?;
                     // вызов может поменять вариант в месте
                     self.kill_facts(place);
-                    active.push((place.clone(), true));
+                    lent.push(place, true);
                 }
                 (Mode::Take, Operand::Move(place)) => {
-                    self.lent_check(&active, place, true)?;
+                    self.lent_check(&lent, place, true)?;
                     self.operand(st, a, &p.ty)?;
                 }
                 _ => {
@@ -2097,14 +3125,15 @@ impl<'d, 'm> Body<'d, 'm> {
                             .to_string(),
                     );
                 }
-                self.facts.truncate(mark);
+                self.truncate_facts(mark);
                 return Ok(false);
             }
         }
-        self.facts.truncate(mark);
+        self.truncate_facts(mark);
         Ok(true)
     }
 
+    #[inline(always)]
     fn nested(&mut self, label: String, st: &mut St, b: &Block) -> R<bool> {
         self.path.push(label);
         let r = self.block(st, b)?;
@@ -2114,6 +3143,7 @@ impl<'d, 'm> Body<'d, 'm> {
 
     /// Слияние после `if` и `switch`: состояние записано ровно тогда, когда конец достижим,
     /// и каждая дошедшая до конца ветка с ним сходится.
+    #[inline(never)]
     fn join(
         &self,
         st: &mut St,
@@ -2132,9 +3162,23 @@ impl<'d, 'm> Body<'d, 'm> {
                 what
             )),
             (Some(rec), false) => {
-                let r = self.record(rec)?;
+                let mut r = self.record(rec)?;
                 for (from, s) in &ends {
                     self.fits_state(s, &r, &format!("в конце ветки {}", from))?;
+                }
+                let sites: Vec<(&str, &PMap<u64>)> = ends
+                    .iter()
+                    .map(|(from, s)| (from.as_str(), &s.site))
+                    .collect();
+                let fresh =
+                    self.settle_sites(&st.site, &sites, &self.live_after(&r), "в конце ветки")?;
+                r.site = st.site.clone();
+                for v in fresh {
+                    r.site.insert(v, self.next_site());
+                }
+                // копии ссылок до слияния — только для сообщения о забытой копии
+                if ends.iter().any(|(_, s)| s.refs.len() > 0) {
+                    r.merged = Some(Rc::new(ends.iter().map(|(_, s)| s.refs.clone()).collect()));
                 }
                 *st = r;
                 Ok(true)
@@ -2142,16 +3186,92 @@ impl<'d, 'm> Body<'d, 'm> {
         }
     }
 
-    /// Известные варианты после ветки, дошедшей до конца: остаются известными, только если
-    /// известны в конце каждой такой ветки.
-    fn merge_flags(acc: &mut Option<Vec<bool>>, flags: Vec<bool>) {
-        match acc {
-            None => *acc = Some(flags),
-            Some(a) => a.iter_mut().zip(flags).for_each(|(x, y)| *x = *x && y),
+    /// Инструкция. Рекурсия по вложенности блоков идёт через `if`, `switch` и `loop`, и в их
+    /// кадрах — только состояние ветки: проверки до веток и слияние после них, как и прочие
+    /// инструкции, — в своих функциях. Так кадр на уровень вложенности не растёт.
+    fn stmt(&mut self, st: &mut St, s: &Stmt) -> R<bool> {
+        match s {
+            Stmt::If {
+                cond,
+                then,
+                otherwise,
+                after,
+            } => self.if_stmt(st, cond, then, otherwise, after),
+            Stmt::Switch {
+                on,
+                cases,
+                otherwise,
+                after,
+            } => self.switch(st, on, cases, otherwise.as_ref(), after),
+            Stmt::Loop {
+                label,
+                head,
+                body,
+                after,
+            } => self.lp(st, label, head, body, after),
+            _ => self.plain(st, s),
         }
     }
 
-    fn stmt(&mut self, st: &mut St, s: &Stmt) -> R<bool> {
+    #[inline(always)]
+    fn if_stmt(
+        &mut self,
+        st: &mut St,
+        cond: &Place,
+        then: &Block,
+        otherwise: &Block,
+        after: &Option<State>,
+    ) -> R<bool> {
+        self.if_cond(st, cond)?;
+        self.constructs.push(self.sites.get());
+        // известен после if только вариант, известный в конце каждой дошедшей ветки
+        let saved = self.killed.len();
+        let mut known: Option<Vec<usize>> = None;
+        let mut ends = Vec::new();
+        for (label, b) in [("then", then), ("else", otherwise)] {
+            let mut s = st.clone();
+            if self.nested(label.to_string(), &mut s, b)? {
+                ends.push((label.to_string(), s));
+                known
+                    .get_or_insert_with(Vec::new)
+                    .extend(self.killed_since(saved));
+            }
+            self.undo_kills(saved);
+        }
+        self.constructs.pop();
+        self.if_end(st, after, ends, known)
+    }
+
+    /// Условие `if`: переменная `bool` со значением, читать которую не мешает заём.
+    #[inline(never)]
+    fn if_cond(&mut self, st: &St, cond: &Place) -> R<()> {
+        let (steps, ty) = self.resolve(st, cond)?;
+        self.same_type(&ty, &Type::Scalar(Scalar::Bool))?;
+        if self.held_at(st, cond, &steps) != Held::Full {
+            return self.fail(format!("в условии {} нет значения", ir_text::place(cond)));
+        }
+        let what = format!("условие {}", ir_text::place(cond));
+        self.access(st, cond, Use::Read, &what)
+    }
+
+    /// Слияние после `if`.
+    #[inline(never)]
+    fn if_end(
+        &mut self,
+        st: &mut St,
+        after: &Option<State>,
+        ends: Vec<(String, St)>,
+        known: Option<Vec<usize>>,
+    ) -> R<bool> {
+        if let Some(dead) = known {
+            self.kill(&dead);
+        }
+        self.join(st, after, ends, "if")
+    }
+
+    /// Инструкции без вложенных блоков.
+    #[inline(never)]
+    fn plain(&mut self, st: &mut St, s: &Stmt) -> R<bool> {
         match s {
             Stmt::Local { name, ty } => {
                 self.declare(st, name, ty)?;
@@ -2173,7 +3293,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 } else {
                     self.rhs(st, value, ty)?;
                     self.declare(st, name, ty)?;
-                    st.held.insert(name.clone(), Held::Full);
+                    self.fill(st, name);
                 }
                 self.kill_facts(&Place {
                     base: name.clone(),
@@ -2225,48 +3345,11 @@ impl<'d, 'm> Body<'d, 'm> {
                 self.call(st, f, args)?;
                 return Ok(!never);
             }
-            Stmt::If {
-                cond,
-                then,
-                otherwise,
-                after,
-            } => {
-                let (steps, ty) = self.resolve(st, cond)?;
-                self.same_type(&ty, &Type::Scalar(Scalar::Bool))?;
-                if self.held_at(st, cond, &steps) != Held::Full {
-                    return self.fail(format!("в условии {} нет значения", ir_text::place(cond)));
-                }
-                let what = format!("условие {}", ir_text::place(cond));
-                self.access(st, cond, Use::Read, &what)?;
-                let saved = self.flags();
-                let mut known = None;
-                let mut ends = Vec::new();
-                for (label, b) in [("then", then), ("else", otherwise)] {
-                    self.set_flags(&saved);
-                    let mut s = st.clone();
-                    if self.nested(label.to_string(), &mut s, b)? {
-                        ends.push((label.to_string(), s));
-                        Self::merge_flags(&mut known, self.flags());
-                    }
-                }
-                self.set_flags(&known.unwrap_or(saved));
-                return self.join(st, after, ends, "if");
-            }
-            Stmt::Switch {
-                on,
-                cases,
-                otherwise,
-                after,
-            } => return self.switch(st, on, cases, otherwise.as_ref(), after),
-            Stmt::Loop {
-                label,
-                head,
-                body,
-                after,
-            } => return self.lp(st, label, head, body, after),
+            // вложенные блоки разбирает `stmt`
+            Stmt::If { .. } | Stmt::Switch { .. } | Stmt::Loop { .. } => return self.stmt(st, s),
             Stmt::Break(l) => {
-                let i = match self.loops.iter().rposition(|f| f.label == *l) {
-                    Some(i) => i,
+                let i = match self.labels.get(l) {
+                    Some(&i) => i,
                     None => return self.fail(format!("нет цикла {}", l)),
                 };
                 let after = match (&self.loops[i].after, &self.loops[i].after_text) {
@@ -2280,11 +3363,30 @@ impl<'d, 'm> Body<'d, 'm> {
                     }
                 };
                 self.fits_state(st, &after, &format!("на выходе из цикла {}", l))?;
+                // порядок объявления переменных тела, которые держат значение после цикла, один на
+                // всех выходах
+                let context = format!("на выходе из цикла {}", l);
+                let live = self.live_after(&after);
+                let head = self.loops[i].head.site.clone();
+                let mut ends: Vec<(&str, &PMap<u64>)> = Vec::new();
+                let first: PMap<u64>;
+                if let Some(order) = &self.loops[i].exit {
+                    let mut m = PMap::default();
+                    for (k, v) in order.iter().enumerate() {
+                        m.insert(*v, k as u64);
+                    }
+                    first = m;
+                    ends.push(("первый выход", &first));
+                }
+                ends.push(("через break", &st.site));
+                let order = self.settle_sites(&head, &ends, &live, &context)?;
+                self.loops[i].exit = Some(order);
+                self.loops[i].exits.push(st.refs.clone());
                 self.loops[i].after = Some(after);
                 return Ok(false);
             }
             Stmt::Continue(l) => {
-                let head = match self.loops.iter().rev().find(|f| f.label == *l) {
+                let head = match self.labels.get(l).and_then(|&i| self.loops.get(i)) {
                     Some(f) => f.head.clone(),
                     None => return self.fail(format!("нет цикла {}", l)),
                 };
@@ -2332,6 +3434,7 @@ impl<'d, 'm> Body<'d, 'm> {
         if let Type::Ref { .. } = ty {
             // переменная-ссылка получает другой заём; прежний теряет держателя
             let loan = self.ref_rhs(st, value, &ty, &place.base)?;
+            self.declared_here(st, &place.base, &format!("запись в {}", text))?;
             self.bind(st, &place.base, &loan)?;
             self.kill_facts(place);
             return Ok(());
@@ -2371,11 +3474,14 @@ impl<'d, 'm> Body<'d, 'm> {
                     }
                 }
                 let old = self.held_at(st, place, &steps);
-                if let Some(at) = self.first_owned(&old, &ty, text.clone()) {
+                if let Some(at) = self.owned_in(&old, &ty, &text) {
                     return self.fail(format!(
                         "в {} ещё есть непростое значение: сначала drop",
                         at
                     ));
+                }
+                if !place.deref && !self.d.is_copy(&ty) {
+                    self.declared_here(st, &place.base, &format!("запись в {}", text))?;
                 }
                 if !place.deref && self.modes.get(&place.base) != Some(&Mode::Mut) {
                     self.set(st, &place.base, &steps, Held::Full)?;
@@ -2431,6 +3537,9 @@ impl<'d, 'm> Body<'d, 'm> {
         Ok(())
     }
 
+    /// `switch`. Рекурсия идёт через `block`, поэтому здесь — только ветки, а проверка меток и
+    /// слияние — в своих функциях: кадр на уровень вложенности не растёт.
+    #[inline(always)]
     fn switch(
         &mut self,
         st: &mut St,
@@ -2439,6 +3548,81 @@ impl<'d, 'm> Body<'d, 'm> {
         otherwise: Option<&Block>,
         after: &Option<State>,
     ) -> R<bool> {
+        let labels = self.switch_labels(st, on, cases, otherwise)?;
+        self.constructs.push(self.sites.get());
+        // известен после switch только вариант, известный в конце каждой дошедшей ветки
+        let saved = self.killed.len();
+        let mut known: Option<Vec<usize>> = None;
+        let mut ends = Vec::new();
+        // у каждой дошедшей до слияния ветки — её вариант, если он известен и в её конце
+        let mut kept: Vec<Option<usize>> = Vec::new();
+        for (c, (label, vi)) in cases.iter().zip(labels) {
+            let mark = self.facts.len();
+            if let Some(vi) = vi {
+                self.push_fact(on.clone(), vi);
+            }
+            let mut s = st.clone();
+            let reach = self.nested(label.clone(), &mut s, &c.body)?;
+            let own = vi.filter(|_| self.facts.get(mark).is_some_and(|f| f.live));
+            self.truncate_facts(mark);
+            if reach {
+                ends.push((label, s));
+                kept.push(own);
+                known
+                    .get_or_insert_with(Vec::new)
+                    .extend(self.killed_since(saved));
+            }
+            self.undo_kills(saved);
+        }
+        if let Some(b) = otherwise {
+            let mut s = st.clone();
+            if self.nested("else".to_string(), &mut s, b)? {
+                ends.push(("else".to_string(), s));
+                kept.push(None);
+                known
+                    .get_or_insert_with(Vec::new)
+                    .extend(self.killed_since(saved));
+            }
+            self.undo_kills(saved);
+        }
+        self.constructs.pop();
+        self.switch_end(st, on, after, ends, kept, known)
+    }
+
+    /// Слияние после `switch`: что стало неизвестным в дошедших ветках, сверка с записанным и
+    /// вариант, известный после него.
+    #[inline(never)]
+    fn switch_end(
+        &mut self,
+        st: &mut St,
+        on: &Place,
+        after: &Option<State>,
+        ends: Vec<(String, St)>,
+        kept: Vec<Option<usize>>,
+        known: Option<Vec<usize>>,
+    ) -> R<bool> {
+        if let Some(dead) = known {
+            self.kill(&dead);
+        }
+        let reach = self.join(st, after, ends, "switch")?;
+        // до слияния дошла одна ветка `case V`, и место в ней не переписано: вариант известен
+        // и после switch, до конца блока
+        if let [Some(vi)] = kept.as_slice() {
+            self.push_fact(on.clone(), *vi);
+        }
+        Ok(reach)
+    }
+
+    /// Проверки `switch` до веток: место, тип, метки и полнота. Итог — имя каждой ветки для
+    /// сообщений и её вариант.
+    #[inline(never)]
+    fn switch_labels(
+        &mut self,
+        st: &St,
+        on: &Place,
+        cases: &[Case],
+        otherwise: Option<&Block>,
+    ) -> R<Vec<(String, Option<usize>)>> {
         let text = ir_text::place(on);
         let (steps, ty) = self.resolve(st, on)?;
         let held = self.held_at(st, on, &steps);
@@ -2522,54 +3706,12 @@ impl<'d, 'm> Body<'d, 'm> {
             }
             _ => {}
         }
-        let saved = self.flags();
-        let mut known = None;
-        let mut ends = Vec::new();
-        // у каждой дошедшей до слияния ветки — её вариант, если он известен и в её конце
-        let mut kept: Vec<Option<usize>> = Vec::new();
-        for (c, (label, vi)) in cases.iter().zip(labels) {
-            self.set_flags(&saved);
-            let mark = self.facts.len();
-            if let Some(vi) = vi {
-                self.facts.push(Fact {
-                    place: on.clone(),
-                    variant: vi,
-                    live: true,
-                });
-            }
-            let mut s = st.clone();
-            let reach = self.nested(label.clone(), &mut s, &c.body)?;
-            let own = vi.filter(|_| self.facts.get(mark).is_some_and(|f| f.live));
-            self.facts.truncate(mark);
-            if reach {
-                ends.push((label, s));
-                kept.push(own);
-                Self::merge_flags(&mut known, self.flags());
-            }
-        }
-        if let Some(b) = otherwise {
-            self.set_flags(&saved);
-            let mut s = st.clone();
-            if self.nested("else".to_string(), &mut s, b)? {
-                ends.push(("else".to_string(), s));
-                kept.push(None);
-                Self::merge_flags(&mut known, self.flags());
-            }
-        }
-        self.set_flags(&known.unwrap_or(saved));
-        let reach = self.join(st, after, ends, "switch")?;
-        // до слияния дошла одна ветка `case V`, и место в ней не переписано: вариант известен
-        // и после switch, до конца блока
-        if let [Some(vi)] = kept.as_slice() {
-            self.facts.push(Fact {
-                place: on.clone(),
-                variant: *vi,
-                live: true,
-            });
-        }
-        Ok(reach)
+        Ok(labels)
     }
 
+    /// Цикл. Рекурсия идёт через `block`, поэтому здесь — только состояние тела, а сверки до
+    /// и после него — в своих функциях: кадр на уровень вложенности не растёт.
+    #[inline(always)]
     fn lp(
         &mut self,
         st: &mut St,
@@ -2578,36 +3720,97 @@ impl<'d, 'm> Body<'d, 'm> {
         body: &Block,
         after: &Option<State>,
     ) -> R<bool> {
+        let mut sb = self.enter_loop(st, label, head, body, after)?;
+        let reach = self.nested(format!("loop {}", label), &mut sb, body)?;
+        self.leave_loop(st, label, sb, reach)
+    }
+
+    /// Вход в цикл: метка, записанный заголовок и то, что тело делает неизвестным. Итог —
+    /// состояние в начале прохода.
+    #[inline(never)]
+    fn enter_loop(
+        &mut self,
+        st: &St,
+        label: &str,
+        head: &State,
+        body: &Block,
+        after: &Option<State>,
+    ) -> R<St> {
         if !name_ok(label) {
             return self.fail(format!(
                 "метка цикла {:?}: имя нельзя записать текстом IR — оно пустое или с обратной кавычкой или управляющим символом",
                 label
             ));
         }
-        if self.loops.iter().any(|f| f.label == label) {
+        if self.labels.contains_key(label) {
             return self.fail(format!("цикл {} вложен в цикл с той же меткой", label));
         }
-        let h = self.record(head)?;
+        let mut h = self.record(head)?;
         self.fits_state(st, &h, &format!("на входе в цикл {}", label))?;
-        // варианты, которые тело может сделать неизвестными, неизвестны уже в начале прохода
-        let mut ws = Vec::new();
-        written(body, &mut ws);
-        for w in &ws {
-            self.kill_facts(w);
+        // в начале прохода объявлено то, что объявлено до цикла: тело не объявляет заново
+        // переменные непростого типа и ссылки, объявленные до него
+        h.site = st.site.clone();
+        if st.refs.len() > 0 {
+            h.merged = Some(Rc::new(vec![st.refs.clone()]));
         }
+        let context = format!("на входе в цикл {}:", label);
+        for v in self.live_after(&h) {
+            if st.site.get(v).is_none() {
+                return self.fail(format!(
+                    "{} {} держит значение, а не объявлена",
+                    context,
+                    self.ids.text(v)
+                ));
+            }
+        }
+        // варианты, которые тело может сделать неизвестными, неизвестны уже в начале прохода.
+        // Варианты, известные при входе во внешний цикл, он уже проверил по своему телу, а оно
+        // включает и это: тело обходят, только если с тех пор стал известен новый вариант
+        let from = self.loops.last().map_or(0, |f| f.facts);
+        let fresh = self
+            .facts
+            .get(from..)
+            .is_some_and(|fs| fs.iter().any(|f| f.live));
+        if fresh || cfg!(debug_assertions) {
+            let mut ws = Vec::new();
+            written(body, &mut ws);
+            let before = self.killed.len();
+            for w in &ws {
+                self.kill_facts(w);
+            }
+            debug_assert!(
+                fresh || self.killed.len() == before,
+                "цикл {}: тело делает неизвестным вариант, известный до внешнего цикла",
+                label
+            );
+        }
+        self.constructs.push(self.sites.get());
+        self.labels.insert(label.to_string(), self.loops.len());
         self.loops.push(LoopFrame {
             label: label.to_string(),
             head: h.clone(),
             after_text: after.clone(),
             after: None,
+            facts: self.facts.len(),
+            exit: None,
+            exits: Vec::new(),
         });
-        let name = format!("loop {}", label);
-        let mut sb = h.clone();
-        if self.nested(name.clone(), &mut sb, body)? {
-            self.path.push(name);
+        Ok(h)
+    }
+
+    /// Выход из цикла: конец тела сходится с заголовком, а после цикла — состояние первого
+    /// выхода.
+    #[inline(never)]
+    fn leave_loop(&mut self, st: &mut St, label: &str, sb: St, reach: bool) -> R<bool> {
+        if reach {
+            let head = match self.loops.last() {
+                Some(f) => f.head.clone(),
+                None => return self.fail("цикл потерян".to_string()),
+            };
+            self.path.push(format!("loop {}", label));
             self.fits_state(
                 &sb,
-                &h,
+                &head,
                 &format!("в конце тела цикла {} — перед следующим проходом", label),
             )?;
             self.path.pop();
@@ -2616,8 +3819,19 @@ impl<'d, 'm> Body<'d, 'm> {
             Some(f) => f,
             None => return self.fail("цикл потерян".to_string()),
         };
+        self.labels.remove(&frame.label);
+        self.constructs.pop();
         match (frame.after, frame.after_text.is_some()) {
-            (Some(a), _) => {
+            (Some(mut a), _) => {
+                // после цикла объявлено то, что до него, и переменные тела, которые держат
+                // значение после цикла, — в порядке объявления
+                a.site = frame.head.site.clone();
+                for v in frame.exit.unwrap_or_default() {
+                    a.site.insert(v, self.next_site());
+                }
+                if frame.exits.iter().any(|r| r.len() > 0) {
+                    a.merged = Some(Rc::new(frame.exits));
+                }
                 *st = a;
                 Ok(true)
             }
@@ -2626,15 +3840,6 @@ impl<'d, 'm> Body<'d, 'm> {
                 label
             )),
             (None, false) => Ok(false),
-        }
-    }
-}
-
-impl Held {
-    fn borrow_parts(&mut self) -> Option<&mut Vec<Held>> {
-        match self {
-            Held::Parts(cs) => Some(cs),
-            _ => None,
         }
     }
 }

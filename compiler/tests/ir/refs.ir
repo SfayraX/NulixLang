@@ -330,3 +330,104 @@ test "ожидание" {
   } [held: p]
   drop p
 }
+
+; Порядок уничтожения при отмене в await (поправка к решению 2, 7 декабря 2026). Переменные,
+; которые после слияния держат непростое значение, объявлены на всех путях в одном порядке:
+; отмена уничтожает их одинаково на любом пути.
+func same_order(c: bool) uses (suspend) {
+  if c {
+    x: Pair = make Pair(a: const 1, b: const 1)
+    y: Pair = make Pair(a: const 2, b: const 2)
+  } else {
+    x: Pair = make Pair(a: const 3, b: const 3)
+    y: Pair = make Pair(a: const 4, b: const 4)
+  } [held: x, y]
+  await call tick()
+  drop x
+  drop y
+}
+
+; объявлена до if и забрана на обоих путях; после слияния в неё снова пишут
+func refill_after_merge(c: bool) -> i64 {
+  x: Pair = make Pair(a: const 1, b: const 2)
+  if c {
+    drop x
+  } else {
+    drop x
+  } [held:]
+  x = make Pair(a: const 3, b: const 4)
+  t: i64 = copy x.a
+  drop x
+  return copy t
+}
+
+; Простые части забраны на обоих путях, а после слияния их пишут обратно: значения снова целые
+; и непростые. p и q объявлены на обоих путях в одном порядке, и отмена уничтожает их одинаково
+; на любом пути.
+func refill_parts_after_merge(c: bool) uses (suspend) {
+  if c {
+    p: Pair = make Pair(a: const 1, b: const 2)
+    q: Pair = make Pair(a: const 3, b: const 4)
+    x: i64 = move p.b
+    y: i64 = move q.b
+  } else {
+    p: Pair = make Pair(a: const 5, b: const 6)
+    q: Pair = make Pair(a: const 7, b: const 8)
+    x: i64 = move p.b
+    y: i64 = move q.b
+  } [held: p.a, q.a]
+  p.b = const 9
+  q.b = const 10
+  await call tick()
+  drop p
+  drop q
+}
+
+; простую переменную внутри ветки объявляют заново
+func simple_redeclared(c: bool) -> i64 {
+  t: i64 = const 1
+  if c {
+    t: i64 = const 2
+  } else { } [held: t]
+  return copy t
+}
+
+; переменная тела цикла держит значение после него
+func body_var_after_loop() -> i64 {
+  i: i64 = const 0
+  loop L [held: i] {
+    a: Pair = make Pair(a: copy i, b: const 6)
+    i = add.i64(copy i, const 1)
+    c: bool = lt.i64(copy i, const 3)
+    if c { } else {
+      break L
+    } [held: a, i]
+    drop a
+  } [held: a]
+  t: i64 = copy a.a
+  drop a
+  return copy t
+}
+
+; Объявить заново переменную, чей заём перенесён в другую и ещё жив с перезаёмом: прежний заём
+; держит m2, а m свободна (случай независимого ревью шага 3, ослабление V07).
+func redeclare_moved_parent(c: Cell take) {
+  m: mut ref Cell = borrow mut c
+  r: ref i64 = borrow *m.v
+  m2: mut ref Cell = move m
+  local m: mut ref Cell
+  end r
+  end m2
+  drop c
+}
+
+; Переменная-ссылка объявлена раньше значения, на котором её заём: при отмене x уничтожается
+; первой, а заём r на x кончается раньше drop x (случай ревью, ослабление I11).
+func cancel_ref_declared_first() uses (suspend) {
+  local r: ref Pair
+  x: Pair = make Pair(a: const 1, b: const 2)
+  r = borrow x
+  await call tick()
+  end r
+  drop x
+}

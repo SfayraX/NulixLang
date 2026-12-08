@@ -10,6 +10,14 @@
   * `switch` по перечислению с очень многими вариантами — рост времени;
   * `switch` по i64, прямой код без ветвлений, много функций — контроль: ожидается линейный рост.
 
+Критерий 6.4 опыта шага 3 (`spec/ir-borrows.md`, 7 декабря 2026) — время проверки растёт
+линейно с длиной функции. Добавлены пробы со ссылками и пробы мест, где проверщик рос
+квадратично: много одновременно живых заёмов, перезаёмы, широкие записанные состояния,
+вложенные ветки после многих имён или кончившихся заёмов, известные варианты после `switch`,
+широкая запись `[held: …]`, аргументы одного вызова, запись из многих полей: поля уничтожают
+по одному, забирают и возвращают, одно поле забирают и возвращают много раз, в слияниях
+называют одну оставшуюся часть.
+
 Запуск из корня репозитория, нужен bash:
     python3 tools/verifier/probe_limits.py            # собирает пример и гонит все пробы
     python3 tools/verifier/probe_limits.py --no-build # пример уже собран
@@ -79,6 +87,170 @@ def gen_many_funcs(k):
     return "\n".join(s) + "\n"
 
 
+# ── критерий 6.4 опыта шага 3 ──
+
+PAIR = ["ir 1", "", "struct Pair { a: i64, b: i64 }", "", "struct Cell { v: i64 }", ""]
+
+
+def gen_seq_loans(n):
+    s = PAIR + ["func f(p: Pair take) -> i64 {", "  s0: i64 = const 0"]
+    for i in range(1, n + 1):
+        s += [f"  r{i}: ref i64 = borrow p.a", f"  t{i}: i64 = copy *r{i}", f"  end r{i}",
+              f"  s{i}: i64 = add.i64(copy s{i-1}, copy t{i})"]
+    s += ["  drop p", f"  return copy s{n}", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_long_loan(n):
+    s = PAIR + ["func f(p: Pair take) -> i64 {", "  r: ref i64 = borrow p.a", "  s0: i64 = const 0"]
+    s += [f"  s{i}: i64 = add.i64(copy s{i-1}, copy *r)" for i in range(1, n + 1)]
+    s += ["  end r", "  drop p", f"  return copy s{n}", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_readers(n):
+    s = PAIR + ["func f(p: Pair take) -> i64 {"]
+    s += [f"  r{i}: ref i64 = borrow p.a" for i in range(1, n + 1)]
+    s.append(f"  t: i64 = copy *r{n}")
+    s += [f"  end r{i}" for i in range(1, n + 1)]
+    s += ["  drop p", "  return copy t", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_distinct_live(n):
+    s = PAIR + ["func f() -> i64 {"]
+    s += [f"  x{i}: i64 = const {i}" for i in range(1, n + 1)]
+    s += [f"  r{i}: ref i64 = borrow x{i}" for i in range(1, n + 1)]
+    s += [f"  end r{i}" for i in range(1, n + 1)]
+    s += ["  return const 0", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_holders(n):
+    s = PAIR + ["func f(p: Pair take) -> i64 {", "  r0: ref i64 = borrow p.a"]
+    s += [f"  r{i}: ref i64 = copy r{i-1}" for i in range(1, n + 1)]
+    s += [f"  t: i64 = copy *r{n}", "  end r0", "  drop p", "  return copy t", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_reborrow_chain(n):
+    s = PAIR + ["func f(c: Cell take) -> i64 {", "  m0: mut ref Cell = borrow mut c"]
+    s += [f"  m{i}: mut ref Cell = borrow mut *m{i-1}" for i in range(1, n + 1)]
+    s.append(f"  *m{n}.v = const 1")
+    s += [f"  end m{i}" for i in range(n, -1, -1)]
+    s += ["  t: i64 = copy c.v", "  drop c", "  return copy t", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_if_chain(n):
+    s = PAIR + ["func f(p: Pair take, c: bool) -> i64 {", "  r: ref i64 = borrow p.a"]
+    for _ in range(n):
+        s += ["  if c {", "    t: i64 = copy *r", "  } else { } [held: p] [loans: r = p.a]"]
+    s += ["  end r", "  drop p", "  return const 0", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_loan_loops(n):
+    s = PAIR + ["func f(p: Pair take) -> i64 {", "  r: ref i64 = borrow p.a"]
+    s += [f"  loop L{i} [held: p] [loans: r = p.a] {{" for i in range(n)]
+    s.append("  break L0")
+    s += ["  }"] * (n - 1)
+    s += ["  } [held: p] [loans: r = p.a]", "  end r", "  drop p", "  return const 0", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_wide_state(n):
+    s = PAIR + ["func f(p: Pair take, c: bool) -> i64 {"]
+    s += [f"  r{i}: ref i64 = borrow p.a" for i in range(1, n + 1)]
+    loans = ", ".join(f"r{i} = p.a" for i in range(1, n + 1))
+    s.append(f"  if c {{ }} else {{ }} [held: p] [loans: {loans}]")
+    s += [f"  end r{i}" for i in range(1, n + 1)]
+    s += ["  drop p", "  return const 0", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_ifs_after_ends(n):
+    s = PAIR + ["func f(p: Pair take, c: bool) -> i64 {"]
+    for i in range(1, n + 1):
+        s += [f"  r{i}: ref i64 = borrow p.a", f"  end r{i}"]
+    s += ["  if c {"] * n
+    s += ["  } else { } [held: p]"] * n
+    s += ["  drop p", "  return const 0", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_ifs_after_names(n):
+    s = ["ir 1", "", "func f(c: bool) -> i64 {"]
+    s += [f"  x{i}: i64 = const {i}" for i in range(1, n + 1)]
+    s += ["  if c {"] * n
+    s += ["  } else { } [held:]"] * n
+    s += ["  return const 0", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_known_variants(n):
+    s = ["ir 1", "", "enum E { A, B }", "", "func f(e: E) {"]
+    for i in range(n):
+        s += ["  switch e {", "  case A { }", "  case B { return }", "  } [held:]",
+              f"  x{i}: i64 = const 0"]
+    s.append("}")
+    return "\n".join(s) + "\n"
+
+
+def gen_wide_held(n):
+    s = ["ir 1", "", "struct Box { v: i64 }", "", "func f(c: bool) {"]
+    s += [f"  x{i}: Box = make Box(v: const 0)" for i in range(n)]
+    s.append("  if c { } else { } [held: " + ", ".join(f"x{i}" for i in range(n)) + "]")
+    s += [f"  drop x{i}" for i in range(n)]
+    s.append("}")
+    return "\n".join(s) + "\n"
+
+
+def gen_call_args(n):
+    s = ["ir 1", "", "func g(" + ", ".join(f"a{i}: i64" for i in range(n)) + ") { }", "",
+         "func f() {"]
+    s += [f"  x{i}: i64 = const 0" for i in range(n)]
+    s.append("  call g(" + ", ".join(f"borrow x{i}" for i in range(n)) + ")")
+    s.append("}")
+    return "\n".join(s) + "\n"
+
+
+def big_record(n, field="Box"):
+    return ["ir 1", "", "struct Box { v: i64 }", "",
+            "struct Big { " + ", ".join(f"g{i}: {field}" for i in range(n)) + " }", ""]
+
+
+def gen_wide_drops(n):
+    s = big_record(n) + ["func f(x: Big take) {"]
+    s += [f"  drop x.g{i}" for i in range(n)]
+    s.append("}")
+    return "\n".join(s) + "\n"
+
+
+def gen_wide_refill(n):
+    s = big_record(n, "i64") + ["func f(x: Big take) {"]
+    s += [f"  t{i}: i64 = move x.g{i}" for i in range(n)]
+    s += [f"  x.g{i} = const 1" for i in range(n)]
+    s += ["  drop x", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_wide_cycles(n):
+    s = big_record(n) + ["func f(x: Big take) {"]
+    for i in range(n):
+        s += [f"  b{i}: Box = move x.g0", f"  x.g0 = move b{i}"]
+    s += ["  drop x", "}"]
+    return "\n".join(s) + "\n"
+
+
+def gen_wide_merges(n):
+    s = big_record(n) + ["func f(x: Big take, c: bool) {"]
+    s += [f"  drop x.g{i}" for i in range(1, n)]
+    s += ["  if c { } else { } [held: x.g0]"] * n
+    s += ["  drop x", "}"]
+    return "\n".join(s) + "\n"
+
+
 PROBES = [
     ("вложенные if", [1000, 2000, 3000, 4000, 6000, 10000, 50000, 200000], gen_nested_if),
     ("вложенные циклы", [500, 2000], gen_nested_loop),
@@ -86,6 +258,25 @@ PROBES = [
     ("switch по i64", [5000, 20000, 60000], gen_int_switch),
     ("прямой код", [100000, 400000], gen_straight),
     ("много функций", [20000, 60000], gen_many_funcs),
+    # критерий 6.4 опыта шага 3: размер ×4 — время ×4, если рост линеен
+    ("заёмы подряд", [10000, 40000], gen_seq_loans),
+    ("один долгий заём", [10000, 40000], gen_long_loan),
+    ("читатели одного места", [10000, 40000], gen_readers),
+    ("живые заёмы разных мест", [10000, 40000], gen_distinct_live),
+    ("держатели одного займа", [10000, 40000], gen_holders),
+    ("цепочка перезаёмов", [10000, 40000], gen_reborrow_chain),
+    ("заём через if подряд", [10000, 40000], gen_if_chain),
+    ("заём через вложенные циклы", [2000, 8000], gen_loan_loops),
+    ("широкое состояние заёмов", [10000, 40000], gen_wide_state),
+    ("вложенные if после end", [10000, 40000], gen_ifs_after_ends),
+    ("вложенные if после имён", [10000, 40000], gen_ifs_after_names),
+    ("варианты после switch", [10000, 40000], gen_known_variants),
+    ("широкая запись held", [10000, 40000], gen_wide_held),
+    ("аргументы одного вызова", [10000, 40000], gen_call_args),
+    ("широкая запись: drop полей", [10000, 40000], gen_wide_drops),
+    ("широкая запись: забрать и вернуть", [10000, 40000], gen_wide_refill),
+    ("широкая запись: одно поле туда-обратно", [10000, 40000], gen_wide_cycles),
+    ("широкая запись: слияния с одной частью", [10000, 40000], gen_wide_merges),
 ]
 
 
