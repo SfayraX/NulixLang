@@ -1313,6 +1313,24 @@ func order_differs_after_merge(c: bool) {
   drop y
 }
 
+func parts_order_differs_after_merge(c: bool) {
+  if c {
+    p: Pair = make Pair(a: const 1, b: const 2)
+    q: Pair = make Pair(a: const 3, b: const 4)
+    x: i64 = move p.b
+    y: i64 = move q.b
+  } else {
+    q: Pair = make Pair(a: const 3, b: const 4)
+    p: Pair = make Pair(a: const 1, b: const 2)
+    x: i64 = move p.b
+    y: i64 = move q.b
+  } [held: p.a, q.a]
+  p.b = const 5
+  q.b = const 6
+  drop p
+  drop q
+}
+
 func write_undeclared(c: bool) {
   if c {
     x: Pair = make Pair(a: const 1, b: const 1)
@@ -1770,6 +1788,12 @@ fn every_borrow_spoil_is_rejected_with_its_message() {
             (
                 "order_differs_after_merge",
                 "в конце ветки else: x и y объявлены не в том порядке, что на другом пути в слияние",
+            ),
+            // у p и q после слияния только простые части, но запись их обратно снова делает
+            // значения непростыми — порядок объявления сверяется и у таких переменных
+            (
+                "parts_order_differs_after_merge",
+                "в конце ветки else: p и q объявлены не в том порядке, что на другом пути в слияние",
             ),
             (
                 "write_undeclared",

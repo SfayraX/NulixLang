@@ -361,6 +361,28 @@ func refill_after_merge(c: bool) -> i64 {
   return copy t
 }
 
+; Простые части забраны на обоих путях, а после слияния их пишут обратно: значения снова целые
+; и непростые. p и q объявлены на обоих путях в одном порядке, и отмена уничтожает их одинаково
+; на любом пути.
+func refill_parts_after_merge(c: bool) uses (suspend) {
+  if c {
+    p: Pair = make Pair(a: const 1, b: const 2)
+    q: Pair = make Pair(a: const 3, b: const 4)
+    x: i64 = move p.b
+    y: i64 = move q.b
+  } else {
+    p: Pair = make Pair(a: const 5, b: const 6)
+    q: Pair = make Pair(a: const 7, b: const 8)
+    x: i64 = move p.b
+    y: i64 = move q.b
+  } [held: p.a, q.a]
+  p.b = const 9
+  q.b = const 10
+  await call tick()
+  drop p
+  drop q
+}
+
 ; простую переменную внутри ветки объявляют заново
 func simple_redeclared(c: bool) -> i64 {
   t: i64 = const 1

@@ -1470,6 +1470,19 @@ fn cancelling_at_an_await_destroys_the_state_in_order() {
             c
         );
     }
+    // простые части, записанные обратно после слияния, снова делают значения непростыми: p и q
+    // объявлены на обоих путях в одном порядке, и отмена уничтожает их одинаково
+    for c in [true, false] {
+        assert_eq!(
+            cancelled(&m, "refill_parts_after_merge", vec![Value::Bool(c)], 1),
+            log(&[
+                "refill_parts_after_merge: drop q",
+                "refill_parts_after_merge: drop p",
+            ]),
+            "c = {}",
+            c
+        );
+    }
     // параметр чтения функции не принадлежит
     assert_eq!(
         cancelled(&m, "await_read", vec![pair(1, 2)], 1),
