@@ -48,7 +48,9 @@ fn verify_module(m: &Module) -> R<()> {
                 for p in &f.params {
                     b.types.insert(p.name.clone(), p.ty.clone());
                     b.modes.insert(p.name.clone(), p.mode);
-                    st.site.insert(b.ids.name(&p.name), b.next_site());
+                    if b.ordered(&p.ty) {
+                        st.site.insert(b.ids.name(&p.name), b.next_site());
+                    }
                     if p.mode == Mode::Take {
                         b.fill(&mut st, &p.name);
                     }
@@ -1202,6 +1204,15 @@ impl<'d, 'm> Body<'d, 'm> {
         matches!(ty, Type::Ref { .. }) || !self.d.is_copy(ty)
     }
 
+    /// То же по номеру имени переменной.
+    fn ordered_id(&self, id: usize) -> bool {
+        let texts = self.ids.texts.borrow();
+        texts
+            .get(id)
+            .and_then(|name| self.types.get(name.as_str()))
+            .is_some_and(|t| self.ordered(t))
+    }
+
     /// Непростое значение или ссылку пишут только в переменную, объявленную на этом пути:
     /// иначе при отмене в `await` её уничтожали бы на одних путях и не уничтожали на других.
     fn declared_here(&self, st: &St, base: &str, what: &str) -> R<()> {
@@ -1224,7 +1235,7 @@ impl<'d, 'm> Body<'d, 'm> {
             .entries()
             .into_iter()
             .map(|(id, _)| id)
-            .filter(|&id| self.ordered(&self.ty_of(&self.ids.text(id))))
+            .filter(|&id| self.ordered_id(id))
             .collect();
         live.extend(r.loans.entries().into_iter().map(|(id, _)| id));
         live.sort_unstable();
@@ -1239,7 +1250,7 @@ impl<'d, 'm> Body<'d, 'm> {
     fn settle_sites(
         &self,
         before: &PMap<u64>,
-        ends: &[(String, &PMap<u64>)],
+        ends: &[(&str, &PMap<u64>)],
         live: &[usize],
         context: &str,
     ) -> R<Vec<usize>> {
@@ -2349,7 +2360,6 @@ impl<'d, 'm> Body<'d, 'm> {
             let seq = l.seq;
             st.refs.insert(self.ids.name(var), Hold { loan: id, seq });
         }
-        st.rebound.insert(self.ids.name(var), ());
         Ok(())
     }
 
@@ -2703,8 +2713,12 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
             }
         }
-        st.site.insert(id, self.next_site());
-        st.rebound.insert(id, ());
+        if self.ordered(ty) {
+            st.site.insert(id, self.next_site());
+        }
+        if let Type::Ref { .. } = ty {
+            st.rebound.insert(id, ());
+        }
         Ok(())
     }
 
@@ -3152,9 +3166,9 @@ impl<'d, 'm> Body<'d, 'm> {
                 for (from, s) in &ends {
                     self.fits_state(s, &r, &format!("в конце ветки {}", from))?;
                 }
-                let sites: Vec<(String, &PMap<u64>)> = ends
+                let sites: Vec<(&str, &PMap<u64>)> = ends
                     .iter()
-                    .map(|(from, s)| (from.clone(), &s.site))
+                    .map(|(from, s)| (from.as_str(), &s.site))
                     .collect();
                 let fresh =
                     self.settle_sites(&st.site, &sites, &self.live_after(&r), "в конце ветки")?;
@@ -3162,7 +3176,10 @@ impl<'d, 'm> Body<'d, 'm> {
                 for v in fresh {
                     r.site.insert(v, self.next_site());
                 }
-                r.merged = Some(Rc::new(ends.iter().map(|(_, s)| s.refs.clone()).collect()));
+                // копии ссылок до слияния — только для сообщения о забытой копии
+                if ends.iter().any(|(_, s)| s.refs.len() > 0) {
+                    r.merged = Some(Rc::new(ends.iter().map(|(_, s)| s.refs.clone()).collect()));
+                }
                 *st = r;
                 Ok(true)
             }
@@ -3351,7 +3368,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 let context = format!("на выходе из цикла {}", l);
                 let live = self.live_after(&after);
                 let head = self.loops[i].head.site.clone();
-                let mut ends: Vec<(String, &PMap<u64>)> = Vec::new();
+                let mut ends: Vec<(&str, &PMap<u64>)> = Vec::new();
                 let first: PMap<u64>;
                 if let Some(order) = &self.loops[i].exit {
                     let mut m = PMap::default();
@@ -3359,9 +3376,9 @@ impl<'d, 'm> Body<'d, 'm> {
                         m.insert(*v, k as u64);
                     }
                     first = m;
-                    ends.push(("первый выход".to_string(), &first));
+                    ends.push(("первый выход", &first));
                 }
-                ends.push(("через break".to_string(), &st.site));
+                ends.push(("через break", &st.site));
                 let order = self.settle_sites(&head, &ends, &live, &context)?;
                 self.loops[i].exit = Some(order);
                 self.loops[i].exits.push(st.refs.clone());
@@ -3733,7 +3750,9 @@ impl<'d, 'm> Body<'d, 'm> {
         // в начале прохода объявлено то, что объявлено до цикла: тело не объявляет заново
         // переменные непростого типа и ссылки, объявленные до него
         h.site = st.site.clone();
-        h.merged = Some(Rc::new(vec![st.refs.clone()]));
+        if st.refs.len() > 0 {
+            h.merged = Some(Rc::new(vec![st.refs.clone()]));
+        }
         let context = format!("на входе в цикл {}:", label);
         for v in self.live_after(&h) {
             if st.site.get(v).is_none() {
@@ -3810,7 +3829,9 @@ impl<'d, 'm> Body<'d, 'm> {
                 for v in frame.exit.unwrap_or_default() {
                     a.site.insert(v, self.next_site());
                 }
-                a.merged = Some(Rc::new(frame.exits));
+                if frame.exits.iter().any(|r| r.len() > 0) {
+                    a.merged = Some(Rc::new(frame.exits));
+                }
                 *st = a;
                 Ok(true)
             }
