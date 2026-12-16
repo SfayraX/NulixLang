@@ -1483,6 +1483,50 @@ fn cancelling_at_an_await_destroys_the_state_in_order() {
             c
         );
     }
+    // копия ссылки, забытая при слиянии, заёма не держит: заём кончается у r, в одном месте
+    // на обоих путях и на каждом проходе цикла (повторное ревью, П1)
+    for f in ["copy_forgotten_in_branch", "copy_forgotten_declared_before"] {
+        for c in [true, false] {
+            let at = |x: &str| format!("{}: {}", f, x);
+            assert_eq!(
+                cancelled(&m, f, vec![Value::Bool(c)], 1),
+                Err(Stop::Cancelled(vec![
+                    at("drop x"),
+                    at("end r"),
+                    at("drop y")
+                ])),
+                "{}, c = {}",
+                f,
+                c
+            );
+        }
+    }
+    for n in 1..=3 {
+        assert_eq!(
+            cancelled(&m, "copy_forgotten_in_loop", vec![], n),
+            log(&[
+                "copy_forgotten_in_loop: drop x",
+                "copy_forgotten_in_loop: end r",
+                "copy_forgotten_in_loop: drop y",
+            ]),
+            "проход {}",
+            n
+        );
+    }
+    // перенесённая ссылка держит заём: он кончается у неё, а не в порядке начала заёмов
+    for c in [true, false] {
+        assert_eq!(
+            cancelled(
+                &m,
+                "moved_read_refs",
+                vec![pair(1, 2), pair(3, 4), Value::Bool(c)],
+                1
+            ),
+            log(&["moved_read_refs: end s", "moved_read_refs: end r"]),
+            "c = {}",
+            c
+        );
+    }
     // параметр чтения функции не принадлежит
     assert_eq!(
         cancelled(&m, "await_read", vec![pair(1, 2)], 1),

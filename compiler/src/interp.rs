@@ -764,6 +764,9 @@ struct Var {
     mode: Option<Mode>,
     slot: Slot,
     seq: u64,
+    /// Копия ссылки, забытая при слиянии (правило 10 опыта): заём держит переменная с его
+    /// именем, а эта копия при отмене заёма не кончает.
+    forgotten: bool,
 }
 
 struct Frame {
@@ -1077,6 +1080,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                         mode: None,
                         slot: None,
                         seq: 0,
+                        forgotten: false,
                     };
                     vars.insert(name, var);
                 }
@@ -1134,6 +1138,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                 mode: Some(p.mode),
                 slot: Some(v),
                 seq: 0,
+                forgotten: false,
             };
             if vars.insert(p.name.clone(), var).is_some() {
                 return invalid(format!("параметр {} повторён", p.name));
@@ -1258,11 +1263,34 @@ impl<'p, 'm> Machine<'p, 'm> {
         Ok(value)
     }
 
+    /// Слияние — после `if` и `switch`, в заголовке цикла и на выходе из него: заём держит
+    /// переменная с его именем, а копии его ссылки в других переменных забыты (правило 10
+    /// опыта). Проверщик их забывает так же, и держатели при исполнении совпадают с его.
+    fn forget_copies(frame: &mut Frame) {
+        let loans = &frame.loans;
+        for (name, var) in frame.vars.iter_mut() {
+            if let Some(Value::Ref(p)) = &var.slot {
+                if loans[p.loan].name != *name {
+                    var.forgotten = true;
+                }
+            }
+        }
+    }
+
+    /// После `if` и `switch`: если исполнение идёт дальше, это слияние.
+    fn merged(frame: &mut Frame, flow: Flow) -> Flow {
+        if matches!(flow, Flow::Next) {
+            Self::forget_copies(frame);
+        }
+        flow
+    }
+
     /// Отмена в `await` (9.41): состояние кадра уничтожается, как при выходе из области, —
-    /// переменные в порядке, обратном объявлению (10.4). У переменной со ссылкой кончается её
-    /// заём, а прежде — его живые перезаёмы. Значение, которым функция владеет, уничтожается, а
-    /// прежде кончаются живые заёмы на нём. Параметры чтения и `mut` функции не принадлежат.
-    /// Заёмы, которые остались живы, кончаются последними, от поздних к ранним.
+    /// переменные в порядке, обратном объявлению (10.4). У переменной, которая держит заём, он
+    /// кончается, а прежде — его живые перезаёмы; копия, забытая при слиянии, заёма не держит.
+    /// Значение, которым функция владеет, уничтожается, а прежде кончаются живые заёмы на нём.
+    /// Параметры чтения и `mut` функции не принадлежат. Заёмы, которые остались живы,
+    /// кончаются последними, от поздних к ранним.
     fn destroy(&self, frame: &mut Frame, log: &mut Vec<String>) {
         let mut order: Vec<(u64, String)> = frame
             .vars
@@ -1274,8 +1302,10 @@ impl<'p, 'm> Machine<'p, 'm> {
         for (_, name) in order {
             let var = &frame.vars[&name];
             if let Some(Value::Ref(p)) = &var.slot {
-                let id = p.loan;
-                end_loan(frame, id, log);
+                if !var.forgotten {
+                    let id = p.loan;
+                    end_loan(frame, id, log);
+                }
                 continue;
             }
             let owned = matches!(var.mode, None | Some(Mode::Take))
@@ -1320,6 +1350,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                 self.declare(frame, name, ty)?;
                 if let Some(var) = frame.vars.get_mut(name) {
                     var.slot = Some(v);
+                    var.forgotten = false;
                 }
             }
             Stmt::Assign { place, value } => {
@@ -1327,6 +1358,11 @@ impl<'p, 'm> Machine<'p, 'm> {
                 let loc = self.resolve(frame, place, true)?;
                 let v = self.rhs(frame, value, &loc.ty, &place.base)?;
                 self.write(frame, place, &loc, v)?;
+                if !place.deref && place.path.is_empty() {
+                    if let Some(var) = frame.vars.get_mut(&place.base) {
+                        var.forgotten = false;
+                    }
+                }
             }
             Stmt::Drop(place) => {
                 let loc = self.resolve(frame, place, true)?;
@@ -1390,11 +1426,12 @@ impl<'p, 'm> Machine<'p, 'm> {
                 otherwise,
                 ..
             } => {
-                return match self.inspect(frame, cond)? {
-                    Key::Bool(true) => self.block(frame, then),
-                    Key::Bool(false) => self.block(frame, otherwise),
-                    _ => invalid(format!("условие if {} — не bool", ir_text::place(cond))),
+                let flow = match self.inspect(frame, cond)? {
+                    Key::Bool(true) => self.block(frame, then)?,
+                    Key::Bool(false) => self.block(frame, otherwise)?,
+                    _ => return invalid(format!("условие if {} — не bool", ir_text::place(cond))),
                 };
+                return Ok(Self::merged(frame, flow));
             }
             Stmt::Switch {
                 on,
@@ -1406,22 +1443,31 @@ impl<'p, 'm> Machine<'p, 'm> {
                 let ty = self.resolve(frame, on, false)?.ty;
                 for c in cases {
                     if self.matches(&key, &ty, &c.label)? {
-                        return self.block(frame, &c.body);
+                        let flow = self.block(frame, &c.body)?;
+                        return Ok(Self::merged(frame, flow));
                     }
                 }
-                return match otherwise {
-                    Some(b) => self.block(frame, b),
-                    None => invalid(format!(
-                        "в switch {} нет ветки для этого значения",
-                        ir_text::place(on)
-                    )),
+                let flow = match otherwise {
+                    Some(b) => self.block(frame, b)?,
+                    None => {
+                        return invalid(format!(
+                            "в switch {} нет ветки для этого значения",
+                            ir_text::place(on)
+                        ))
+                    }
                 };
+                return Ok(Self::merged(frame, flow));
             }
             Stmt::Loop { label, body, .. } => loop {
+                // заголовок цикла — слияние входа и проходов
+                Self::forget_copies(frame);
                 match self.block(frame, body)? {
                     Flow::Next => {}
                     Flow::Continue(l) if l == *label => {}
-                    Flow::Break(l) if l == *label => return Ok(Flow::Next),
+                    Flow::Break(l) if l == *label => {
+                        Self::forget_copies(frame);
+                        return Ok(Flow::Next);
+                    }
                     other => return Ok(other),
                 }
                 // следующий проход — тоже шаг: иначе пустой цикл обходил бы бюджет
@@ -1482,6 +1528,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                 }
                 var.slot = None;
                 var.seq = seq;
+                var.forgotten = false;
             }
             None => {
                 let var = Var {
@@ -1489,6 +1536,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                     mode: None,
                     slot: None,
                     seq,
+                    forgotten: false,
                 };
                 frame.vars.insert(name.to_string(), var);
             }
@@ -2308,6 +2356,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                 mode: Some(p.mode),
                 slot: Some(v),
                 seq: 0,
+                forgotten: false,
             };
             if vars.insert(p.name.clone(), var).is_some() {
                 return invalid(format!("функция {}: параметр {} повторён", f.name, p.name));

@@ -431,3 +431,75 @@ func cancel_ref_declared_first() uses (suspend) {
   end r
   drop x
 }
+
+; Копию ссылки для чтения при слиянии забывают: заём держит переменная с его именем, а r2 его
+; не держит и при отмене заёма не кончает. Порядок уничтожения один на обоих путях (повторное
+; ревью, П1).
+func copy_forgotten_in_branch(c: bool) uses (suspend) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  r: ref Pair = borrow y
+  x: Pair = make Pair(a: const 3, b: const 4)
+  if c {
+    r2: ref Pair = copy r
+  } else { } [held: x, y] [loans: r = y]
+  await call tick()
+  end r
+  drop x
+  drop y
+}
+
+; То же, но r2 объявлена до if, а копию в неё пишут только на одном пути.
+func copy_forgotten_declared_before(c: bool) uses (suspend) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  r: ref Pair = borrow y
+  x: Pair = make Pair(a: const 3, b: const 4)
+  local r2: ref Pair
+  if c {
+    r2 = copy r
+  } else { } [held: x, y] [loans: r = y]
+  await call tick()
+  end r
+  drop x
+  drop y
+}
+
+; Копия объявлена в теле цикла после await и забыта в его заголовке: на каждом проходе отмена
+; уничтожает одно и то же в одном порядке.
+func copy_forgotten_in_loop() uses (suspend) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  r: ref Pair = borrow y
+  x: Pair = make Pair(a: const 3, b: const 4)
+  i: i64 = const 0
+  loop L [held: x, y, i] [loans: r = y] {
+    await call tick()
+    r2: ref Pair = copy r
+    i = add.i64(copy i, const 1)
+    c: bool = lt.i64(copy i, const 3)
+    if c { } else {
+      break L
+    } [held: x, y, i] [loans: r = y]
+  } [held: x, y, i] [loans: r = y]
+  end r
+  drop x
+  drop y
+}
+
+; Заёмы для чтения на параметрах взяты в ветках в разном порядке, после слияния их ссылки
+; переносят: заём кончается у переменной, куда его перенесли, а не в общем конце в порядке
+; начала заёмов, который зависит от пути.
+func moved_read_refs(a: Pair, b: Pair, c: bool) uses (suspend) {
+  local r: ref Pair
+  local s: ref Pair
+  if c {
+    r = borrow a
+    s = borrow b
+  } else {
+    s = borrow b
+    r = borrow a
+  } [held:] [loans: r = a, s = b]
+  r2: ref Pair = move r
+  s2: ref Pair = move s
+  await call tick()
+  end r2
+  end s2
+}
