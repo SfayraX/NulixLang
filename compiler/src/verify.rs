@@ -1024,6 +1024,13 @@ struct LoopFrame {
     exit: Option<Vec<usize>>,
     /// Держатели ссылок и живые заёмы на путях выхода — для сообщений после цикла.
     exits: Vec<PathRefs>,
+    /// Для времени по различиям: прошлый выход через `break` и прошлый переход к следующему
+    /// проходу — уже сверенные состояния; переменные, живые после цикла, из них объявленные в
+    /// теле и порядок первого выхода как места — один раз на цикл.
+    last_exit: Option<St>,
+    last_next: Option<St>,
+    exit_live: Option<Rc<(Vec<usize>, Vec<usize>)>>,
+    exit_sites: Option<PMap<u64>>,
 }
 
 /// Известный вариант места: внутри ветки `case` и после `switch`, к слиянию которого дошла
@@ -1271,7 +1278,16 @@ impl<'d, 'm> Body<'d, 'm> {
             .filter(|v| before.get(*v).is_none())
             .collect();
         let mut first: Option<Vec<usize>> = None;
+        let mut prev: Option<&PMap<u64>> = None;
         for (from, sites) in ends {
+            // места переменных изнутри те же, что на прошлом выходе, — и порядок тот же
+            if let (Some(p), Some(_)) = (prev, &first) {
+                if Self::same_sites(p, sites, &inside) {
+                    prev = Some(sites);
+                    continue;
+                }
+            }
+            prev = Some(sites);
             let mut order: Vec<(u64, usize)> = Vec::with_capacity(inside.len());
             for &v in &inside {
                 match sites.get(v) {
@@ -1304,6 +1320,14 @@ impl<'d, 'm> Body<'d, 'm> {
             }
         }
         Ok(first.unwrap_or_default())
+    }
+
+    /// Одни ли места объявления у переменных `inside` (по возрастанию номера) в двух копиях
+    /// мест: время — по различиям копий.
+    fn same_sites(a: &PMap<u64>, b: &PMap<u64>, inside: &[usize]) -> bool {
+        a.diff_keys(b)
+            .into_iter()
+            .all(|k| inside.binary_search(&k).is_err())
     }
 
     /// Новый живой заём: у родителя — ещё один перезаём, у места — ещё один заём.
@@ -1764,6 +1788,49 @@ impl<'d, 'm> Body<'d, 'm> {
             slow?;
         }
         Ok(())
+    }
+
+    /// Сверка выхода в слияние, если прошлый выход в него уже сошёлся с записанным: сверяются
+    /// только номера, по которым выход отличается от прошлого (`PMap::diff_keys`), — остальное
+    /// у них общее и сходится так же. Выходы — копии одного состояния, поэтому время — по тому,
+    /// что изменилось на путях, а не по записанному состоянию на каждом выходе. Иначе — сверка
+    /// целиком.
+    fn fits_state_after(&self, prev: Option<&St>, s: &St, r: &St, context: &str) -> R<()> {
+        if let Some(p) = prev {
+            if self.fits_like(p, s, r) {
+                debug_assert!(self.fits_quickly(s, r), "сверка по различиям: {}", context);
+                return Ok(());
+            }
+        }
+        self.fits_state(s, r, context)
+    }
+
+    /// Сходятся ли с записанным номера, по которым `s` отличается от `prev`; `prev` с ним уже
+    /// сошёлся. Место сверяется по одному (`fits_ok`; неназванное — как пустое); заём — по
+    /// своему номеру: он жив и там, и там, того же вида, на том же месте, и держит его
+    /// переменная с его именем, — или не жив нигде.
+    fn fits_like(&self, prev: &St, s: &St, r: &St) -> bool {
+        for id in prev.held.diff_keys(&s.held) {
+            let sh = s.held.get(id).unwrap_or(&Held::Empty);
+            let rh = r.held.get(id).unwrap_or(&Held::Empty);
+            if !self.fits_ok(sh, rh, self.ty_by_id(id)) {
+                return false;
+            }
+        }
+        let mut ids = prev.loans.diff_keys(&s.loans);
+        ids.extend(prev.refs.diff_keys(&s.refs));
+        ids.into_iter()
+            .all(|id| match (r.loans.get(id), s.loans.get(id)) {
+                (Some(rl), Some(sl)) => {
+                    sl.mutable == rl.mutable
+                        && sl.place == rl.place
+                        && s.refs
+                            .get(id)
+                            .is_some_and(|h| h.loan == id && h.seq == sl.seq)
+                }
+                (None, None) => true,
+                _ => false,
+            })
     }
 
     /// Сверка по записанному: каждое записанное место и каждый записанный заём сходятся, а
@@ -3213,8 +3280,10 @@ impl<'d, 'm> Body<'d, 'm> {
             )),
             (Some(rec), false) => {
                 let mut r = self.record(rec)?;
+                let mut prev: Option<&St> = None;
                 for (from, s) in &ends {
-                    self.fits_state(s, &r, &format!("в конце ветки {}", from))?;
+                    self.fits_state_after(prev, s, &r, &format!("в конце ветки {}", from))?;
+                    prev = Some(s);
                 }
                 let sites: Vec<(&str, &PMap<u64>)> = ends
                     .iter()
@@ -3416,41 +3485,69 @@ impl<'d, 'm> Body<'d, 'm> {
                         ))
                     }
                 };
-                self.fits_state(st, &after, &format!("на выходе из цикла {}", l))?;
-                // порядок объявления переменных тела, которые держат значение после цикла, один на
-                // всех выходах
                 let context = format!("на выходе из цикла {}", l);
-                let live = self.live_after(&after);
-                let head = self.loops[i].head.site.clone();
-                let mut ends: Vec<(&str, &PMap<u64>)> = Vec::new();
-                let first: PMap<u64>;
-                if let Some(order) = &self.loops[i].exit {
-                    let mut m = PMap::default();
-                    for (k, v) in order.iter().enumerate() {
-                        m.insert(*v, k as u64);
+                let prev = self.loops[i].last_exit.take();
+                self.fits_state_after(prev.as_ref(), st, &after, &context)?;
+                // порядок объявления переменных тела, которые держат значение после цикла, один на
+                // всех выходах; какие это переменные — один раз на цикл
+                let live = match &self.loops[i].exit_live {
+                    Some(live) => live.clone(),
+                    None => {
+                        let all = self.live_after(&after);
+                        let head = &self.loops[i].head.site;
+                        let inside: Vec<usize> = all
+                            .iter()
+                            .copied()
+                            .filter(|v| head.get(*v).is_none())
+                            .collect();
+                        let live = Rc::new((all, inside));
+                        self.loops[i].exit_live = Some(live.clone());
+                        live
                     }
-                    first = m;
-                    ends.push(("первый выход", &first));
+                };
+                // места переменных тела те же, что на прошлом выходе, — и порядок тот же
+                let same = prev
+                    .as_ref()
+                    .is_some_and(|p| Self::same_sites(&p.site, &st.site, &live.1));
+                if !same {
+                    let head = self.loops[i].head.site.clone();
+                    let first = self.loops[i].exit_sites.clone();
+                    let mut ends: Vec<(&str, &PMap<u64>)> = Vec::new();
+                    if let Some(f) = &first {
+                        ends.push(("первый выход", f));
+                    }
+                    ends.push(("через break", &st.site));
+                    let order = self.settle_sites(&head, &ends, &live.0, &context)?;
+                    if self.loops[i].exit.is_none() {
+                        let mut m = PMap::default();
+                        for (k, v) in order.iter().enumerate() {
+                            m.insert(*v, k as u64);
+                        }
+                        self.loops[i].exit_sites = Some(m);
+                        self.loops[i].exit = Some(order);
+                    }
                 }
-                ends.push(("через break", &st.site));
-                let order = self.settle_sites(&head, &ends, &live, &context)?;
-                self.loops[i].exit = Some(order);
                 self.loops[i]
                     .exits
                     .push((st.refs.clone(), st.loans.clone()));
                 self.loops[i].after = Some(after);
+                self.loops[i].last_exit = Some(st.clone());
                 return Ok(false);
             }
             Stmt::Continue(l) => {
-                let head = match self.labels.get(l).and_then(|&i| self.loops.get(i)) {
-                    Some(f) => f.head.clone(),
-                    None => return self.fail(format!("нет цикла {}", l)),
+                let i = match self.labels.get(l) {
+                    Some(&i) if i < self.loops.len() => i,
+                    _ => return self.fail(format!("нет цикла {}", l)),
                 };
-                self.fits_state(
+                let head = self.loops[i].head.clone();
+                let prev = self.loops[i].last_next.take();
+                self.fits_state_after(
+                    prev.as_ref(),
                     st,
                     &head,
                     &format!("при переходе к следующему проходу цикла {}", l),
                 )?;
+                self.loops[i].last_next = Some(st.clone());
                 return Ok(false);
             }
             Stmt::Return(value) => {
@@ -3850,6 +3947,10 @@ impl<'d, 'm> Body<'d, 'm> {
             facts: self.facts.len(),
             exit: None,
             exits: Vec::new(),
+            last_exit: None,
+            last_next: None,
+            exit_live: None,
+            exit_sites: None,
         });
         Ok(h)
     }
@@ -3859,12 +3960,13 @@ impl<'d, 'm> Body<'d, 'm> {
     #[inline(never)]
     fn leave_loop(&mut self, st: &mut St, label: &str, sb: St, reach: bool) -> R<bool> {
         if reach {
-            let head = match self.loops.last() {
-                Some(f) => f.head.clone(),
+            let (head, prev) = match self.loops.last_mut() {
+                Some(f) => (f.head.clone(), f.last_next.take()),
                 None => return self.fail("цикл потерян".to_string()),
             };
             self.path.push(format!("loop {}", label));
-            self.fits_state(
+            self.fits_state_after(
+                prev.as_ref(),
                 &sb,
                 &head,
                 &format!("в конце тела цикла {} — перед следующим проходом", label),

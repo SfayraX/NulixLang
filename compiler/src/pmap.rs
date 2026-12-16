@@ -106,6 +106,27 @@ impl<V: Clone> PMap<V> {
         }
     }
 
+    /// Номера, по которым это отображение и `other` могут различаться. Поддеревья, общие у
+    /// двух копий одного отображения, пропускаются по `Rc::ptr_eq`, поэтому время — по тому, что
+    /// изменилось с тех пор, как копии разошлись, а не по размеру отображений. Номер, значения по
+    /// которому равны, но лежат в разных узлах, тоже попадает в итог: его лишь сверят ещё раз.
+    pub fn diff_keys(&self, other: &PMap<V>) -> Vec<usize> {
+        let mut out = Vec::new();
+        let (mut a, mut b) = (self.root.as_ref(), other.root.as_ref());
+        let (mut da, mut db) = (self.depth, other.depth);
+        // у более глубокого дерева номера вне ветви 0 корня есть только в нём
+        while da > db {
+            a = descend(a, &mut out);
+            da -= 1;
+        }
+        while db > da {
+            b = descend(b, &mut out);
+            db -= 1;
+        }
+        diff_into(a, b, 0, &mut out);
+        out
+    }
+
     /// Все пары по возрастанию номера.
     pub fn entries(&self) -> Vec<(usize, &V)> {
         let mut out = Vec::with_capacity(self.len);
@@ -141,6 +162,57 @@ fn put<V: Clone>(slot: &mut Option<Rc<Node<V>>>, key: usize, level: u32, value: 
         *slot = None;
     }
     existed
+}
+
+/// Спуск по ветви 0 корня: номера остальных ветвей — в итог (`diff_keys`).
+fn descend<'a, V>(node: Option<&'a Rc<Node<V>>>, out: &mut Vec<usize>) -> Option<&'a Rc<Node<V>>> {
+    match node.map(|n| &**n) {
+        Some(Node::Inner(children)) => {
+            for (d, c) in children.iter().enumerate().skip(1) {
+                if let Some(c) = c {
+                    keys_into(c, d, out);
+                }
+            }
+            children[0].as_ref()
+        }
+        _ => None,
+    }
+}
+
+/// Номера двух поддеревьев одного уровня, которые могут различаться (`diff_keys`).
+fn diff_into<V>(
+    a: Option<&Rc<Node<V>>>,
+    b: Option<&Rc<Node<V>>>,
+    prefix: usize,
+    out: &mut Vec<usize>,
+) {
+    match (a, b) {
+        (None, None) => {}
+        (Some(x), Some(y)) if Rc::ptr_eq(x, y) => {}
+        (Some(x), None) | (None, Some(x)) => keys_into(x, prefix, out),
+        (Some(x), Some(y)) => match (&**x, &**y) {
+            (Node::Inner(cx), Node::Inner(cy)) => {
+                for d in 0..FAN {
+                    diff_into(cx[d].as_ref(), cy[d].as_ref(), (prefix << BITS) | d, out);
+                }
+            }
+            _ => out.push(prefix),
+        },
+    }
+}
+
+/// Все номера поддерева.
+fn keys_into<V>(node: &Node<V>, prefix: usize, out: &mut Vec<usize>) {
+    match node {
+        Node::Leaf(_) => out.push(prefix),
+        Node::Inner(children) => {
+            for (d, c) in children.iter().enumerate() {
+                if let Some(c) = c {
+                    keys_into(c, (prefix << BITS) | d, out);
+                }
+            }
+        }
+    }
 }
 
 fn collect<'a, V>(node: &'a Node<V>, prefix: usize, out: &mut Vec<(usize, &'a V)>) {
@@ -206,5 +278,42 @@ mod tests {
             let want: Vec<(usize, u64)> = model.iter().map(|(k, v)| (*k, *v)).collect();
             assert_eq!(got, want);
         }
+        // различия копий: каждый номер, где копии расходятся, есть в итоге, а у одной и той
+        // же копии итог пуст
+        for (i, (a, ma)) in copies.iter().enumerate() {
+            assert!(a.diff_keys(a).is_empty());
+            for (b, mb) in &copies[i + 1..] {
+                let d: std::collections::BTreeSet<usize> = a.diff_keys(b).into_iter().collect();
+                let keys: std::collections::BTreeSet<usize> =
+                    ma.keys().chain(mb.keys()).copied().collect();
+                for k in keys {
+                    if ma.get(&k) != mb.get(&k) {
+                        assert!(
+                            d.contains(&k),
+                            "номер {} расходится, а в различиях его нет",
+                            k
+                        );
+                    }
+                }
+                assert_eq!(d, b.diff_keys(a).into_iter().collect());
+            }
+        }
+    }
+
+    /// Копия, изменённая в нескольких местах, отличается от исходной только там, сколько бы
+    /// номеров ни было в отображении.
+    #[test]
+    fn differences_cost_what_changed() {
+        let mut a: PMap<u64> = PMap::default();
+        for k in 0..100_000 {
+            a.insert(k, k as u64);
+        }
+        let mut b = a.clone();
+        b.insert(7, 0);
+        b.remove(70_000);
+        b.insert(250_000, 1);
+        let d = a.diff_keys(&b);
+        assert!(d.contains(&7) && d.contains(&70_000) && d.contains(&250_000));
+        assert!(d.len() <= 3 * super::FAN, "различий {}", d.len());
     }
 }
