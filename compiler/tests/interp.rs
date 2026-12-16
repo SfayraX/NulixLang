@@ -1513,6 +1513,32 @@ fn cancelling_at_an_await_destroys_the_state_in_order() {
             n
         );
     }
+    // копия из конца тела забыта в заголовке цикла
+    for n in 1..=3 {
+        assert_eq!(
+            cancelled(&m, "copy_forgotten_at_loop_head", vec![], n),
+            log(&[
+                "copy_forgotten_at_loop_head: drop x",
+                "copy_forgotten_at_loop_head: end r",
+                "copy_forgotten_at_loop_head: drop y",
+            ]),
+            "проход {}",
+            n
+        );
+    }
+    // забытую копию объявили заново со ссылкой — она снова держит заём
+    for c in [true, false] {
+        assert_eq!(
+            cancelled(&m, "copy_redeclared_holds", vec![Value::Bool(c)], 1),
+            log(&[
+                "copy_redeclared_holds: end r",
+                "copy_redeclared_holds: drop x",
+                "copy_redeclared_holds: drop y",
+            ]),
+            "c = {}",
+            c
+        );
+    }
     // x и y объявлены на всех путях в одном порядке, и во внутреннем слиянии тоже
     for c in [true, false] {
         for d in [true, false] {

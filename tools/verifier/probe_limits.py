@@ -16,7 +16,9 @@
 вложенные ветки после многих имён или кончившихся заёмов, известные варианты после `switch`,
 широкая запись `[held: …]`, аргументы одного вызова, запись из многих полей: поля уничтожают
 по одному, забирают и возвращают, одно поле забирают и возвращают много раз, в слияниях
-называют одну оставшуюся часть.
+называют одну оставшуюся часть. Формы повторного независимого ревью (16 декабря 2026): много
+выходов в одно слияние при широком состоянии — `switch` с n ветками, цикл с n `break` — и
+широкий кортеж.
 
 Запуск из корня репозитория, нужен bash:
     python3 tools/verifier/probe_limits.py            # собирает пример и гонит все пробы
@@ -251,6 +253,49 @@ def gen_wide_merges(n):
     return "\n".join(s) + "\n"
 
 
+def tok_vars(n, indent="  "):
+    return [f"{indent}x{i}: Tok = make Tok(id: const {i})" for i in range(n)]
+
+
+def gen_switch_merge(n):
+    # n непростых переменных до switch, n веток доходят до слияния, запись из n имён
+    s = ["ir 1", "", "struct Tok { id: i64 }", "", "func f(v: i64) {"] + tok_vars(n)
+    s.append("  switch v {")
+    s += [f"    case {i} {{ }}" for i in range(n)]
+    s.append("    else { }")
+    s.append("  } [held: " + ", ".join(f"x{i}" for i in range(n)) + "]")
+    s += [f"  drop x{i}" for i in range(n)]
+    s.append("}")
+    return "\n".join(s) + "\n"
+
+
+def gen_loop_breaks(n, body=False):
+    # n выходов из цикла через break, запись после цикла из n имён
+    names = ", ".join(f"x{i}" for i in range(n))
+    s = ["ir 1", "", "struct Tok { id: i64 }", "", "func f(v: i64) {"]
+    if body:
+        s += ["  loop L [held:] {"] + tok_vars(n, "    ")
+    else:
+        s += tok_vars(n) + [f"  loop L [held: {names}] {{"]
+    s.append("    switch v {")
+    s += [f"      case {i} {{ break L }}" for i in range(n)]
+    s += ["      else { break L }", "    }", f"  }} [held: {names}]"]
+    s += [f"  drop x{i}" for i in range(n)]
+    s.append("}")
+    return "\n".join(s) + "\n"
+
+
+def gen_wide_tuple(n):
+    # кортеж ширины n и n записей в его части: забрать элемент и вернуть
+    s = ["ir 1", "", "func f() {"]
+    s.append("  t: (" + ", ".join(["i64"] * n) + ") = tuple(" + ", ".join(["const 0"] * n) + ")")
+    for i in range(n):
+        s.append(f"  x{i}: i64 = move t.{i}")
+        s.append(f"  t.{i} = copy x{i}")
+    s.append("}")
+    return "\n".join(s) + "\n"
+
+
 PROBES = [
     ("вложенные if", [1000, 2000, 3000, 4000, 6000, 10000, 50000, 200000], gen_nested_if),
     ("вложенные циклы", [500, 2000], gen_nested_loop),
@@ -277,6 +322,11 @@ PROBES = [
     ("широкая запись: забрать и вернуть", [10000, 40000], gen_wide_refill),
     ("широкая запись: одно поле туда-обратно", [10000, 40000], gen_wide_cycles),
     ("широкая запись: слияния с одной частью", [10000, 40000], gen_wide_merges),
+    # формы повторного независимого ревью: много выходов в одно слияние, широкий кортеж
+    ("switch: выходы в слияние", [2000, 8000], gen_switch_merge),
+    ("цикл: выходы через break", [2000, 8000], gen_loop_breaks),
+    ("цикл: выходы, имена в теле", [2000, 8000], lambda n: gen_loop_breaks(n, True)),
+    ("широкий кортеж", [5000, 20000], gen_wide_tuple),
 ]
 
 

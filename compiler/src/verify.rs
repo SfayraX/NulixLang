@@ -1817,6 +1817,8 @@ impl<'d, 'm> Body<'d, 'm> {
                 return false;
             }
         }
+        // держатель меняется вместе с записью займа (`holders`), так что различия `refs` —
+        // запас: без них сверка та же
         let mut ids = prev.loans.diff_keys(&s.loans);
         ids.extend(prev.refs.diff_keys(&s.refs));
         ids.into_iter()

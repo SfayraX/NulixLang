@@ -1350,7 +1350,6 @@ impl<'p, 'm> Machine<'p, 'm> {
                 self.declare(frame, name, ty)?;
                 if let Some(var) = frame.vars.get_mut(name) {
                     var.slot = Some(v);
-                    var.forgotten = false;
                 }
             }
             Stmt::Assign { place, value } => {

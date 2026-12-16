@@ -1664,6 +1664,15 @@ func copy_of_ended_loan(c: bool) {
   drop y
 }
 
+func holder_moved_in_second_branch(c: Cell take, k: bool) {
+  m: mut ref Cell = borrow mut c
+  if k { } else {
+    m2: mut ref Cell = move m
+  } [held: c] [loans: m = mut c]
+  end m
+  drop c
+}
+
 func holder_redeclared_after_merge(c: bool) {
   x: i64 = const 1
   r: ref i64 = borrow x
@@ -1980,6 +1989,11 @@ fn every_borrow_spoil_is_rejected_with_its_message() {
             ("copy_redeclared_after_merge", "r2 не держит ссылки"),
             ("copy_rebound_after_merge", "r2 не держит ссылки"),
             ("copy_of_ended_loan", "r2 не держит ссылки"),
+            // держатель уходит только на втором выходе в слияние: его сверяют по различиям
+            (
+                "holder_moved_in_second_branch",
+                "в конце ветки else: заём m держит не m",
+            ),
         ];
     each_case_rejected(BORROW_SPOILS, cases);
     // сообщение целиком: копию, объявленную или привязанную заново после слияния, и копию

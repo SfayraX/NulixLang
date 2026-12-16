@@ -544,3 +544,39 @@ func nested_fresh_order(c: bool, d: bool) uses (suspend) {
   drop y
   drop x
 }
+
+; Копия объявлена в конце тела цикла, после его последнего слияния, и забыта в заголовке
+; цикла: на следующем проходе отмена её не трогает.
+func copy_forgotten_at_loop_head() uses (suspend) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  r: ref Pair = borrow y
+  x: Pair = make Pair(a: const 3, b: const 4)
+  i: i64 = const 0
+  loop L [held: x, y, i] [loans: r = y] {
+    await call tick()
+    i = add.i64(copy i, const 1)
+    c: bool = lt.i64(copy i, const 3)
+    if c { } else {
+      break L
+    } [held: x, y, i] [loans: r = y]
+    r2: ref Pair = copy r
+  } [held: x, y, i] [loans: r = y]
+  end r
+  drop x
+  drop y
+}
+
+; Копию забыли при слиянии, а потом объявили заново со ссылкой: теперь она держит заём, и
+; отмена кончает его у неё — она объявлена последней.
+func copy_redeclared_holds(c: bool) uses (suspend) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  r: ref Pair = borrow y
+  x: Pair = make Pair(a: const 3, b: const 4)
+  r2: ref Pair = copy r
+  if c { } else { } [held: x, y] [loans: r = y]
+  r2: ref Pair = copy r
+  await call tick()
+  end r
+  drop x
+  drop y
+}
