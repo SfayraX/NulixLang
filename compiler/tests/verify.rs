@@ -769,6 +769,12 @@ copy struct Duo { v: i64, w: i64 }
 
 copy enum Three { X, Y, Z }
 
+struct Tok { id: i64 }
+
+struct TT { t: Tok, u: Tok, n: i64 }
+
+func tick() uses (suspend) { }
+
 func bump_cell(c: Cell mut) {
   t0: i64 = copy c.v
   c.v = add.i64(copy t0, const 1)
@@ -1526,6 +1532,138 @@ func loop_borrow_mut_variant(e: Opt take) -> i64 {
   return const 1
 }
 
+func ref_holders_order_differs(c: bool) uses (suspend) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  z: Pair = make Pair(a: const 3, b: const 4)
+  if c {
+    r: ref Pair = borrow y
+    q: ref Pair = borrow z
+  } else {
+    q: ref Pair = borrow z
+    r: ref Pair = borrow y
+  } [held: y, z] [loans: r = y, q = z]
+  await call tick()
+  end r
+  end q
+  drop y
+  drop z
+}
+
+func redeclared_in_nested_branch(c: bool, d: bool) uses (suspend) {
+  if c {
+    x: Pair = make Pair(a: const 1, b: const 2)
+    w: Pair = make Pair(a: const 5, b: const 6)
+    if d {
+      drop x
+      x: Pair = make Pair(a: const 3, b: const 4)
+    } else { } [held: x, w]
+    await call tick()
+    drop x
+    drop w
+  } else { } [held:]
+}
+
+func ref_write_without_site(c: bool) uses (suspend) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  if c {
+    r: ref Pair = borrow y
+    end r
+  } else { } [held: y]
+  x: Pair = make Pair(a: const 3, b: const 4)
+  r = borrow y
+  await call tick()
+  end r
+  drop x
+  drop y
+}
+
+func unnamed_owned_part_forgotten(c: bool) {
+  t1: Tok = make Tok(id: const 1)
+  t2: Tok = make Tok(id: const 2)
+  w: TT = make TT(t: move t1, u: move t2, n: const 3)
+  x: i64 = move w.n
+  if c { } else { } [held: w.t]
+  drop w
+}
+
+func ref_redeclared_in_branch(c: bool) uses (suspend) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  r: ref Pair = borrow y
+  x: Pair = make Pair(a: const 3, b: const 4)
+  if c {
+    end r
+    r: ref Pair = borrow y
+  } else { } [held: x, y] [loans: r = y]
+  await call tick()
+  end r
+  drop x
+  drop y
+}
+
+func copy_forgotten_after_loop(p: Pair take) {
+  r: ref Pair = borrow p
+  i: i64 = const 0
+  loop L [held: p, i] [loans: r = p] {
+    r2: ref Pair = copy r
+    break L
+  } [held: p, i] [loans: r = p]
+  t: i64 = copy *r2.a
+  end r
+  drop p
+}
+
+func copy_of_live_loan_forgotten(p: Pair take, q: Pair take, c: bool) {
+  r: ref Pair = borrow p
+  local r2: ref Pair
+  if c {
+    s: ref Pair = borrow q
+    r2 = copy s
+    end s
+  } else {
+    r2 = copy r
+  } [held: p, q] [loans: r = p]
+  t: i64 = copy *r2.a
+  end r
+  drop p
+  drop q
+}
+
+func copy_redeclared_after_merge(c: bool) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  r: ref Pair = borrow y
+  r2: ref Pair = copy r
+  if c { } else { } [held: y] [loans: r = y]
+  local r2: ref Pair
+  t: i64 = copy *r2.a
+  end r
+  drop y
+}
+
+func copy_rebound_after_merge(c: bool) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  r: ref Pair = borrow y
+  r2: ref Pair = copy r
+  if c { } else { } [held: y] [loans: r = y]
+  r2 = copy r
+  r3: ref Pair = move r2
+  t: i64 = copy *r2.a
+  end r
+  drop y
+}
+
+func copy_of_ended_loan(c: bool) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  r: ref Pair = borrow y
+  r2: ref Pair = copy r
+  if c {
+    end r
+  } else {
+    end r
+  } [held: y]
+  t: i64 = copy *r2.a
+  drop y
+}
+
 func holder_redeclared_after_merge(c: bool) {
   x: i64 = const 1
   r: ref i64 = borrow x
@@ -1537,9 +1675,7 @@ func holder_redeclared_after_merge(c: bool) {
 
 #[test]
 fn every_borrow_spoil_is_rejected_with_its_message() {
-    each_case_rejected(
-        BORROW_SPOILS,
-        &[
+    let cases: &[(&str, &str)] = &[
             // убран end перед доступом к месту под займом или перенесён после него
             (
                 "end_removed_before_move",
@@ -1797,7 +1933,7 @@ fn every_borrow_spoil_is_rejected_with_its_message() {
             ),
             (
                 "write_undeclared",
-                "запись в x: x на этом пути не объявлена",
+                "запись в x: у x нет места объявления на этом пути",
             ),
             (
                 "redeclared_in_branch",
@@ -1811,8 +1947,58 @@ fn every_borrow_spoil_is_rejected_with_its_message() {
                 "exits_order_differs",
                 "на выходе из цикла L через break: a и b объявлены не в том порядке",
             ),
-        ],
-    );
+            // ослабления нового кода, которые тесты не ловили, — случаи повторного ревью
+            (
+                "ref_holders_order_differs",
+                "в конце ветки else: r и q объявлены не в том порядке, что на другом пути в слияние",
+            ),
+            (
+                "redeclared_in_nested_branch",
+                "x объявлена до ветвления или цикла и заново внутри него",
+            ),
+            (
+                "ref_write_without_site",
+                "запись в r: у r нет места объявления на этом пути",
+            ),
+            (
+                "unnamed_owned_part_forgotten",
+                "в конце ветки then: в w.u непростое значение, а записанное состояние его не называет",
+            ),
+            (
+                "ref_redeclared_in_branch",
+                "r объявлена до ветвления или цикла и заново внутри него",
+            ),
+            (
+                "copy_forgotten_after_loop",
+                "r2 не держит ссылки: копию ссылки займа r забыли при слиянии — после слияния заём держит r",
+            ),
+            // копия займа, который кончился до слияния, объяснения не даёт, а живого — даёт
+            (
+                "copy_of_live_loan_forgotten",
+                "r2 не держит ссылки: копию ссылки займа r забыли при слиянии",
+            ),
+            ("copy_redeclared_after_merge", "r2 не держит ссылки"),
+            ("copy_rebound_after_merge", "r2 не держит ссылки"),
+            ("copy_of_ended_loan", "r2 не держит ссылки"),
+        ];
+    each_case_rejected(BORROW_SPOILS, cases);
+    // сообщение целиком: копию, объявленную или привязанную заново после слияния, и копию
+    // займа, кончившегося до него, слиянием не объясняют
+    let full = module(BORROW_SPOILS);
+    let names: Vec<&str> = cases.iter().map(|c| c.0).collect();
+    for case in [
+        "copy_redeclared_after_merge",
+        "copy_rebound_after_merge",
+        "copy_of_ended_loan",
+    ] {
+        match verify(&only(&full, &names, Some(case))) {
+            Err(e) if e.message == "r2 не держит ссылки" => {}
+            other => panic!(
+                "{}: ожидалось «r2 не держит ссылки», а вышло {:?}",
+                case, other
+            ),
+        }
+    }
 }
 
 /// Ссылки бывают только у переменных функции и в её результате, а результат-ссылка ведёт

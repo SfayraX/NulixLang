@@ -1513,6 +1513,23 @@ fn cancelling_at_an_await_destroys_the_state_in_order() {
             n
         );
     }
+    // x и y объявлены на всех путях в одном порядке, и во внутреннем слиянии тоже
+    for c in [true, false] {
+        for d in [true, false] {
+            assert_eq!(
+                cancelled(
+                    &m,
+                    "nested_fresh_order",
+                    vec![Value::Bool(c), Value::Bool(d)],
+                    1
+                ),
+                log(&["nested_fresh_order: drop y", "nested_fresh_order: drop x"]),
+                "c = {}, d = {}",
+                c,
+                d
+            );
+        }
+    }
     // перенесённая ссылка держит заём: он кончается у неё, а не в порядке начала заёмов
     for c in [true, false] {
         assert_eq!(

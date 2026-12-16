@@ -825,6 +825,9 @@ struct Count {
     under_read: usize,
 }
 
+/// Держатели ссылок и живые заёмы одного пути в слиянии — для сообщения о забытой копии.
+type PathRefs = (PMap<Hold>, PMap<Live>);
+
 /// Что держат переменные функции и какие заёмы живы. Всё — постоянные деревья по номерам
 /// имён и путей (`pmap.rs`, `Ids`): ветка получает копию за одну ссылку, а слияние сверяет
 /// записанное, не обходя всего, что держится.
@@ -847,9 +850,9 @@ struct St {
     /// переменные уничтожаются в порядке, обратном объявлению (10.4), и правила ниже делают его
     /// порядком этих мест на любом пути.
     site: PMap<u64>,
-    /// Держатели ссылок на путях, которые пришли в последнее слияние, — только для сообщения
-    /// о копии ссылки, забытой при слиянии. Копируется одной ссылкой.
-    merged: Option<Rc<Vec<PMap<Hold>>>>,
+    /// Держатели ссылок и живые заёмы на путях, которые пришли в последнее слияние, — только
+    /// для сообщения о копии ссылки, забытой при слиянии. Копируется одной ссылкой.
+    merged: Option<Rc<Vec<PathRefs>>>,
     /// Переменные, объявленные или привязанные к займу после этого слияния.
     rebound: PMap<()>,
 }
@@ -1013,8 +1016,8 @@ struct LoopFrame {
     /// Переменные, объявленные в теле и держащие значение после цикла, — в порядке объявления
     /// на пути первого выхода.
     exit: Option<Vec<usize>>,
-    /// Держатели ссылок на путях выхода — для сообщений после цикла.
-    exits: Vec<PMap<Hold>>,
+    /// Держатели ссылок и живые заёмы на путях выхода — для сообщений после цикла.
+    exits: Vec<PathRefs>,
 }
 
 /// Известный вариант места: внутри ветки `case` и после `switch`, к слиянию которого дошла
@@ -1213,14 +1216,17 @@ impl<'d, 'm> Body<'d, 'm> {
             .is_some_and(|t| self.ordered(t))
     }
 
-    /// Непростое значение или ссылку пишут только в переменную, объявленную на этом пути:
-    /// иначе при отмене в `await` её уничтожали бы на одних путях и не уничтожали на других.
+    /// Непростое значение или ссылку пишут только в переменную с местом объявления на этом
+    /// пути: иначе при отмене в `await` её уничтожали бы на одних путях и не уничтожали на
+    /// других, а у переменных, объявленных в ветках в разном порядке, порядок зависел бы от
+    /// пути. Место даёт объявление; после слияния оно остаётся у переменной, объявленной до
+    /// ветвления или державшей в слиянии значение.
     fn declared_here(&self, st: &St, base: &str, what: &str) -> R<()> {
         match self.ids.find(base).and_then(|id| st.site.get(id)) {
             Some(_) => Ok(()),
             None => self.fail(format!(
-                "{}: {} на этом пути не объявлена — значение непростого типа или ссылку пишут только в объявленную переменную",
-                what, base
+                "{}: у {} нет места объявления на этом пути — значение непростого типа или ссылку пишут только в переменную, объявленную на пути; после слияния место остаётся у объявленной до ветвления или державшей в слиянии значение — объявите {} заново",
+                what, base, base
             )),
         }
     }
@@ -2144,9 +2150,14 @@ impl<'d, 'm> Body<'d, 'm> {
         if st.rebound.get(id).is_some() {
             return String::new();
         }
+        // копия займа, живого на своём пути в слиянии и живого сейчас; копии займов, которые
+        // кончились до слияния, этого объяснения не дают
         let held = st.merged.as_ref().and_then(|maps| {
-            maps.iter()
-                .find_map(|m| m.get(id).map(|h| self.ids.text(h.loan)))
+            maps.iter().find_map(|(refs, loans)| {
+                let h = refs.get(id)?;
+                let at_merge = loans.get(h.loan).is_some_and(|l| l.seq == h.seq);
+                (at_merge && st.loans.get(h.loan).is_some()).then(|| self.ids.text(h.loan))
+            })
         });
         match held {
             Some(loan) if loan != var => format!(
@@ -3178,7 +3189,11 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
                 // копии ссылок до слияния — только для сообщения о забытой копии
                 if ends.iter().any(|(_, s)| s.refs.len() > 0) {
-                    r.merged = Some(Rc::new(ends.iter().map(|(_, s)| s.refs.clone()).collect()));
+                    r.merged = Some(Rc::new(
+                        ends.iter()
+                            .map(|(_, s)| (s.refs.clone(), s.loans.clone()))
+                            .collect(),
+                    ));
                 }
                 *st = r;
                 Ok(true)
@@ -3381,7 +3396,9 @@ impl<'d, 'm> Body<'d, 'm> {
                 ends.push(("через break", &st.site));
                 let order = self.settle_sites(&head, &ends, &live, &context)?;
                 self.loops[i].exit = Some(order);
-                self.loops[i].exits.push(st.refs.clone());
+                self.loops[i]
+                    .exits
+                    .push((st.refs.clone(), st.loans.clone()));
                 self.loops[i].after = Some(after);
                 return Ok(false);
             }
@@ -3751,7 +3768,7 @@ impl<'d, 'm> Body<'d, 'm> {
         // переменные непростого типа и ссылки, объявленные до него
         h.site = st.site.clone();
         if st.refs.len() > 0 {
-            h.merged = Some(Rc::new(vec![st.refs.clone()]));
+            h.merged = Some(Rc::new(vec![(st.refs.clone(), st.loans.clone())]));
         }
         let context = format!("на входе в цикл {}:", label);
         for v in self.live_after(&h) {
@@ -3829,7 +3846,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 for v in frame.exit.unwrap_or_default() {
                     a.site.insert(v, self.next_site());
                 }
-                if frame.exits.iter().any(|r| r.len() > 0) {
+                if frame.exits.iter().any(|(r, _)| r.len() > 0) {
                     a.merged = Some(Rc::new(frame.exits));
                 }
                 *st = a;

@@ -503,3 +503,44 @@ func moved_read_refs(a: Pair, b: Pair, c: bool) uses (suspend) {
   end r2
   end s2
 }
+
+; Переменная тела держит значение после цикла, а после цикла — слияние, где она названа: место
+; объявления после выхода из цикла у неё есть (случай повторного ревью).
+func body_var_merged_after_loop(c: bool) uses (suspend) {
+  i: i64 = const 0
+  loop L [held: i] {
+    a: Pair = make Pair(a: copy i, b: const 6)
+    i = add.i64(copy i, const 1)
+    d: bool = lt.i64(copy i, const 3)
+    if d { } else {
+      break L
+    } [held: a, i]
+    drop a
+  } [held: a]
+  if c {
+    await call tick()
+  } else { } [held: a]
+  await call tick()
+  drop a
+}
+
+; x и y объявлены во внутреннем if на обоих путях в одном порядке, а на другом пути внешнего
+; if — прямо, в том же порядке: новые места после внутреннего слияния идут в этом порядке
+; (случай повторного ревью).
+func nested_fresh_order(c: bool, d: bool) uses (suspend) {
+  if c {
+    if d {
+      x: Pair = make Pair(a: const 1, b: const 1)
+      y: Pair = make Pair(a: const 2, b: const 2)
+    } else {
+      x: Pair = make Pair(a: const 3, b: const 3)
+      y: Pair = make Pair(a: const 4, b: const 4)
+    } [held: x, y]
+  } else {
+    x: Pair = make Pair(a: const 5, b: const 5)
+    y: Pair = make Pair(a: const 6, b: const 6)
+  } [held: x, y]
+  await call tick()
+  drop y
+  drop x
+}
