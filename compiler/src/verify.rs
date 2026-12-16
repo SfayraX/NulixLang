@@ -828,6 +828,12 @@ struct Count {
 /// Держатели ссылок и живые заёмы одного пути в слиянии — для сообщения о забытой копии.
 type PathRefs = (PMap<Hold>, PMap<Live>);
 
+/// Тип неизвестного имени — для `ty_of`.
+static UNIT: Type = Type::Unit;
+
+/// Простой ли тип переменной и сколько у значения частей и непростых частей (`root_info`).
+type RootInfo = (bool, Option<(usize, usize)>);
+
 /// Что держат переменные функции и какие заёмы живы. Всё — постоянные деревья по номерам
 /// имён и путей (`pmap.rs`, `Ids`): ветка получает копию за одну ссылку, а слияние сверяет
 /// записанное, не обходя всего, что держится.
@@ -1054,6 +1060,8 @@ struct Body<'d, 'm> {
     result: Type,
     /// Типы параметров и переменных, объявленных выше по тексту.
     types: HashMap<String, Type>,
+    /// `root_info` по номеру имени переменной.
+    roots: RefCell<HashMap<usize, RootInfo>>,
     modes: HashMap<String, Mode>,
     loops: Vec<LoopFrame>,
     /// Номер цикла в `loops` по метке: метки вложенных циклов не повторяются.
@@ -1087,6 +1095,7 @@ impl<'d, 'm> Body<'d, 'm> {
             what,
             result,
             types: HashMap::new(),
+            roots: RefCell::new(HashMap::new()),
             modes: HashMap::new(),
             loops: Vec::new(),
             labels: HashMap::new(),
@@ -1209,11 +1218,7 @@ impl<'d, 'm> Body<'d, 'm> {
 
     /// То же по номеру имени переменной.
     fn ordered_id(&self, id: usize) -> bool {
-        let texts = self.ids.texts.borrow();
-        texts
-            .get(id)
-            .and_then(|name| self.types.get(name.as_str()))
-            .is_some_and(|t| self.ordered(t))
+        self.ordered(self.ty_by_id(id))
     }
 
     /// Непростое значение или ссылку пишут только в переменную с местом объявления на этом
@@ -1357,7 +1362,7 @@ impl<'d, 'm> Body<'d, 'm> {
     fn put_held(&self, st: &mut St, name: &str, h: Held) {
         let ty = self.ty_of(name);
         let id = self.ids.name(name);
-        if self.has_owned(&h, &ty) {
+        if self.has_owned(&h, ty) {
             st.owning.insert(id, ());
         } else {
             st.owning.remove(id);
@@ -1401,8 +1406,30 @@ impl<'d, 'm> Body<'d, 'm> {
             && p.odd.entries().iter().all(|(_, c)| **c != p.filler())
     }
 
-    fn ty_of(&self, name: &str) -> Type {
-        self.types.get(name).cloned().unwrap_or(Type::Unit)
+    /// Тип переменной — ссылкой, без копии: у широкого кортежа копия стоила бы обхода.
+    fn ty_of(&self, name: &str) -> &Type {
+        self.types.get(name).unwrap_or(&UNIT)
+    }
+
+    /// То же по номеру имени — без строки имени.
+    fn ty_by_id(&self, id: usize) -> &Type {
+        let texts = self.ids.texts.borrow();
+        match texts.get(id) {
+            Some(name) => self.types.get(name.as_str()).unwrap_or(&UNIT),
+            None => &UNIT,
+        }
+    }
+
+    /// Простой ли тип переменной и сколько у её значения частей и непростых частей — один раз
+    /// на переменную: у широкого кортежа это обход всех элементов, а тип переменной один на всю
+    /// функцию.
+    fn root_info(&self, id: usize, ty: &Type) -> RootInfo {
+        if let Some(&v) = self.roots.borrow().get(&id) {
+            return v;
+        }
+        let v = (self.d.is_copy(ty), self.d.parts_of(ty));
+        self.roots.borrow_mut().insert(id, v);
+        v
     }
 
     fn func(&self, name: &str) -> R<&'m Func> {
@@ -1510,10 +1537,10 @@ impl<'d, 'm> Body<'d, 'm> {
         };
         let (p, k) = match *first {
             Step::Field(k) | Step::Pos(k) => {
-                let Some((n, owned)) = self.d.parts_of(ty) else {
-                    return self.fail("путь не подходит к значению".to_string());
-                };
                 if matches!(h, Held::Full | Held::Empty) {
+                    let Some((n, owned)) = self.d.parts_of(ty) else {
+                        return self.fail("путь не подходит к значению".to_string());
+                    };
                     *h = Held::Parts(Parts::new(n, *h == Held::Full, owned));
                 }
                 match h {
@@ -1557,6 +1584,7 @@ impl<'d, 'm> Body<'d, 'm> {
     fn set(&self, st: &mut St, base: &str, steps: &[Step], new: Held) -> R<()> {
         let ty = self.ty_of(base);
         let id = self.ids.name(base);
+        let (copy, parts) = self.root_info(id, ty);
         if st.held.get(id).is_none() {
             st.held.insert(id, Held::Empty);
         }
@@ -1564,10 +1592,19 @@ impl<'d, 'm> Body<'d, 'm> {
             Some(h) => h,
             None => return self.fail("состояние переменной потеряно".to_string()),
         };
-        self.set_at(h, &ty, steps, new)?;
-        debug_assert!(self.parts_consistent(h, &ty), "счётчики частей {}", base);
+        // целое или пустое значение делится на части по счётчикам корня, без обхода типа
+        if let (Some(Step::Field(_) | Step::Pos(_)), Some((n, owned))) = (steps.first(), parts) {
+            if matches!(h, Held::Full | Held::Empty) {
+                *h = Held::Parts(Parts::new(n, *h == Held::Full, owned));
+            }
+        }
+        self.set_at(h, ty, steps, new)?;
+        debug_assert!(self.parts_consistent(h, ty), "счётчики частей {}", base);
         // непростое ли значение — по корню: у частей это счётчик
-        let after = self.has_owned(h, &ty);
+        let after = match h {
+            Held::Full => !copy,
+            _ => self.has_owned(h, ty),
+        };
         let empty = *h == Held::Empty;
         if after {
             st.owning.insert(id, ());
@@ -1598,7 +1635,7 @@ impl<'d, 'm> Body<'d, 'm> {
             // по счётчику непростое значение есть; сообщение называет первое по имени
             let mut first = None;
             for (name, h) in self.held_by_name(st) {
-                if let Some(at) = self.first_owned(h, &self.ty_of(&name), name.clone()) {
+                if let Some(at) = self.first_owned(h, self.ty_of(&name), name.clone()) {
                     first = Some(at);
                     break;
                 }
@@ -1736,11 +1773,11 @@ impl<'d, 'm> Body<'d, 'm> {
         let mut named = 0;
         for (id, rh) in r.held.entries() {
             let sh = s.held.get(id).unwrap_or(&Held::Empty);
-            let ty = self.ty_of(&self.ids.text(id));
-            if !self.fits_ok(sh, rh, &ty) {
+            let ty = self.ty_by_id(id);
+            if !self.fits_ok(sh, rh, ty) {
                 return false;
             }
-            if self.has_owned(sh, &ty) {
+            if self.has_owned(sh, ty) {
                 named += 1;
             }
         }
@@ -1772,7 +1809,7 @@ impl<'d, 'm> Body<'d, 'm> {
         for name in &names {
             let sh = self.held_of(s, name).unwrap_or(&Held::Empty);
             let rh = self.held_of(r, name).unwrap_or(&Held::Empty);
-            if let Err(e) = self.fits(sh, rh, &self.ty_of(name), name) {
+            if let Err(e) = self.fits(sh, rh, self.ty_of(name), name) {
                 return self.fail(format!("{}: {}", context, e));
             }
         }
@@ -2571,14 +2608,16 @@ impl<'d, 'm> Body<'d, 'm> {
     /// переменной-номера проверяется значение.
     fn place_path(&self, st: &St, p: &Place, indices: bool) -> R<(Vec<Step>, Type)> {
         let text = ir_text::place(p);
-        let mut ty = match self.types.get(&p.base) {
-            Some(t) => t.clone(),
+        // тип идёт ссылкой по пути, копируется только итог: у широкого кортежа копия на каждом
+        // обращении стоила бы обхода
+        let mut ty: &Type = match self.types.get(&p.base) {
+            Some(t) => t,
             None => return self.fail(format!("нет переменной {}", p.base)),
         };
         if p.deref {
             // место через ссылку: держатель живого займа, путь — от места, на которое она ведёт
             ty = match ty {
-                Type::Ref { target, .. } => *target,
+                Type::Ref { target, .. } => target,
                 _ => return self.fail(format!("{} — не ссылка, места {} нет", p.base, text)),
             };
             self.holding(st, &p.base)?;
@@ -2587,11 +2626,11 @@ impl<'d, 'm> Body<'d, 'm> {
         let mut steps = Vec::new();
         let mut i = 0;
         while i < p.path.len() {
-            let (step, next) = match (&p.path[i], &ty) {
+            let (step, next): (Step, &Type) = match (&p.path[i], ty) {
                 (Seg::Field(f), Type::Named(n)) if self.d.structs.contains_key(n.as_str()) => {
                     let s = self.d.structs[n.as_str()];
                     match self.d.field(n, f) {
-                        Some(k) => (Step::Field(k), s.fields[k].ty.clone()),
+                        Some(k) => (Step::Field(k), &s.fields[k].ty),
                         None => return bad(),
                     }
                 }
@@ -2626,10 +2665,10 @@ impl<'d, 'm> Body<'d, 'm> {
                     }
                     i += 1;
                     match (&e.variants[vi].payload, p.path.get(i)) {
-                        (Payload::One(t), Some(Seg::Pos(0))) => (Step::Variant(vi, 0), t.clone()),
+                        (Payload::One(t), Some(Seg::Pos(0))) => (Step::Variant(vi, 0), t),
                         (Payload::Fields(fs), Some(Seg::Field(name))) => {
                             match self.d.payload_field(n, vi, name) {
-                                Some(k) => (Step::Variant(vi, k), fs[k].ty.clone()),
+                                Some(k) => (Step::Variant(vi, k), &fs[k].ty),
                                 None => return bad(),
                             }
                         }
@@ -2637,7 +2676,7 @@ impl<'d, 'm> Body<'d, 'm> {
                     }
                 }
                 (Seg::Pos(k), Type::Tuple(ts)) if (*k as usize) < ts.len() => {
-                    (Step::Pos(*k as usize), ts[*k as usize].clone())
+                    (Step::Pos(*k as usize), &ts[*k as usize])
                 }
                 (Seg::Elem(index), Type::Array(t, _)) => {
                     if let Index::Var(v) = index {
@@ -2656,7 +2695,7 @@ impl<'d, 'm> Body<'d, 'm> {
                             self.access(st, &var, Use::Read, &format!("номер элемента {}", v))?;
                         }
                     }
-                    (Step::Elem, t.as_ref().clone())
+                    (Step::Elem, &**t)
                 }
                 _ => return bad(),
             };
@@ -2664,7 +2703,7 @@ impl<'d, 'm> Body<'d, 'm> {
             ty = next;
             i += 1;
         }
-        Ok((steps, ty))
+        Ok((steps, ty.clone()))
     }
 
     /// Объявление: у переменной один тип на всю функцию, параметр заново не объявляется.
