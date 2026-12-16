@@ -106,24 +106,39 @@ impl<V: Clone> PMap<V> {
         }
     }
 
-    /// Номера, по которым это отображение и `other` могут различаться. Поддеревья, общие у
-    /// двух копий одного отображения, пропускаются по `Rc::ptr_eq`, поэтому время — по тому, что
-    /// изменилось с тех пор, как копии разошлись, а не по размеру отображений. Номер, значения по
-    /// которому равны, но лежат в разных узлах, тоже попадает в итог: его лишь сверят ещё раз.
-    pub fn diff_keys(&self, other: &PMap<V>) -> Vec<usize> {
-        let mut out = Vec::new();
+    /// Номера, по которым это отображение и `other` могут различаться, — не больше `limit`.
+    /// Поддеревья, общие у двух копий одного отображения, пропускаются по `Rc::ptr_eq`, поэтому
+    /// время — по тому, что изменилось с тех пор, как копии разошлись, а не по размеру
+    /// отображений. Номер, значения по которому равны, но лежат в разных узлах, тоже попадает в
+    /// итог: его лишь сверят ещё раз. `false` — различий больше `limit`: обход прерван, и время
+    /// не больше, чем на `limit` номеров, — так сверка по различиям не дороже сверки целиком,
+    /// когда копии разошлись далеко.
+    pub fn diff_keys_within(&self, other: &PMap<V>, limit: usize, out: &mut Vec<usize>) -> bool {
         let (mut a, mut b) = (self.root.as_ref(), other.root.as_ref());
         let (mut da, mut db) = (self.depth, other.depth);
         // у более глубокого дерева номера вне ветви 0 корня есть только в нём
         while da > db {
-            a = descend(a, &mut out);
+            match descend(a, limit, out) {
+                Some(next) => a = next,
+                None => return false,
+            }
             da -= 1;
         }
         while db > da {
-            b = descend(b, &mut out);
+            match descend(b, limit, out) {
+                Some(next) => b = next,
+                None => return false,
+            }
             db -= 1;
         }
-        diff_into(a, b, 0, &mut out);
+        diff_into(a, b, 0, limit, out)
+    }
+
+    /// Все различия — для тестов.
+    #[cfg(test)]
+    pub fn diff_keys(&self, other: &PMap<V>) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.diff_keys_within(other, usize::MAX, &mut out);
         out
     }
 
@@ -164,54 +179,71 @@ fn put<V: Clone>(slot: &mut Option<Rc<Node<V>>>, key: usize, level: u32, value: 
     existed
 }
 
-/// Спуск по ветви 0 корня: номера остальных ветвей — в итог (`diff_keys`).
-fn descend<'a, V>(node: Option<&'a Rc<Node<V>>>, out: &mut Vec<usize>) -> Option<&'a Rc<Node<V>>> {
+/// Спуск по ветви 0 корня: номера остальных ветвей — в итог (`diff_keys_within`). Внешнее
+/// `None` — номеров больше `limit`.
+#[allow(clippy::type_complexity)]
+fn descend<'a, V>(
+    node: Option<&'a Rc<Node<V>>>,
+    limit: usize,
+    out: &mut Vec<usize>,
+) -> Option<Option<&'a Rc<Node<V>>>> {
     match node.map(|n| &**n) {
         Some(Node::Inner(children)) => {
             for (d, c) in children.iter().enumerate().skip(1) {
                 if let Some(c) = c {
-                    keys_into(c, d, out);
+                    if !keys_into(c, d, limit, out) {
+                        return None;
+                    }
                 }
             }
-            children[0].as_ref()
+            Some(children[0].as_ref())
         }
-        _ => None,
+        _ => Some(None),
     }
 }
 
-/// Номера двух поддеревьев одного уровня, которые могут различаться (`diff_keys`).
+/// Номера двух поддеревьев одного уровня, которые могут различаться (`diff_keys_within`);
+/// `false` — их больше `limit`.
 fn diff_into<V>(
     a: Option<&Rc<Node<V>>>,
     b: Option<&Rc<Node<V>>>,
     prefix: usize,
+    limit: usize,
     out: &mut Vec<usize>,
-) {
+) -> bool {
     match (a, b) {
-        (None, None) => {}
-        (Some(x), Some(y)) if Rc::ptr_eq(x, y) => {}
-        (Some(x), None) | (None, Some(x)) => keys_into(x, prefix, out),
+        (None, None) => true,
+        (Some(x), Some(y)) if Rc::ptr_eq(x, y) => true,
+        (Some(x), None) | (None, Some(x)) => keys_into(x, prefix, limit, out),
         (Some(x), Some(y)) => match (&**x, &**y) {
-            (Node::Inner(cx), Node::Inner(cy)) => {
-                for d in 0..FAN {
-                    diff_into(cx[d].as_ref(), cy[d].as_ref(), (prefix << BITS) | d, out);
-                }
+            (Node::Inner(cx), Node::Inner(cy)) => (0..FAN).all(|d| {
+                diff_into(
+                    cx[d].as_ref(),
+                    cy[d].as_ref(),
+                    (prefix << BITS) | d,
+                    limit,
+                    out,
+                )
+            }),
+            _ => {
+                out.push(prefix);
+                out.len() <= limit
             }
-            _ => out.push(prefix),
         },
     }
 }
 
-/// Все номера поддерева.
-fn keys_into<V>(node: &Node<V>, prefix: usize, out: &mut Vec<usize>) {
+/// Все номера поддерева; `false` — их больше `limit`.
+fn keys_into<V>(node: &Node<V>, prefix: usize, limit: usize, out: &mut Vec<usize>) -> bool {
     match node {
-        Node::Leaf(_) => out.push(prefix),
-        Node::Inner(children) => {
-            for (d, c) in children.iter().enumerate() {
-                if let Some(c) = c {
-                    keys_into(c, (prefix << BITS) | d, out);
-                }
-            }
+        Node::Leaf(_) => {
+            out.push(prefix);
+            out.len() <= limit
         }
+        Node::Inner(children) => children.iter().enumerate().all(|(d, c)| match c {
+            Some(c) => keys_into(c, (prefix << BITS) | d, limit, out),
+            None => true,
+        }),
     }
 }
 
@@ -315,5 +347,12 @@ mod tests {
         let d = a.diff_keys(&b);
         assert!(d.contains(&7) && d.contains(&70_000) && d.contains(&250_000));
         assert!(d.len() <= 3 * super::FAN, "различий {}", d.len());
+        // далеко разошедшиеся копии: обход прерывается на пределе
+        let fresh: PMap<u64> = PMap::default();
+        let mut out = Vec::new();
+        assert!(!a.diff_keys_within(&fresh, 10, &mut out));
+        assert!(out.len() <= 11);
+        let mut out = Vec::new();
+        assert!(a.diff_keys_within(&b, 10, &mut out));
     }
 }

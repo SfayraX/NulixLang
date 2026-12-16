@@ -1323,11 +1323,11 @@ impl<'d, 'm> Body<'d, 'm> {
     }
 
     /// Одни ли места объявления у переменных `inside` (по возрастанию номера) в двух копиях
-    /// мест: время — по различиям копий.
+    /// мест: время — по различиям копий, но не больше, чем на сами `inside`.
     fn same_sites(a: &PMap<u64>, b: &PMap<u64>, inside: &[usize]) -> bool {
-        a.diff_keys(b)
-            .into_iter()
-            .all(|k| inside.binary_search(&k).is_err())
+        let mut keys = Vec::new();
+        a.diff_keys_within(b, inside.len() + 16, &mut keys)
+            && keys.into_iter().all(|k| inside.binary_search(&k).is_err())
     }
 
     /// Новый живой заём: у родителя — ещё один перезаём, у места — ещё один заём.
@@ -1797,7 +1797,7 @@ impl<'d, 'm> Body<'d, 'm> {
     /// целиком.
     fn fits_state_after(&self, prev: Option<&St>, s: &St, r: &St, context: &str) -> R<()> {
         if let Some(p) = prev {
-            if self.fits_like(p, s, r) {
+            if self.fits_like(p, s, r) == Some(true) {
                 debug_assert!(self.fits_quickly(s, r), "сверка по различиям: {}", context);
                 return Ok(());
             }
@@ -1808,21 +1808,31 @@ impl<'d, 'm> Body<'d, 'm> {
     /// Сходятся ли с записанным номера, по которым `s` отличается от `prev`; `prev` с ним уже
     /// сошёлся. Место сверяется по одному (`fits_ok`; неназванное — как пустое); заём — по
     /// своему номеру: он жив и там, и там, того же вида, на том же месте, и держит его
-    /// переменная с его именем, — или не жив нигде.
-    fn fits_like(&self, prev: &St, s: &St, r: &St) -> bool {
-        for id in prev.held.diff_keys(&s.held) {
+    /// переменная с его именем, — или не жив нигде. `None` — различий больше, чем в записанном
+    /// состоянии: тогда дешевле сверить целиком.
+    fn fits_like(&self, prev: &St, s: &St, r: &St) -> Option<bool> {
+        let limit = r.held.len() + r.loans.len() + 16;
+        let mut held = Vec::new();
+        if !prev.held.diff_keys_within(&s.held, limit, &mut held) {
+            return None;
+        }
+        for id in held {
             let sh = s.held.get(id).unwrap_or(&Held::Empty);
             let rh = r.held.get(id).unwrap_or(&Held::Empty);
             if !self.fits_ok(sh, rh, self.ty_by_id(id)) {
-                return false;
+                return Some(false);
             }
         }
         // держатель меняется вместе с записью займа (`holders`), так что различия `refs` —
         // запас: без них сверка та же
-        let mut ids = prev.loans.diff_keys(&s.loans);
-        ids.extend(prev.refs.diff_keys(&s.refs));
-        ids.into_iter()
-            .all(|id| match (r.loans.get(id), s.loans.get(id)) {
+        let mut ids = Vec::new();
+        if !prev.loans.diff_keys_within(&s.loans, limit, &mut ids)
+            || !prev.refs.diff_keys_within(&s.refs, 2 * limit, &mut ids)
+        {
+            return None;
+        }
+        Some(ids.into_iter().all(|id| {
+            match (r.loans.get(id), s.loans.get(id)) {
                 (Some(rl), Some(sl)) => {
                     sl.mutable == rl.mutable
                         && sl.place == rl.place
@@ -1832,7 +1842,8 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
                 (None, None) => true,
                 _ => false,
-            })
+            }
+        }))
     }
 
     /// Сверка по записанному: каждое записанное место и каждый записанный заём сходятся, а
