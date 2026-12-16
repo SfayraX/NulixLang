@@ -328,14 +328,14 @@ pub enum Operand {
 
 /// Место: переменная и путь внутрь неё — поле, номер в кортеже или варианте, элемент массива.
 /// `deref` — опыт шага 3: место начинается с того, на что ведёт ссылка в переменной, `*r.x`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Place {
     pub base: String,
     pub deref: bool,
     pub path: Vec<Seg>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Seg {
     /// `.имя` — поле записи, вариант перечисления или поле варианта.
     Field(String),
@@ -345,7 +345,7 @@ pub enum Seg {
     Elem(Index),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Index {
     Var(String),
     Lit(u64),

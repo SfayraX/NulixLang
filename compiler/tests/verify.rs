@@ -209,6 +209,11 @@ const INVALID_CASES: &[(&str, &str)] = &[
     ("overwrite", "в t ещё есть непростое значение: сначала drop"),
     ("leak", "значение в t не отдано и не уничтожено"),
     ("half_leak", "значение в p.1 не отдано и не уничтожено"),
+    // находка независимого ревью шага 3, 7 декабря 2026
+    (
+        "forget_simple_part",
+        "в p целое непростое значение, а записанное состояние называет только его части",
+    ),
     ("no_return", "конец тела достижим, а результат i64"),
     ("bare_return", "return без значения, а результат i64"),
     ("no_case", "switch x неполон"),
@@ -760,6 +765,16 @@ struct Cell { v: i64 }
 
 copy enum Opt { Some(i64), None }
 
+copy struct Duo { v: i64, w: i64 }
+
+copy enum Three { X, Y, Z }
+
+struct Tok { id: i64 }
+
+struct TT { t: Tok, u: Tok, n: i64 }
+
+func tick() uses (suspend) { }
+
 func bump_cell(c: Cell mut) {
   t0: i64 = copy c.v
   c.v = add.i64(copy t0, const 1)
@@ -773,6 +788,10 @@ func first(a: Array[i64, 4]) -> ref(a) i64 {
 func pick(a: Array[i64, 4] mut, i: i64) -> mut ref(a) i64 {
   m: mut ref i64 = borrow mut a[i]
   return move m
+}
+
+func peek(x: i64) -> i64 {
+  return copy x
 }
 
 func end_removed_before_move(p: Pair take) -> i64 {
@@ -1191,13 +1210,481 @@ func variant_after_mut_reborrow(o: Opt take) -> i64 {
   drop o
   return copy out
 }
+
+func refill_simple_part(p: Pair take) {
+  x: i64 = move p.b
+  p.b = const 1
+}
+
+func stale_copy_new_loan() -> i64 {
+  x: i64 = const 1
+  y: i64 = const 2
+  r: ref i64 = borrow x
+  r2: ref i64 = copy r
+  end r
+  r: ref i64 = borrow y
+  t0: i64 = copy *r2
+  end r
+  return copy t0
+}
+
+func moved_holder_redeclared() {
+  x: i64 = const 1
+  m: mut ref i64 = borrow mut x
+  m2: mut ref i64 = move m
+  local m2: mut ref i64
+  crash "конец"
+}
+
+func else_rewrites_variant(e: Opt take, k: Three) -> i64 {
+  switch e {
+    case Some {
+    }
+    case None {
+      return const 0
+    }
+  } [held: e]
+  switch k {
+    case X {
+    }
+    else {
+      e = make Opt.None
+    }
+  } [held: e]
+  t: i64 = copy e.Some.0
+  return copy t
+}
+
+func inner_continue_head() -> i64 {
+  x: i64 = const 1
+  i: i64 = const 0
+  loop L1 [held: i, x] {
+    c1: bool = lt.i64(copy i, const 1)
+    if c1 { } else {
+      break L1
+    } [held: i, x]
+    i = add.i64(copy i, const 1)
+    r: ref i64 = borrow x
+    loop L2 [held: i, x] [loans: r = x] {
+      t: i64 = copy *r
+      end r
+      continue L2
+    }
+  } [held: i, x]
+  return copy i
+}
+
+func whole_read_under_mut_part() -> i64 {
+  c: Duo = make Duo(v: const 1, w: const 2)
+  m: mut ref i64 = borrow mut c.v
+  t: Duo = copy c
+  *m = const 5
+  end m
+  return copy t.v
+}
+
+func merge_name_holds_other(c: bool) -> i64 {
+  x: i64 = const 1
+  y: i64 = const 2
+  r: ref i64 = borrow x
+  q: ref i64 = borrow y
+  r2: ref i64 = copy r
+  r = copy q
+  if c { } else { } [held: x, y] [loans: r = x, q = y]
+  t: i64 = copy *r
+  end r
+  end q
+  return copy t
+}
+
+func forgotten_copy_after_merge(c: bool) -> i64 {
+  x: i64 = const 1
+  r: ref i64 = borrow x
+  r2: ref i64 = copy r
+  if c { } else { } [held: x] [loans: r = x]
+  t0: i64 = copy *r2
+  end r
+  return copy t0
+}
+
+func order_differs_after_merge(c: bool) {
+  if c {
+    x: Pair = make Pair(a: const 1, b: const 1)
+    y: Pair = make Pair(a: const 2, b: const 2)
+  } else {
+    y: Pair = make Pair(a: const 2, b: const 2)
+    x: Pair = make Pair(a: const 1, b: const 1)
+  } [held: x, y]
+  drop x
+  drop y
+}
+
+func parts_order_differs_after_merge(c: bool) {
+  if c {
+    p: Pair = make Pair(a: const 1, b: const 2)
+    q: Pair = make Pair(a: const 3, b: const 4)
+    x: i64 = move p.b
+    y: i64 = move q.b
+  } else {
+    q: Pair = make Pair(a: const 3, b: const 4)
+    p: Pair = make Pair(a: const 1, b: const 2)
+    x: i64 = move p.b
+    y: i64 = move q.b
+  } [held: p.a, q.a]
+  p.b = const 5
+  q.b = const 6
+  drop p
+  drop q
+}
+
+func write_undeclared(c: bool) {
+  if c {
+    x: Pair = make Pair(a: const 1, b: const 1)
+    drop x
+  } else { } [held:]
+  x = make Pair(a: const 2, b: const 2)
+  drop x
+}
+
+func redeclared_in_branch(c: bool) {
+  x: Pair = make Pair(a: const 1, b: const 1)
+  if c {
+    drop x
+    x: Pair = make Pair(a: const 2, b: const 2)
+  } else { } [held: x]
+  drop x
+}
+
+func redeclared_in_loop() {
+  x: Pair = make Pair(a: const 1, b: const 1)
+  loop L [held: x] {
+    drop x
+    x: Pair = make Pair(a: const 2, b: const 2)
+    break L
+  } [held: x]
+  drop x
+}
+
+func exits_order_differs(c: bool) {
+  loop L [held:] {
+    a: Pair = make Pair(a: const 1, b: const 1)
+    if c {
+      b: Pair = make Pair(a: const 2, b: const 2)
+      break L
+    } else { } [held: a]
+    drop a
+    b: Pair = make Pair(a: const 3, b: const 3)
+    a: Pair = make Pair(a: const 4, b: const 4)
+    break L
+  } [held: a, b]
+  drop a
+  drop b
+}
+
+func stale_variant_after_rebind(e: Opt, e2: Opt) -> i64 {
+  r: ref Opt = borrow e
+  local out: i64
+  switch *r {
+    case Some {
+      end r
+      r = borrow e2
+      out = copy *r.Some.0
+      end r
+    }
+    case None {
+      end r
+      out = const 0
+    }
+  } [held: out]
+  return copy out
+}
+
+func parent_moved_written_under_child(c: Cell take) {
+  m: mut ref Cell = borrow mut c
+  r: ref i64 = borrow *m.v
+  m2: mut ref Cell = move m
+  *m2.v = const 1
+  end r
+  end m2
+  drop c
+}
+
+func borrow_wrong_type(p: Pair take) -> i64 {
+  r: ref i64 = borrow p
+  t0: i64 = copy *r
+  end r
+  drop p
+  return copy t0
+}
+
+func mut_under_read(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  m: mut ref i64 = borrow mut p.a
+  *m = const 5
+  end m
+  t0: i64 = copy *r
+  end r
+  drop p
+  return copy t0
+}
+
+func ref_from_deref(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  r2: ref i64 = copy *r
+  t0: i64 = copy *r2
+  end r
+  drop p
+  return copy t0
+}
+
+func copy_ref_wrong_type(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  r2: ref Pair = copy r
+  t0: i64 = copy *r2.b
+  end r
+  drop p
+  return copy t0
+}
+
+func mut_result_into_read_ref(a: Array[i64, 4] take) -> i64 {
+  x: ref i64 = call pick(borrow mut a, const 0)
+  t0: i64 = copy *x
+  end x
+  drop a
+  return copy t0
+}
+
+func return_wrong_target(p: Pair) -> ref(p) i64 {
+  r: ref Pair = borrow p
+  return copy r
+}
+
+func local_last_holder(p: Pair take) -> i64 {
+  r: ref i64 = borrow p.a
+  local r: ref i64
+  t0: i64 = copy *r
+  end r
+  drop p
+  return copy t0
+}
+
+func ref_return_extra_loan(a: Array[i64, 4]) -> ref(a) i64 {
+  r: ref i64 = borrow a[0]
+  r2: ref i64 = borrow a[1]
+  return copy r
+}
+
+func switch_under_mut(e: Opt take) -> i64 {
+  m: mut ref Opt = borrow mut e
+  local out: i64
+  switch e {
+    case Some {
+      out = const 1
+    }
+    case None {
+      out = const 2
+    }
+  } [held: e, out] [loans: m = mut e]
+  end m
+  return copy out
+}
+
+func if_under_mut(c: bool take) -> i64 {
+  m: mut ref bool = borrow mut c
+  local out: i64
+  if c {
+    out = const 1
+  } else {
+    out = const 2
+  } [held: c, out] [loans: m = mut c]
+  end m
+  return copy out
+}
+
+func borrow_arg_under_mut(p: Pair take) -> i64 {
+  m: mut ref i64 = borrow mut p.a
+  t0: i64 = call peek(borrow p.a)
+  end m
+  drop p
+  return copy t0
+}
+
+func loop_borrow_mut_variant(e: Opt take) -> i64 {
+  switch e {
+    case Some {
+    }
+    case None {
+      return const 0
+    }
+  } [held: e]
+  i: i64 = const 0
+  loop L [held: e, i] {
+    t: i64 = copy e.Some.0
+    m: mut ref Opt = borrow mut e
+    *m = make Opt.None
+    end m
+    c: bool = lt.i64(copy i, const 1)
+    if c { } else {
+      break L
+    } [held: e, i]
+    i = add.i64(copy i, const 1)
+  } [held: e]
+  return const 1
+}
+
+func ref_holders_order_differs(c: bool) uses (suspend) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  z: Pair = make Pair(a: const 3, b: const 4)
+  if c {
+    r: ref Pair = borrow y
+    q: ref Pair = borrow z
+  } else {
+    q: ref Pair = borrow z
+    r: ref Pair = borrow y
+  } [held: y, z] [loans: r = y, q = z]
+  await call tick()
+  end r
+  end q
+  drop y
+  drop z
+}
+
+func redeclared_in_nested_branch(c: bool, d: bool) uses (suspend) {
+  if c {
+    x: Pair = make Pair(a: const 1, b: const 2)
+    w: Pair = make Pair(a: const 5, b: const 6)
+    if d {
+      drop x
+      x: Pair = make Pair(a: const 3, b: const 4)
+    } else { } [held: x, w]
+    await call tick()
+    drop x
+    drop w
+  } else { } [held:]
+}
+
+func ref_write_without_site(c: bool) uses (suspend) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  if c {
+    r: ref Pair = borrow y
+    end r
+  } else { } [held: y]
+  x: Pair = make Pair(a: const 3, b: const 4)
+  r = borrow y
+  await call tick()
+  end r
+  drop x
+  drop y
+}
+
+func unnamed_owned_part_forgotten(c: bool) {
+  t1: Tok = make Tok(id: const 1)
+  t2: Tok = make Tok(id: const 2)
+  w: TT = make TT(t: move t1, u: move t2, n: const 3)
+  x: i64 = move w.n
+  if c { } else { } [held: w.t]
+  drop w
+}
+
+func ref_redeclared_in_branch(c: bool) uses (suspend) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  r: ref Pair = borrow y
+  x: Pair = make Pair(a: const 3, b: const 4)
+  if c {
+    end r
+    r: ref Pair = borrow y
+  } else { } [held: x, y] [loans: r = y]
+  await call tick()
+  end r
+  drop x
+  drop y
+}
+
+func copy_forgotten_after_loop(p: Pair take) {
+  r: ref Pair = borrow p
+  i: i64 = const 0
+  loop L [held: p, i] [loans: r = p] {
+    r2: ref Pair = copy r
+    break L
+  } [held: p, i] [loans: r = p]
+  t: i64 = copy *r2.a
+  end r
+  drop p
+}
+
+func copy_of_live_loan_forgotten(p: Pair take, q: Pair take, c: bool) {
+  r: ref Pair = borrow p
+  local r2: ref Pair
+  if c {
+    s: ref Pair = borrow q
+    r2 = copy s
+    end s
+  } else {
+    r2 = copy r
+  } [held: p, q] [loans: r = p]
+  t: i64 = copy *r2.a
+  end r
+  drop p
+  drop q
+}
+
+func copy_redeclared_after_merge(c: bool) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  r: ref Pair = borrow y
+  r2: ref Pair = copy r
+  if c { } else { } [held: y] [loans: r = y]
+  local r2: ref Pair
+  t: i64 = copy *r2.a
+  end r
+  drop y
+}
+
+func copy_rebound_after_merge(c: bool) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  r: ref Pair = borrow y
+  r2: ref Pair = copy r
+  if c { } else { } [held: y] [loans: r = y]
+  r2 = copy r
+  r3: ref Pair = move r2
+  t: i64 = copy *r2.a
+  end r
+  drop y
+}
+
+func copy_of_ended_loan(c: bool) {
+  y: Pair = make Pair(a: const 1, b: const 2)
+  r: ref Pair = borrow y
+  r2: ref Pair = copy r
+  if c {
+    end r
+  } else {
+    end r
+  } [held: y]
+  t: i64 = copy *r2.a
+  drop y
+}
+
+func holder_moved_in_second_branch(c: Cell take, k: bool) {
+  m: mut ref Cell = borrow mut c
+  if k { } else {
+    m2: mut ref Cell = move m
+  } [held: c] [loans: m = mut c]
+  end m
+  drop c
+}
+
+func holder_redeclared_after_merge(c: bool) {
+  x: i64 = const 1
+  r: ref i64 = borrow x
+  if c { } else { } [held: x] [loans: r = x]
+  local r: ref i64
+  crash "конец"
+}
 "##;
 
 #[test]
 fn every_borrow_spoil_is_rejected_with_its_message() {
-    each_case_rejected(
-        BORROW_SPOILS,
-        &[
+    let cases: &[(&str, &str)] = &[
             // убран end перед доступом к месту под займом или перенесён после него
             (
                 "end_removed_before_move",
@@ -1361,8 +1848,171 @@ fn every_borrow_spoil_is_rejected_with_its_message() {
                 "variant_after_mut_reborrow",
                 "*m.Some.0: вариант в *m здесь неизвестен",
             ),
-        ],
-    );
+            // устройство проверщика с критерия 6.4: постоянное состояние, указатели заёмов,
+            // журнал известных вариантов, таблица меток (находки независимого ревью
+            // 7 декабря 2026)
+            // простую часть вернули: значение снова целое и непростое
+            ("refill_simple_part", "значение в p не отдано и не уничтожено"),
+            // копия кончившегося займа не держит новый заём с тем же именем
+            ("stale_copy_new_loan", "заём r кончился, r2 больше не годится"),
+            // move ссылки уносит держателя
+            (
+                "moved_holder_redeclared",
+                "в m2 ссылка живого займа m, и других держателей у него нет",
+            ),
+            // вариант, ставший неизвестным в else, неизвестен и после switch
+            (
+                "else_rewrites_variant",
+                "e.Some.0: вариант в e здесь неизвестен",
+            ),
+            // continue сверяется с заголовком своего цикла
+            (
+                "inner_continue_head",
+                "при переходе к следующему проходу цикла L2: записанное состояние называет заём r, а он не жив",
+            ),
+            // изменяемый заём части мешает читать целое
+            (
+                "whole_read_under_mut_part",
+                "copy c: место под живым изменяемым займом m",
+            ),
+            // после слияния заём держит переменная с его именем, а не другой заём
+            ("merge_name_holds_other", "в конце ветки then: заём r держит не r"),
+            // после слияния у займа один держатель
+            (
+                "holder_redeclared_after_merge",
+                "в r ссылка живого займа r, и других держателей у него нет",
+            ),
+            // копии ссылки после слияния забываются (решение 1): сообщение это объясняет
+            (
+                "forgotten_copy_after_merge",
+                "r2 не держит ссылки: копию ссылки займа r забыли при слиянии — после слияния заём держит r",
+            ),
+            // ослабления, которые тесты не ловили, — случаи независимого ревью шага 3
+            ("stale_variant_after_rebind", "*r.Some.0: вариант в *r здесь неизвестен"),
+            (
+                "parent_moved_written_under_child",
+                "запись в *m2.v: место под живым займом для чтения r — его только читают",
+            ),
+            ("borrow_wrong_type", "значение типа Pair там, где ждут i64"),
+            (
+                "mut_under_read",
+                "borrow mut p.a: место под живым займом для чтения r — его только читают",
+            ),
+            ("ref_from_deref", "copy *r: ссылку берут из переменной-ссылки"),
+            (
+                "copy_ref_wrong_type",
+                "значение типа ref i64 там, где ждут ref Pair",
+            ),
+            (
+                "mut_result_into_read_ref",
+                "значение типа mut ref(a) i64 там, где ждут ref i64",
+            ),
+            (
+                "return_wrong_target",
+                "значение типа ref Pair там, где ждут ref i64",
+            ),
+            (
+                "local_last_holder",
+                "в r ссылка живого займа r, и других держателей у него нет",
+            ),
+            ("ref_return_extra_loan", "заём r2 не кончен к return"),
+            (
+                "switch_under_mut",
+                "switch e: место под живым изменяемым займом m",
+            ),
+            ("if_under_mut", "условие c: место под живым изменяемым займом m"),
+            (
+                "borrow_arg_under_mut",
+                "borrow p.a: место под живым изменяемым займом m",
+            ),
+            (
+                "loop_borrow_mut_variant",
+                "e.Some.0: вариант в e здесь неизвестен",
+            ),
+            // порядок уничтожения при отмене в await (поправка к решению 2, 7 декабря 2026)
+            (
+                "order_differs_after_merge",
+                "в конце ветки else: x и y объявлены не в том порядке, что на другом пути в слияние",
+            ),
+            // у p и q после слияния только простые части, но запись их обратно снова делает
+            // значения непростыми — порядок объявления сверяется и у таких переменных
+            (
+                "parts_order_differs_after_merge",
+                "в конце ветки else: p и q объявлены не в том порядке, что на другом пути в слияние",
+            ),
+            (
+                "write_undeclared",
+                "запись в x: у x нет места объявления на этом пути",
+            ),
+            (
+                "redeclared_in_branch",
+                "x объявлена до ветвления или цикла и заново внутри него",
+            ),
+            (
+                "redeclared_in_loop",
+                "x объявлена до ветвления или цикла и заново внутри него",
+            ),
+            (
+                "exits_order_differs",
+                "на выходе из цикла L через break: a и b объявлены не в том порядке",
+            ),
+            // ослабления нового кода, которые тесты не ловили, — случаи повторного ревью
+            (
+                "ref_holders_order_differs",
+                "в конце ветки else: r и q объявлены не в том порядке, что на другом пути в слияние",
+            ),
+            (
+                "redeclared_in_nested_branch",
+                "x объявлена до ветвления или цикла и заново внутри него",
+            ),
+            (
+                "ref_write_without_site",
+                "запись в r: у r нет места объявления на этом пути",
+            ),
+            (
+                "unnamed_owned_part_forgotten",
+                "в конце ветки then: в w.u непростое значение, а записанное состояние его не называет",
+            ),
+            (
+                "ref_redeclared_in_branch",
+                "r объявлена до ветвления или цикла и заново внутри него",
+            ),
+            (
+                "copy_forgotten_after_loop",
+                "r2 не держит ссылки: копию ссылки займа r забыли при слиянии — после слияния заём держит r",
+            ),
+            // копия займа, который кончился до слияния, объяснения не даёт, а живого — даёт
+            (
+                "copy_of_live_loan_forgotten",
+                "r2 не держит ссылки: копию ссылки займа r забыли при слиянии",
+            ),
+            ("copy_redeclared_after_merge", "r2 не держит ссылки"),
+            ("copy_rebound_after_merge", "r2 не держит ссылки"),
+            ("copy_of_ended_loan", "r2 не держит ссылки"),
+            // держатель уходит только на втором выходе в слияние: его сверяют по различиям
+            (
+                "holder_moved_in_second_branch",
+                "в конце ветки else: заём m держит не m",
+            ),
+        ];
+    each_case_rejected(BORROW_SPOILS, cases);
+    // сообщение целиком: копию, объявленную или привязанную заново после слияния, и копию
+    // займа, кончившегося до него, слиянием не объясняют
+    let full = module(BORROW_SPOILS);
+    let names: Vec<&str> = cases.iter().map(|c| c.0).collect();
+    for case in [
+        "copy_redeclared_after_merge",
+        "copy_rebound_after_merge",
+        "copy_of_ended_loan",
+    ] {
+        match verify(&only(&full, &names, Some(case))) {
+            Err(e) if e.message == "r2 не держит ссылки" => {}
+            other => panic!(
+                "{}: ожидалось «r2 не держит ссылки», а вышло {:?}",
+                case, other
+            ),
+        }
+    }
 }
 
 /// Ссылки бывают только у переменных функции и в её результате, а результат-ссылка ведёт
