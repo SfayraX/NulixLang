@@ -128,6 +128,14 @@
 11.16	atomic
 11.17	Result
 11.17	try
+11.17	Copy
+11.17	From
+11.17	Eq
+11.17	Ord
+11.17	Drop
+11.17	catch
+11.17	for
+11.17	Iterator
 11.22	dom
 11.22	net
 11.22	media
@@ -260,6 +268,7 @@
 12.33	impl[T] List[T]
 12.33	impl[uses E] Router[uses E]
 12.33	impl List[i32]
+12.103	for
 12.34	Rect(w: 2.0, h: 3.0)
 12.35	List[T].new()
 12.35	Set[T].from(items)
@@ -801,6 +810,9 @@
 16.35	@naked
 16.35	provide
 16.35	let
+16.35	catch err
+16.35	err
+16.35	match take
 16.37	N
 16.37	Array[T, N]
 16.37	let
@@ -812,6 +824,8 @@
 16.40	move
 16.41	without crash
 16.41	xs.get(0)
+16.41	crash
+16.41	without crash
 16.44	idiv
 16.44	MIN % -1
 16.44	sdiv
