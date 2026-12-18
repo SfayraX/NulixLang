@@ -1,0 +1,792 @@
+ir 1
+
+struct Pair[T] { a: T, b: T }
+
+impl[T: std.Eq] std.Eq for Pair[T] {
+  func eq(self: Pair[T], other: Pair[T]) -> bool uses ((T as std.Eq).eq) {
+    t0: bool = call (T as std.Eq).eq(borrow self.a, borrow other.a)
+    if t0 {
+      t1: bool = call (T as std.Eq).eq(borrow self.b, borrow other.b)
+      return copy t1
+    } else {
+      return const false
+    }
+  }
+}
+
+impl[T] Pair[T] {
+  func first(self: Pair[T] take) -> T {
+    t0: T = move self.a
+    drop self.b
+    return move t0
+  }
+  func flip(self: Pair[T] mut) {
+    swap self.a, self.b
+  }
+}
+
+impl Pair[i64] {
+  func sum(self: Pair[i64]) -> i64 uses (crash) {
+    t0: i64 = add.i64(copy self.a, copy self.b)
+    return copy t0
+  }
+}
+
+struct Point { x: i64, y: i64 }
+
+impl std.Copy for Point { }
+
+impl std.Eq for Point {
+  func eq(self: Point, other: Point) -> bool {
+    t0: bool = eq.i64(copy self.x, copy other.x)
+    if t0 {
+      t1: bool = eq.i64(copy self.y, copy other.y)
+      return copy t1
+    } else {
+      return const false
+    }
+  }
+}
+
+impl std.Ord for Point {
+  func cmp(self: Point, other: Point) -> std.Order {
+    t0: std.Order = call (i64 as std.Ord).cmp(copy self.x, copy other.x)
+    switch t0 {
+      case Equal {
+        t1: std.Order = call (i64 as std.Ord).cmp(copy self.y, copy other.y)
+        return copy t1
+      }
+      else {
+        return copy t0
+      }
+    }
+  }
+}
+
+func max[T: std.Ord](a: T take, b: T take) -> T uses ((T as std.Ord).cmp) {
+  t0: std.Order = call (T as std.Ord).cmp(borrow a, borrow b)
+  switch t0 {
+    case Less {
+      drop a
+      return move b
+    }
+    else {
+      drop b
+      return move a
+    }
+  }
+}
+
+interface Shape {
+  func area(self: Self) -> i64
+  func double_area(self: Self) -> i64 uses (crash) {
+    t0: i64 = call (Self as Shape).area(borrow self)
+    t1: i64 = mul.i64(copy t0, const 2)
+    return copy t1
+  }
+}
+
+impl Shape for Point {
+  func area(self: Point) -> i64 uses (crash) {
+    t0: i64 = mul.i64(copy self.x, copy self.y)
+    return copy t0
+  }
+}
+
+struct Square { side: i64 }
+
+impl Shape for Square {
+  func area(self: Square) -> i64 uses (crash) {
+    t0: i64 = mul.i64(copy self.side, copy self.side)
+    return copy t0
+  }
+  func double_area(self: Square) -> i64 {
+    return const 7
+  }
+}
+
+func total[T: Shape](a: T, b: T) -> i64 uses (crash) {
+  t0: i64 = call (T as Shape).double_area(borrow a)
+  t1: i64 = call (T as Shape).double_area(borrow b)
+  t2: i64 = add.i64(copy t0, copy t1)
+  return copy t2
+}
+
+struct Wrap[T] { inner: T }
+
+func depth[T](x: T take, n: i64) -> i64 uses (crash) {
+  t0: bool = eq.i64(copy n, const 0)
+  if t0 {
+    drop x
+    return const 0
+  } else {
+    w: Wrap[T] = make Wrap[T](inner: move x)
+    m: i64 = sub.i64(copy n, const 1)
+    t1: i64 = call depth[Wrap[T]](move w, copy m)
+    t2: i64 = add.i64(copy t1, const 1)
+    return copy t2
+  }
+}
+
+func unwrap_all[T](x: Wrap[Wrap[T]] take) -> T {
+  w: Wrap[T] = move x.inner
+  drop x
+  v: T = move w.inner
+  drop w
+  return move v
+}
+
+struct ParseErr { code: i64 }
+
+struct AppErr { code: i64, wrapped: bool }
+
+impl std.From[ParseErr] for AppErr {
+  func from(value: ParseErr take) -> AppErr {
+    t0: i64 = copy value.code
+    drop value
+    t1: AppErr = make AppErr(code: copy t0, wrapped: const true)
+    return move t1
+  }
+}
+
+func parse(x: i64) -> std.Result[i64, ParseErr] {
+  t0: bool = lt.i64(copy x, const 0)
+  if t0 {
+    e: ParseErr = make ParseErr(code: copy x)
+    r: std.Result[i64, ParseErr] = make std.Result[i64, ParseErr].Err(move e)
+    return move r
+  } else {
+    r2: std.Result[i64, ParseErr] = make std.Result[i64, ParseErr].Ok(copy x)
+    return move r2
+  }
+}
+
+func run(x: i64) -> std.Result[i64, AppErr] uses (crash) {
+  t0: std.Result[i64, ParseErr] = call parse(copy x)
+  switch t0 {
+    case Err {
+      e: ParseErr = move t0.Err.0
+      f: AppErr = call (AppErr as std.From[ParseErr]).from(move e)
+      r: std.Result[i64, AppErr] = make std.Result[i64, AppErr].Err(move f)
+      return move r
+    }
+    case Ok { }
+  } [held: t0]
+  v: i64 = copy t0.Ok.0
+  drop t0
+  w: i64 = add.i64(copy v, const 1)
+  r2: std.Result[i64, AppErr] = make std.Result[i64, AppErr].Ok(copy w)
+  return move r2
+}
+
+func run_same(x: i64) -> std.Result[i64, ParseErr] uses (crash) {
+  t0: std.Result[i64, ParseErr] = call parse(copy x)
+  switch t0 {
+    case Err {
+      e: ParseErr = move t0.Err.0
+      f: ParseErr = call (ParseErr as std.From[ParseErr]).from(move e)
+      r: std.Result[i64, ParseErr] = make std.Result[i64, ParseErr].Err(move f)
+      return move r
+    }
+    case Ok { }
+  } [held: t0]
+  v: i64 = copy t0.Ok.0
+  drop t0
+  w: i64 = mul.i64(copy v, const 2)
+  r2: std.Result[i64, ParseErr] = make std.Result[i64, ParseErr].Ok(copy w)
+  return move r2
+}
+
+func recover(x: i64) -> i64 uses (crash) {
+  t0: std.Result[i64, ParseErr] = call parse(copy x)
+  local v: i64
+  switch t0 {
+    case Ok {
+      v = copy t0.Ok.0
+      drop t0
+    }
+    case Err {
+      err: ParseErr = move t0.Err.0
+      t1: i64 = mul.i64(copy err.code, const 10)
+      drop err
+      v = copy t1
+    }
+  } [held: v]
+  return copy v
+}
+
+func app_code(r: std.Result[i64, AppErr] take) -> i64 {
+  switch r {
+    case Ok {
+      t0: i64 = copy r.Ok.0
+      drop r
+      return copy t0
+    }
+    case Err {
+      e: AppErr = move r.Err.0
+      t1: i64 = copy e.code
+      t2: bool = copy e.wrapped
+      drop e
+      if t2 {
+        return copy t1
+      } else {
+        return const 0
+      }
+    }
+  }
+}
+
+func parse_code(r: std.Result[i64, ParseErr] take) -> i64 {
+  switch r {
+    case Ok {
+      t0: i64 = copy r.Ok.0
+      drop r
+      return copy t0
+    }
+    case Err {
+      e: ParseErr = move r.Err.0
+      t1: i64 = copy e.code
+      drop e
+      return copy t1
+    }
+  }
+}
+
+struct Router[uses E] { hits: u64 }
+
+func wait[uses E]() uses (E) { }
+
+func quick[uses F without (suspend)]() uses (F) { }
+
+func serve[uses E](r: Router[uses (E)] mut) uses (E, crash) {
+  await call wait[uses (E)]()
+  call quick[uses ()]()
+  t0: u64 = add.u64(copy r.hits, const 1)
+  r.hits = copy t0
+}
+
+interface Into[U] {
+  func into(self: Self) -> U
+  func both(self: Self) -> (U, U) uses (crash) {
+    t0: U = call (Self as Into[U]).into(borrow self)
+    t1: U = call (Self as Into[U]).into(borrow self)
+    t2: (U, U) = tuple(move t0, move t1)
+    return move t2
+  }
+  func pick[V: std.Copy](self: Self, v: V) -> (U, V) uses (crash) {
+    t0: U = call (Self as Into[U]).into(borrow self)
+    t1: (U, V) = tuple(move t0, copy v)
+    return move t1
+  }
+}
+
+impl Into[i64] for Point {
+  func into(self: Point) -> i64 uses (crash) {
+    t0: i64 = add.i64(copy self.x, copy self.y)
+    return copy t0
+  }
+}
+
+impl[T] Wrap[T] {
+  func convert[U: std.From[T]](self: Wrap[T] take) -> U uses ((U as std.From[T]).from) {
+    v: T = move self.inner
+    drop self
+    u: U = call (U as std.From[T]).from(move v)
+    return move u
+  }
+}
+
+func dup[T: std.Copy](x: T) -> (T, T) {
+  t0: (T, T) = tuple(copy x, copy x)
+  return move t0
+}
+
+copy struct Flag { on: bool }
+
+interface Ping {
+  func ping(self: Self) -> u64
+}
+
+impl[uses E] Ping for Router[uses (E)] {
+  func ping(self: Router[uses (E)]) -> u64 {
+    return copy self.hits
+  }
+}
+
+struct IoErr { code: i64 }
+
+impl std.From[IoErr] for AppErr {
+  func from(value: IoErr take) -> AppErr uses (crash) {
+    t0: i64 = add.i64(copy value.code, const 100)
+    drop value
+    t1: AppErr = make AppErr(code: copy t0, wrapped: const false)
+    return move t1
+  }
+}
+
+struct Tok { id: i64 }
+
+struct Mix[A, B] { a: A, b: B }
+
+interface Size {
+  func size(self: Self) -> u64
+}
+
+impl Size for Router[uses (net, fs)] {
+  func size(self: Router[uses (net, fs)]) -> u64 {
+    return copy self.hits
+  }
+}
+
+func give() -> Router[uses (net, fs)] {
+  r: Router[uses (net, fs)] = make Router[uses (net, fs)](hits: const 4)
+  return move r
+}
+
+struct Foo[uses E] { x: i64 }
+
+impl std.Copy for Foo[uses (fs)] { }
+
+struct Holder[uses E] { f: Foo[uses (E)], t: Tok }
+
+func id[T](x: T take) -> T {
+  return move x
+}
+
+impl Point {
+  func swapped(self: Self) -> Self {
+    t0: Point = make Point(x: copy self.y, y: copy self.x)
+    return copy t0
+  }
+}
+
+interface Conv[X: std.From[Self]] {
+  func code(self: Self) -> i64
+}
+
+impl Conv[AppErr] for ParseErr {
+  func code(self: ParseErr) -> i64 {
+    return copy self.code
+  }
+}
+
+interface Holds[X] { }
+
+impl[T] Holds[Wrap[T]] for T { }
+
+interface Tag {
+  func tag(self: Self) -> i64
+}
+
+impl[T: Holds[Self]] Tag for Wrap[T] {
+  func tag(self: Wrap[T]) -> i64 {
+    return const 1
+  }
+}
+
+func lift[T: std.Copy, E, F: std.From[E]](r: std.Result[T, E] take) -> std.Result[T, F] uses ((F as std.From[E]).from) {
+  switch r {
+    case Err {
+      e: E = move r.Err.0
+      f: F = call (F as std.From[E]).from(move e)
+      out: std.Result[T, F] = make std.Result[T, F].Err(move f)
+      return move out
+    }
+    case Ok { }
+  } [held: r]
+  v: T = copy r.Ok.0
+  drop r
+  out2: std.Result[T, F] = make std.Result[T, F].Ok(copy v)
+  return move out2
+}
+
+func run_hold(x: i64) -> std.Result[i64, AppErr] uses (crash) {
+  tok: Tok = make Tok(id: const 1)
+  t0: std.Result[i64, ParseErr] = call parse(copy x)
+  switch t0 {
+    case Err {
+      e: ParseErr = move t0.Err.0
+      drop tok
+      f: AppErr = call (AppErr as std.From[ParseErr]).from(move e)
+      r: std.Result[i64, AppErr] = make std.Result[i64, AppErr].Err(move f)
+      return move r
+    }
+    case Ok { }
+  } [held: t0, tok]
+  v: i64 = copy t0.Ok.0
+  drop t0
+  drop tok
+  r2: std.Result[i64, AppErr] = make std.Result[i64, AppErr].Ok(copy v)
+  return move r2
+}
+
+func or_zero(x: i64) -> i64 {
+  t0: std.Result[i64, ParseErr] = call parse(copy x)
+  local v: i64
+  switch t0 {
+    case Ok {
+      v = copy t0.Ok.0
+      drop t0
+    }
+    case Err {
+      drop t0
+      v = const 0
+    }
+  } [held: v]
+  return copy v
+}
+
+func or_neg(x: i64) -> i64 {
+  t0: std.Result[i64, ParseErr] = call parse(copy x)
+  switch t0 {
+    case Err {
+      drop t0
+      return const -1
+    }
+    case Ok { }
+  } [held: t0]
+  v: i64 = copy t0.Ok.0
+  drop t0
+  return copy v
+}
+
+func must(x: i64) -> i64 uses (crash) {
+  t0: std.Result[i64, ParseErr] = call parse(copy x)
+  switch t0 {
+    case Err {
+      drop t0
+      crash "не разобрано"
+    }
+    case Ok { }
+  } [held: t0]
+  v: i64 = copy t0.Ok.0
+  drop t0
+  return copy v
+}
+
+func check(b: bool) uses (crash) {
+  if b { } else {
+    crash "проверка не прошла"
+  } [held:]
+}
+
+test "сравнение скаляров из прелюдии" {
+  t0: bool = call (i64 as std.Eq).eq(const 3, const 3)
+  call check(copy t0)
+  t1: std.Order = call (u8 as std.Ord).cmp(const 2, const 200)
+  switch t1 {
+    case Less { }
+    else {
+      crash "u8"
+    }
+  } [held:]
+  t2: std.Order = call (char as std.Ord).cmp(const 'я', const 'a')
+  switch t2 {
+    case Greater { }
+    else {
+      crash "char"
+    }
+  } [held:]
+  t3: bool = call (bool as std.Eq).eq(const true, const false)
+  t4: bool = not.bool(copy t3)
+  call check(copy t4)
+}
+
+test "обобщённая функция и реализации" {
+  a: i64 = call max[i64](const 3, const 9)
+  t0: bool = eq.i64(copy a, const 9)
+  call check(copy t0)
+  p: Point = make Point(x: const 1, y: const 5)
+  q: Point = make Point(x: const 1, y: const 2)
+  m: Point = call max[Point](copy p, copy q)
+  t1: bool = call (Point as std.Eq).eq(copy m, copy p)
+  call check(copy t1)
+  c: char = call max[char](const 'b', const 'a')
+  t2: bool = eq.char(copy c, const 'b')
+  call check(copy t2)
+}
+
+test "обобщённая запись и её реализация" {
+  x: Pair[i64] = make Pair[i64](a: const 1, b: const 2)
+  y: Pair[i64] = make Pair[i64](a: const 1, b: const 2)
+  t0: bool = call (Pair[i64] as std.Eq).eq(borrow x, borrow y)
+  call check(copy t0)
+  call (Pair[i64]).flip(borrow mut y)
+  t1: bool = call (Pair[i64] as std.Eq).eq(borrow x, borrow y)
+  t2: bool = not.bool(copy t1)
+  call check(copy t2)
+  s: i64 = call (Pair[i64]).sum(borrow y)
+  t3: bool = eq.i64(copy s, const 3)
+  call check(copy t3)
+  f: i64 = call (Pair[i64]).first(move y)
+  t4: bool = eq.i64(copy f, const 2)
+  call check(copy t4)
+  drop x
+}
+
+test "Self и тело по умолчанию" {
+  p: Point = make Point(x: const 2, y: const 3)
+  q: Point = make Point(x: const 4, y: const 1)
+  t0: i64 = call total[Point](copy p, copy q)
+  t1: bool = eq.i64(copy t0, const 20)
+  call check(copy t1)
+  s: Square = make Square(side: const 5)
+  t2: i64 = call (Square as Shape).double_area(borrow s)
+  t3: bool = eq.i64(copy t2, const 7)
+  call check(copy t3)
+  t4: i64 = call (Square as Shape).area(borrow s)
+  t5: bool = eq.i64(copy t4, const 25)
+  call check(copy t5)
+  drop s
+}
+
+test "полиморфная рекурсия" {
+  n: i64 = call depth[i64](const 5, const 200)
+  t0: bool = eq.i64(copy n, const 200)
+  call check(copy t0)
+  p: Pair[i64] = make Pair[i64](a: const 1, b: const 2)
+  k: i64 = call depth[Pair[i64]](move p, const 12)
+  t1: bool = eq.i64(copy k, const 12)
+  call check(copy t1)
+}
+
+test "вложенные обобщённые типы" {
+  w0: Wrap[i64] = make Wrap[i64](inner: const 7)
+  w1: Wrap[Wrap[i64]] = make Wrap[Wrap[i64]](inner: move w0)
+  v: i64 = call unwrap_all[i64](move w1)
+  t0: bool = eq.i64(copy v, const 7)
+  call check(copy t0)
+}
+
+test "простота по реализации Copy" {
+  p: Point = make Point(x: const 1, y: const 2)
+  q: Point = copy p
+  o: std.Option[Point] = make std.Option[Point].Some(copy p)
+  o2: std.Option[Point] = copy o
+  w: std.Order = make std.Order.Less
+  w2: std.Order = copy w
+  t0: bool = call (Point as std.Eq).eq(copy p, copy q)
+  call check(copy t0)
+}
+
+test "try: ошибка через From" {
+  r: std.Result[i64, AppErr] = call run(const -4)
+  c: i64 = call app_code(move r)
+  t0: bool = eq.i64(copy c, const -4)
+  call check(copy t0)
+  r2: std.Result[i64, AppErr] = call run(const 41)
+  c2: i64 = call app_code(move r2)
+  t1: bool = eq.i64(copy c2, const 42)
+  call check(copy t1)
+}
+
+test "try: From к тому же типу" {
+  r: std.Result[i64, ParseErr] = call run_same(const -3)
+  c: i64 = call parse_code(move r)
+  t0: bool = eq.i64(copy c, const -3)
+  call check(copy t0)
+  r2: std.Result[i64, ParseErr] = call run_same(const 5)
+  c2: i64 = call parse_code(move r2)
+  t1: bool = eq.i64(copy c2, const 10)
+  call check(copy t1)
+}
+
+test "catch" {
+  a: i64 = call recover(const 6)
+  t0: bool = eq.i64(copy a, const 6)
+  call check(copy t0)
+  b: i64 = call recover(const -2)
+  t1: bool = eq.i64(copy b, const -20)
+  call check(copy t1)
+}
+
+test "переменные требований" {
+  r: Router[uses (fs)] = make Router[uses (fs)](hits: const 0)
+  call serve[uses (fs)](borrow mut r)
+  call serve[uses (fs)](borrow mut r)
+  t0: bool = eq.u64(copy r.hits, const 2)
+  call check(copy t0)
+  drop r
+}
+
+test "параметр интерфейса в теле по умолчанию" {
+  p: Point = make Point(x: const 2, y: const 3)
+  t0: (i64, i64) = call (Point as Into[i64]).both(copy p)
+  t1: bool = eq.i64(copy t0.0, const 5)
+  call check(copy t1)
+  t2: bool = eq.i64(copy t0.1, const 5)
+  call check(copy t2)
+}
+
+test "параметры метода" {
+  e: ParseErr = make ParseErr(code: const 9)
+  w: Wrap[ParseErr] = make Wrap[ParseErr](inner: move e)
+  a: AppErr = call (Wrap[ParseErr]).convert[AppErr](move w)
+  t0: bool = copy a.wrapped
+  call check(copy t0)
+  t1: bool = eq.i64(copy a.code, const 9)
+  call check(copy t1)
+  drop a
+}
+
+test "ограничение Copy у встроенных типов и по слову copy" {
+  t0: (i64, i64) = call dup[i64](const 4)
+  x: (i64, bool) = tuple(const 1, const true)
+  t1: ((i64, bool), (i64, bool)) = call dup[(i64, bool)](copy x)
+  f: Flag = make Flag(on: const true)
+  t2: (Flag, Flag) = call dup[Flag](copy f)
+  p: Point = make Point(x: const 1, y: const 2)
+  t3: (Point, Point) = call dup[Point](copy p)
+  a: Array[i64, 2] = array(const 1, const 2)
+  t4: (Array[i64, 2], Array[i64, 2]) = call dup[Array[i64, 2]](copy a)
+  t5: bool = eq.i64(copy t4.1[1], const 2)
+  call check(copy t5)
+}
+
+test "реализация для обобщённого типа с аргументом программы" {
+  p: Point = make Point(x: const 1, y: const 2)
+  q: Point = make Point(x: const 3, y: const 4)
+  x: Pair[Point] = make Pair[Point](a: copy p, b: copy q)
+  y: Pair[Point] = make Pair[Point](a: copy p, b: copy q)
+  t0: bool = call (Pair[Point] as std.Eq).eq(borrow x, borrow y)
+  call check(copy t0)
+  n: std.Option[i64] = make std.Option[i64].None
+  drop x
+  drop y
+}
+
+test "переменная требований в реализации" {
+  r: Router[uses (net)] = make Router[uses (net)](hits: const 5)
+  t0: u64 = call (Router[uses (net)] as Ping).ping(borrow r)
+  t1: bool = eq.u64(copy t0, const 5)
+  call check(copy t1)
+  drop r
+}
+
+test "две реализации From для одного типа" {
+  e: ParseErr = make ParseErr(code: const 9)
+  a: AppErr = call (AppErr as std.From[ParseErr]).from(move e)
+  t0: bool = eq.i64(copy a.code, const 9)
+  call check(copy t0)
+  i: IoErr = make IoErr(code: const 5)
+  b: AppErr = call (AppErr as std.From[IoErr]).from(move i)
+  t1: bool = eq.i64(copy b.code, const 105)
+  call check(copy t1)
+  t2: bool = not.bool(copy b.wrapped)
+  call check(copy t2)
+  drop a
+  drop b
+}
+
+test "частично перемещённое обобщённое значение" {
+  t: Tok = make Tok(id: const 1)
+  m: Mix[Tok, i64] = make Mix[Tok, i64](a: move t, b: const 2)
+  u: Tok = move m.a
+  drop u
+  t1: Tok = make Tok(id: const 3)
+  t2: Tok = make Tok(id: const 4)
+  p: Pair[Tok] = make Pair[Tok](a: move t1, b: move t2)
+  v: Tok = move p.a
+  drop v
+  drop p.b
+}
+
+test "наборы требований — множества" {
+  local r: Router[uses (fs, net)]
+  r: Router[uses (net, fs)] = call give()
+  t0: u64 = call (Router[uses (fs, net, fs)] as Size).size(borrow r)
+  t1: bool = eq.u64(copy t0, const 4)
+  call check(copy t1)
+  drop r
+}
+
+test "переменная требований в типе поля" {
+  a: Foo[uses (fs)] = make Foo[uses (fs)](x: const 1)
+  t: Tok = make Tok(id: const 2)
+  h: Holder[uses (fs)] = make Holder[uses (fs)](f: copy a, t: move t)
+  u: Tok = move h.t
+  drop u
+}
+
+test "результат вызова после подстановки" {
+  call id[()](const ())
+  t0: i64 = call id[i64](const 6)
+  t1: bool = eq.i64(copy t0, const 6)
+  call check(copy t1)
+}
+
+test "Self в собственном методе" {
+  p: Point = make Point(x: const 1, y: const 2)
+  q: Point = call (Point).swapped(copy p)
+  t0: bool = eq.i64(copy q.x, const 2)
+  call check(copy t0)
+}
+
+test "параметры метода в теле по умолчанию" {
+  p: Point = make Point(x: const 2, y: const 3)
+  t0: (i64, bool) = call (Point as Into[i64]).pick[bool](copy p, const true)
+  t1: bool = eq.i64(copy t0.0, const 5)
+  call check(copy t1)
+  call check(copy t0.1)
+}
+
+test "Self в ограничениях интерфейса и реализации" {
+  e: ParseErr = make ParseErr(code: const 9)
+  t0: i64 = call (ParseErr as Conv[AppErr]).code(borrow e)
+  t1: bool = eq.i64(copy t0, const 9)
+  call check(copy t1)
+  drop e
+  w: Wrap[i64] = make Wrap[i64](inner: const 1)
+  t2: i64 = call (Wrap[i64] as Tag).tag(borrow w)
+  t3: bool = eq.i64(copy t2, const 1)
+  call check(copy t3)
+  drop w
+}
+
+test "try в обобщённой функции" {
+  e: ParseErr = make ParseErr(code: const 3)
+  r: std.Result[i64, ParseErr] = make std.Result[i64, ParseErr].Err(move e)
+  a: std.Result[i64, AppErr] = call lift[i64, ParseErr, AppErr](move r)
+  c: i64 = call app_code(move a)
+  t0: bool = eq.i64(copy c, const 3)
+  call check(copy t0)
+  r2: std.Result[i64, ParseErr] = make std.Result[i64, ParseErr].Ok(const 5)
+  b: std.Result[i64, ParseErr] = call lift[i64, ParseErr, ParseErr](move r2)
+  c2: i64 = call parse_code(move b)
+  t1: bool = eq.i64(copy c2, const 5)
+  call check(copy t1)
+}
+
+test "try уничтожает живое значение перед возвратом" {
+  r: std.Result[i64, AppErr] = call run_hold(const -1)
+  c: i64 = call app_code(move r)
+  t0: bool = eq.i64(copy c, const -1)
+  call check(copy t0)
+  r2: std.Result[i64, AppErr] = call run_hold(const 2)
+  c2: i64 = call app_code(move r2)
+  t1: bool = eq.i64(copy c2, const 2)
+  call check(copy t1)
+}
+
+test "catch без привязки и с блоком Never" {
+  a: i64 = call or_zero(const -5)
+  t0: bool = eq.i64(copy a, const 0)
+  call check(copy t0)
+  b: i64 = call or_zero(const 7)
+  t1: bool = eq.i64(copy b, const 7)
+  call check(copy t1)
+  c: i64 = call or_neg(const -5)
+  t2: bool = eq.i64(copy c, const -1)
+  call check(copy t2)
+  d: i64 = call must(const 4)
+  t3: bool = eq.i64(copy d, const 4)
+  call check(copy t3)
+}
+
+test "простота Result" {
+  r: std.Result[i64, i64] = make std.Result[i64, i64].Ok(const 1)
+  r2: std.Result[i64, i64] = copy r
+  w: std.Order = make std.Order.Less
+  o: std.Result[Flag, std.Order] = make std.Result[Flag, std.Order].Err(copy w)
+  o2: std.Result[Flag, std.Order] = copy o
+}

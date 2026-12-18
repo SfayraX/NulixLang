@@ -755,11 +755,11 @@ fn names_must_have_a_text_form() {
 
 // ───────── шаг 4 ─────────
 
-/// Шаг 4 (`spec/core-interfaces.md`): пока проверки и исполнения записей шага нет, проверщик
-/// и интерпретатор отвергают модуль с любой из них — понятным сообщением, а не молча и не
-/// ошибкой о чём-то другом. Проверка придёт в части 3 шага, исполнение — в части 2.
+/// Шаг 4 (`spec/core-interfaces.md`): пока проверки записей шага нет, проверщик отвергает модуль
+/// с любой из них — понятным сообщением, а не молча и не ошибкой о чём-то другом. Проверка
+/// придёт в части 3 шага; исполняет их интерпретатор с части 2 (`tests/interp.rs`).
 #[test]
-fn step4_records_are_rejected_until_their_parts() {
+fn step4_records_are_rejected_until_the_checks_exist() {
     let cases: &[(&str, &str)] = &[
         ("interface I { }", "интерфейс I"),
         (
@@ -888,17 +888,6 @@ fn step4_records_are_rejected_until_their_parts() {
                             what
                         ) => {}
             other => panic!("{}: ожидался отказ проверщика, а вышло {:?}", what, other),
-        }
-        let expected = format!(
-            "{} — шаг 4 (spec/core-interfaces.md): интерпретатор пока не исполняет",
-            what
-        );
-        match interp::run_tests(&m, Limits::default()) {
-            Err(Stop::InvalidIr(message)) if message == expected => {}
-            other => panic!(
-                "{}: ожидался отказ интерпретатора, а вышло {:?}",
-                what, other
-            ),
         }
     }
 }

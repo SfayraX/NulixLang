@@ -12,11 +12,22 @@
 //! пережила бы своё место, держатель кончившегося займа, заём, не кончившийся к концу функции,
 //! и нарушение исключительности заёмов (правила 2, 3 и 5 плана): так фаззер видит IR, который
 //! проверщик принял зря.
+//!
+//! Шаг 4 (`spec/core-interfaces.md`): программа исполняется вместе с модулем прелюдии.
+//! Обобщённый код исполняется как есть, без копий функций под типы: у кадра есть подстановка
+//! аргументов обобщения, вызов `(X as I).m` находит реализацию по типу — или тело по умолчанию,
+//! — а найденную реализацию запоминает. Поэтому исполняется и полиморфная рекурсия. Узлы типов,
+//! которые строит подстановка, — шаги бюджета: иначе растущий тип обходил бы бюджет.
 
 use crate::ir::*;
 use crate::ir_text;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::rc::Rc;
+use std::sync::OnceLock;
 
 // ───────── значения и итоги ─────────
 
@@ -174,7 +185,7 @@ fn block_depth(m: &Module) -> usize {
 pub fn run_tests(m: &Module, limits: Limits) -> Result<Vec<TestResult>, Stop> {
     let m = m.clone();
     crate::stack::run_with(stack_for(&m, &limits), move || {
-        let prog = Program::new(&m)?;
+        let prog = Program::new(prelude()?, &m)?;
         let mut results = Vec::new();
         for d in &m.decls {
             if let Decl::Test(t) = d {
@@ -196,7 +207,7 @@ pub fn call(m: &Module, func: &str, args: Vec<Value>, limits: Limits) -> Result<
     let m = m.clone();
     let func = func.to_string();
     crate::stack::run_with(stack_for(&m, &limits), move || {
-        let prog = Program::new(&m)?;
+        let prog = Program::new(prelude()?, &m)?;
         let mut machine = Machine::new(&prog, limits);
         machine.call_with_values(&func, args)
     })
@@ -217,7 +228,7 @@ pub fn call_cancelled_at(
     let m = m.clone();
     let func = func.to_string();
     crate::stack::run_with(stack_for(&m, &limits), move || {
-        let prog = Program::new(&m)?;
+        let prog = Program::new(prelude()?, &m)?;
         let mut machine = Machine::new(&prog, limits);
         machine.cancel_at = Some(at);
         machine.call_with_values(&func, args)
@@ -486,11 +497,486 @@ pub fn eval_conv(from: Scalar, to: Scalar, v: &Value) -> Result<Value, Stop> {
 
 // ───────── модуль ─────────
 
+/// Подстановка в кадре обобщённого кода (шаг 4): аргументы параметров типов и переменных
+/// требований, а у метода — тип `Self`. У кадра без обобщений она пуста, и типы берутся как
+/// записаны.
+#[derive(Clone, Debug, Default)]
+struct Subst {
+    types: HashMap<String, Type>,
+    reqs: HashMap<String, Vec<Req>>,
+    self_ty: Option<Type>,
+}
+
+impl Subst {
+    fn is_empty(&self) -> bool {
+        self.types.is_empty() && self.reqs.is_empty() && self.self_ty.is_none()
+    }
+
+    /// Тип после подстановки; если подставлять нечего — тот же, без копии.
+    fn ty<'t>(&self, t: &'t Type) -> Cow<'t, Type> {
+        if self.is_empty() || !has_params(t) {
+            Cow::Borrowed(t)
+        } else {
+            Cow::Owned(self.apply(t))
+        }
+    }
+
+    /// Параметр, которого в подстановке нет, остаётся параметром: его отвергнет `check_type`.
+    fn apply(&self, t: &Type) -> Type {
+        let mut unlimited = u64::MAX;
+        self.apply_in(t, &mut unlimited)
+            .expect("без предела тип строится всегда")
+    }
+
+    fn args(&self, args: &[GenArg]) -> Vec<GenArg> {
+        let mut unlimited = u64::MAX;
+        self.args_in(args, &mut unlimited)
+            .expect("без предела аргументы строятся всегда")
+    }
+
+    fn iface(&self, i: &IfaceRef) -> IfaceRef {
+        IfaceRef {
+            name: i.name.clone(),
+            args: self.args(&i.args),
+        }
+    }
+
+    /// Набор требований после подстановки: переменная раскрывается в свой набор, повторы
+    /// убираются, порядок первого появления сохраняется. Наборы — множества: сравнивает их
+    /// `same_set`.
+    fn reqs(&self, r: &[Req]) -> Vec<Req> {
+        let mut unlimited = u64::MAX;
+        self.reqs_in(r, &mut unlimited)
+            .expect("без предела набор строится всегда")
+    }
+
+    /// `apply`, где каждый построенный узел списывается с `left`. Если узлов не хватает, тип
+    /// дальше не строится — `None`: так подстановка не займёт памяти больше бюджета.
+    fn apply_in(&self, t: &Type, left: &mut u64) -> Option<Type> {
+        let bound = match t {
+            Type::Param(n) => self.types.get(n),
+            Type::SelfType => self.self_ty.as_ref(),
+            _ => None,
+        };
+        if let Some(b) = bound {
+            *left = left.checked_sub(type_nodes(b))?;
+            return Some(b.clone());
+        }
+        *left = left.checked_sub(1)?;
+        Some(match t {
+            Type::Named(n, args) => Type::Named(n.clone(), self.args_in(args, left)?),
+            Type::Tuple(ts) => Type::Tuple(
+                ts.iter()
+                    .map(|t| self.apply_in(t, left))
+                    .collect::<Option<_>>()?,
+            ),
+            Type::Array(t, n) => Type::Array(Box::new(self.apply_in(t, left)?), *n),
+            Type::Ref {
+                mutable,
+                source,
+                target,
+            } => Type::Ref {
+                mutable: *mutable,
+                source: source.clone(),
+                target: Box::new(self.apply_in(target, left)?),
+            },
+            Type::Scalar(_) | Type::Unit | Type::Param(_) | Type::SelfType => t.clone(),
+        })
+    }
+
+    fn args_in(&self, args: &[GenArg], left: &mut u64) -> Option<Vec<GenArg>> {
+        args.iter()
+            .map(|a| {
+                Some(match a {
+                    GenArg::Type(t) => GenArg::Type(self.apply_in(t, left)?),
+                    GenArg::Reqs(r) => GenArg::Reqs(self.reqs_in(r, left)?),
+                })
+            })
+            .collect()
+    }
+
+    fn reqs_in(&self, r: &[Req], left: &mut u64) -> Option<Vec<Req>> {
+        fn add(out: &mut Vec<Req>, q: Req, left: &mut u64) -> Option<()> {
+            if !out.iter().any(|x| same_req(x, &q)) {
+                *left = left.checked_sub(req_nodes(&q))?;
+                out.push(q);
+            }
+            Some(())
+        }
+        let mut out = Vec::new();
+        for q in r {
+            match q {
+                Req::Var(v) => match self.reqs.get(v) {
+                    Some(set) => {
+                        for x in set {
+                            add(&mut out, x.clone(), left)?;
+                        }
+                    }
+                    None => add(&mut out, q.clone(), left)?,
+                },
+                Req::Method { ty, iface, method } => {
+                    let q = Req::Method {
+                        ty: self.apply_in(ty, left)?,
+                        iface: IfaceRef {
+                            name: iface.name.clone(),
+                            args: self.args_in(&iface.args, left)?,
+                        },
+                        method: method.clone(),
+                    };
+                    // узлы пункта уже списаны, пока он строился
+                    if !out.iter().any(|x| same_req(x, &q)) {
+                        *left = left.checked_sub(1)?;
+                        out.push(q);
+                    }
+                }
+                Req::Name(_) | Req::Crash => add(&mut out, q.clone(), left)?,
+            }
+        }
+        Some(out)
+    }
+
+    /// Добавляет привязки другой подстановки: параметры метода — к параметрам его реализации.
+    fn extend(&mut self, other: Subst) {
+        self.types.extend(other.types);
+        self.reqs.extend(other.reqs);
+        if other.self_ty.is_some() {
+            self.self_ty = other.self_ty;
+        }
+    }
+}
+
+/// Аргументы подходят к параметрам: сколько параметров, столько и аргументов, параметру
+/// типа — тип, переменной требований — набор. Ошибка — словами, без того, что проверялось.
+fn check_args(generics: &[Generic], args: &[GenArg]) -> Result<(), String> {
+    if generics.len() != args.len() {
+        return Err(format!(
+            "аргументов обобщения {}, а параметров {}",
+            args.len(),
+            generics.len()
+        ));
+    }
+    for (g, a) in generics.iter().zip(args) {
+        match (g, a) {
+            (Generic::Type { name, .. }, GenArg::Reqs(_)) => {
+                return Err(format!(
+                    "{} — параметр типа, а аргумент — набор требований",
+                    name
+                ))
+            }
+            (Generic::Reqs { name, .. }, GenArg::Type(_)) => {
+                return Err(format!(
+                    "{} — переменная требований, а аргумент — тип",
+                    name
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Подстановка для объявления с параметрами `generics` и аргументами `args`; `what` — для
+/// сообщения об ошибке, текст строится только тогда.
+fn bind(generics: &[Generic], args: &[GenArg], what: &dyn fmt::Display) -> Result<Subst, Stop> {
+    if let Err(e) = check_args(generics, args) {
+        return invalid(format!("{}: {}", what, e));
+    }
+    let mut s = Subst::default();
+    for (g, a) in generics.iter().zip(args) {
+        match (g, a) {
+            (Generic::Type { name, .. }, GenArg::Type(t)) => {
+                s.types.insert(name.clone(), t.clone());
+            }
+            (Generic::Reqs { name, .. }, GenArg::Reqs(r)) => {
+                s.reqs.insert(name.clone(), r.clone());
+            }
+            _ => {}
+        }
+    }
+    Ok(s)
+}
+
+/// Наборы требований из заголовка реализации, которые сверяются после сопоставления, когда
+/// связаны все переменные: образец и набор типа.
+type Later<'a> = Vec<(&'a [Req], &'a [Req])>;
+
+/// `bind`, который забирает построенные аргументы, а не копирует их: типы после подстановки
+/// бывают большими.
+fn bind_cow(
+    generics: &[Generic],
+    args: Cow<[GenArg]>,
+    what: &dyn fmt::Display,
+) -> Result<Subst, Stop> {
+    let args = match args {
+        Cow::Borrowed(args) => return bind(generics, args, what),
+        Cow::Owned(args) => args,
+    };
+    if let Err(e) = check_args(generics, &args) {
+        return invalid(format!("{}: {}", what, e));
+    }
+    let mut s = Subst::default();
+    for (g, a) in generics.iter().zip(args) {
+        match (g, a) {
+            (Generic::Type { name, .. }, GenArg::Type(t)) => {
+                s.types.insert(name.clone(), t);
+            }
+            (Generic::Reqs { name, .. }, GenArg::Reqs(r)) => {
+                s.reqs.insert(name.clone(), r);
+            }
+            _ => {}
+        }
+    }
+    Ok(s)
+}
+
+/// Сопоставляет образец из заголовка реализации с типом без параметров и дополняет
+/// подстановку параметров реализации. Параметр в образце — переменная; связанная уже
+/// переменная должна совпасть. Набор требований из одной несвязанной переменной связывает её
+/// со всем набором; остальные наборы откладываются в `later` — их сверяет `sets_fit`.
+fn unify<'a>(pat: &'a Type, ty: &'a Type, s: &mut Subst, later: &mut Later<'a>) -> bool {
+    match (pat, ty) {
+        (Type::Param(n), _) => match s.types.get(n) {
+            Some(bound) => same_type(bound, ty),
+            None => {
+                s.types.insert(n.clone(), ty.clone());
+                true
+            }
+        },
+        (Type::Named(a, xs), Type::Named(b, ys)) => {
+            a == b
+                && xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(x, y)| unify_arg(x, y, s, later))
+        }
+        (Type::Tuple(xs), Type::Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| unify(x, y, s, later))
+        }
+        (Type::Array(x, n), Type::Array(y, m)) => n == m && unify(x, y, s, later),
+        (
+            Type::Ref {
+                mutable: a,
+                target: x,
+                ..
+            },
+            Type::Ref {
+                mutable: b,
+                target: y,
+                ..
+            },
+        ) => a == b && unify(x, y, s, later),
+        (Type::Scalar(a), Type::Scalar(b)) => a == b,
+        (Type::Unit, Type::Unit) => true,
+        _ => false,
+    }
+}
+
+fn unify_arg<'a>(pat: &'a GenArg, arg: &'a GenArg, s: &mut Subst, later: &mut Later<'a>) -> bool {
+    match (pat, arg) {
+        (GenArg::Type(p), GenArg::Type(t)) => unify(p, t, s, later),
+        (GenArg::Reqs(p), GenArg::Reqs(r)) => {
+            match p.as_slice() {
+                [Req::Var(v)] if !s.reqs.contains_key(v) => {
+                    s.reqs.insert(v.clone(), r.clone());
+                }
+                _ => later.push((p, r)),
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Отложенные наборы требований: после подстановки в образце нет параметров, и он совпадает
+/// с набором как множество. Набор связывает только переменную, которая стоит в нём одна;
+/// если параметр остался несвязанным, решение не одно: `uses (E, fs)` подходит к
+/// `uses (net, fs)` и при `E = (net)`, и при `E = (net, fs)`. Такой IR неверен.
+fn sets_fit(later: &Later, s: &Subst, what: &dyn fmt::Display) -> Result<bool, Stop> {
+    for (p, r) in later {
+        let p = s.reqs(p);
+        if p.iter().any(req_has_params) {
+            return invalid(format!(
+                "{}: набор uses ({}) в заголовке не сопоставить однозначно — набор связывает только переменную, которая стоит в нём одна",
+                what,
+                p.iter().map(ir_text::req).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !same_set(&p, r) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// ───────── сравнение и мера типов ─────────
+
+/// Типы совпадают. Наборы требований в аргументах — множества: порядок и повторы пунктов не
+/// важны.
+fn same_type(a: &Type, b: &Type) -> bool {
+    match (a, b) {
+        (Type::Named(x, xs), Type::Named(y, ys)) => x == y && same_args(xs, ys),
+        (Type::Tuple(xs), Type::Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_type(x, y))
+        }
+        (Type::Array(x, n), Type::Array(y, m)) => n == m && same_type(x, y),
+        (
+            Type::Ref {
+                mutable: m1,
+                source: s1,
+                target: t1,
+            },
+            Type::Ref {
+                mutable: m2,
+                source: s2,
+                target: t2,
+            },
+        ) => m1 == m2 && s1 == s2 && same_type(t1, t2),
+        _ => a == b,
+    }
+}
+
+fn same_args(xs: &[GenArg], ys: &[GenArg]) -> bool {
+    xs.len() == ys.len()
+        && xs.iter().zip(ys).all(|(x, y)| match (x, y) {
+            (GenArg::Type(a), GenArg::Type(b)) => same_type(a, b),
+            (GenArg::Reqs(a), GenArg::Reqs(b)) => same_set(a, b),
+            _ => false,
+        })
+}
+
+fn same_req(a: &Req, b: &Req) -> bool {
+    match (a, b) {
+        (
+            Req::Method {
+                ty: t1,
+                iface: i1,
+                method: m1,
+            },
+            Req::Method {
+                ty: t2,
+                iface: i2,
+                method: m2,
+            },
+        ) => m1 == m2 && i1.name == i2.name && same_type(t1, t2) && same_args(&i1.args, &i2.args),
+        _ => a == b,
+    }
+}
+
+/// Наборы требований совпадают как множества.
+fn same_set(a: &[Req], b: &[Req]) -> bool {
+    a.iter().all(|x| b.iter().any(|y| same_req(x, y)))
+        && b.iter().all(|y| a.iter().any(|x| same_req(x, y)))
+}
+
+/// Есть ли в типе что подставлять: параметр типа, `Self` или переменная требований.
+fn has_params(t: &Type) -> bool {
+    match t {
+        Type::Param(_) | Type::SelfType => true,
+        Type::Scalar(_) | Type::Unit => false,
+        Type::Tuple(ts) => ts.iter().any(has_params),
+        Type::Array(t, _) => has_params(t),
+        Type::Ref { target, .. } => has_params(target),
+        Type::Named(_, args) => args_have_params(args),
+    }
+}
+
+fn args_have_params(args: &[GenArg]) -> bool {
+    args.iter().any(|a| match a {
+        GenArg::Type(t) => has_params(t),
+        GenArg::Reqs(r) => r.iter().any(req_has_params),
+    })
+}
+
+fn req_has_params(q: &Req) -> bool {
+    match q {
+        Req::Var(_) => true,
+        Req::Method { ty, iface, .. } => has_params(ty) || args_have_params(&iface.args),
+        Req::Name(_) | Req::Crash => false,
+    }
+}
+
+/// Узлы типа: он сам, его части и пункты наборов требований — мера работы подстановки для
+/// бюджета шагов.
+fn type_nodes(t: &Type) -> u64 {
+    match t {
+        Type::Scalar(_) | Type::Unit | Type::Param(_) | Type::SelfType => 1,
+        Type::Tuple(ts) => 1 + ts.iter().map(type_nodes).sum::<u64>(),
+        Type::Array(t, _) | Type::Ref { target: t, .. } => 1 + type_nodes(t),
+        Type::Named(_, args) => 1 + args_nodes(args),
+    }
+}
+
+fn args_nodes(args: &[GenArg]) -> u64 {
+    args.iter()
+        .map(|a| match a {
+            GenArg::Type(t) => type_nodes(t),
+            GenArg::Reqs(r) => r.iter().map(req_nodes).sum(),
+        })
+        .sum()
+}
+
+fn req_nodes(q: &Req) -> u64 {
+    match q {
+        Req::Method { ty, iface, .. } => 1 + type_nodes(ty) + args_nodes(&iface.args),
+        Req::Name(_) | Req::Crash | Req::Var(_) => 1,
+    }
+}
+
+/// Найденная реализация интерфейса: объявление и подстановка её параметров.
+#[derive(Clone)]
+struct Found<'m> {
+    decl: &'m ImplDecl,
+    subst: Subst,
+}
+
+/// Итог поиска реализации: найдена; нет ни одной с подходящим заголовком; заголовок подошёл,
+/// но не выполнено её ограничение — тогда тип интерфейс не реализует, как в Rust с
+/// `impl<T: Copy> Copy for Option<T>`.
+#[derive(Clone)]
+enum Lookup<'m> {
+    Found(Found<'m>),
+    Missing,
+    Unmet(String),
+}
+
+/// Модуль прелюдии (`ir::PRELUDE`): читается один раз на весь процесс.
+fn prelude() -> Result<&'static Module, Stop> {
+    static MODULE: OnceLock<Result<Module, String>> = OnceLock::new();
+    let m = MODULE.get_or_init(|| {
+        ir_text::parse(PRELUDE).map_err(|e| format!("строка {}: {}", e.line, e.message))
+    });
+    match m {
+        Ok(m) => Ok(m),
+        Err(e) => invalid(format!("модуль прелюдии не читается: {}", e)),
+    }
+}
+
+/// Программа: модуль прелюдии и модуль программы, который ссылается на её объявления именами
+/// `std.…` (`spec/core-interfaces.md`, раздел 4).
 struct Program<'m> {
     structs: HashMap<&'m str, &'m StructDecl>,
     enums: HashMap<&'m str, &'m EnumDecl>,
     funcs: HashMap<&'m str, &'m Func>,
+    /// Шаг 4: интерфейсы по имени.
+    interfaces: HashMap<&'m str, &'m InterfaceDecl>,
+    /// Реализации интерфейсов по имени интерфейса, в порядке объявления.
+    impls: HashMap<&'m str, Vec<&'m ImplDecl>>,
+    /// Собственные методы типов.
+    inherent: Vec<&'m ImplDecl>,
+    /// Найденные реализации: интерфейс с аргументами и тип — что найдено («найденное
+    /// запоминает», план, раздел 4).
+    found: RefCell<HashMap<(IfaceRef, Type), Lookup<'m>>>,
+    /// Реализации, которые ищутся сейчас: поиск, который требует сам себя, — неверный IR, как
+    /// и поиск глубже `IMPL_DEPTH`. Сюда же встаёт проверка полей обобщённого типа со словом
+    /// `copy`.
+    searching: RefCell<Vec<(IfaceRef, Type)>>,
+    /// Обобщённые типы со словом `copy`, чьи поля при этих аргументах проверены: простые.
+    copy_checked: RefCell<HashSet<Type>>,
+    /// `std.Copy` без аргументов — ключ поиска простоты.
+    copy_iface: IfaceRef,
 }
+
+/// Предел глубины поиска реализаций: превышение — неверный IR, как E0275 в Rust (план,
+/// раздел 3). 128 — как `recursion_limit` у rustc по умолчанию.
+const IMPL_DEPTH: usize = 128;
 
 fn payload_types(p: &Payload) -> Vec<&Type> {
     match p {
@@ -516,17 +1002,16 @@ fn is_complete(v: &Value) -> bool {
 const REF_PLACES: &str =
     "ссылки бывают только у переменных функции и в её результате (spec/ir-borrows.md, раздел 3)";
 
-/// Окончание отказа для записей шага 4, которые интерпретатор ещё не исполняет: исполнение
-/// придёт в части 2 шага (`spec/core-interfaces.md`, раздел 8).
-const STEP4: &str = "шаг 4 (spec/core-interfaces.md): интерпретатор пока не исполняет";
-
 /// Есть ли в типе ссылка.
 fn has_ref(t: &Type) -> bool {
     match t {
         Type::Ref { .. } => true,
         Type::Tuple(ts) => ts.iter().any(has_ref),
         Type::Array(t, _) => has_ref(t),
-        Type::Scalar(_) | Type::Unit | Type::Named(..) | Type::Param(_) | Type::SelfType => false,
+        Type::Named(_, args) => args
+            .iter()
+            .any(|a| matches!(a, GenArg::Type(t) if has_ref(t))),
+        Type::Scalar(_) | Type::Unit | Type::Param(_) | Type::SelfType => false,
     }
 }
 
@@ -538,70 +1023,206 @@ fn no_ref(t: &Type, what: &str) -> Result<(), Stop> {
     Ok(())
 }
 
+/// Интерфейс простоты: его реализации не нужны скалярам, кортежам и массивам — их простота
+/// встроена (10.2).
+const COPY: &str = "std.Copy";
+
 impl<'m> Program<'m> {
-    fn new(m: &'m Module) -> Result<Program<'m>, Stop> {
-        if m.version != VERSION {
-            return invalid(format!("версия IR {} не поддерживается", m.version));
-        }
-        if let Some(what) = step4_feature(m) {
-            return invalid(format!("{} — {}", what, STEP4));
+    fn new(prelude: &'m Module, m: &'m Module) -> Result<Program<'m>, Stop> {
+        for module in [prelude, m] {
+            if module.version != VERSION {
+                return invalid(format!("версия IR {} не поддерживается", module.version));
+            }
         }
         let mut p = Program {
             structs: HashMap::new(),
             enums: HashMap::new(),
             funcs: HashMap::new(),
+            interfaces: HashMap::new(),
+            impls: HashMap::new(),
+            inherent: Vec::new(),
+            found: RefCell::new(HashMap::new()),
+            searching: RefCell::new(Vec::new()),
+            copy_checked: RefCell::new(HashSet::new()),
+            copy_iface: IfaceRef {
+                name: COPY.to_string(),
+                args: Vec::new(),
+            },
         };
-        for d in &m.decls {
-            match d {
-                Decl::Struct(s) => {
-                    if p.is_type(&s.name) {
-                        return invalid(format!("тип {} объявлен дважды", s.name));
-                    }
-                    for f in &s.fields {
-                        no_ref(&f.ty, &format!("поле {}.{}", s.name, f.name))?;
-                    }
-                    p.structs.insert(&s.name, s);
-                }
-                Decl::Enum(e) => {
-                    if p.is_type(&e.name) {
-                        return invalid(format!("тип {} объявлен дважды", e.name));
-                    }
-                    for v in &e.variants {
-                        for t in payload_types(&v.payload) {
-                            no_ref(t, &format!("вариант {}.{}", e.name, v.name))?;
-                        }
-                    }
-                    p.enums.insert(&e.name, e);
-                }
-                // требования, кроме приостановки опыта шага 3, отвергнуты выше как записи шага 4
-                Decl::Func(f) => {
-                    if p.funcs.insert(&f.name, f).is_some() {
-                        return invalid(format!("функция {} объявлена дважды", f.name));
-                    }
-                }
-                // записи шага 4 отвергнуты выше
-                Decl::Test(_) | Decl::Interface(_) | Decl::Impl(_) => {}
+        for (module, own) in [(prelude, true), (m, false)] {
+            for d in &module.decls {
+                p.add(d, own)?;
+            }
+        }
+        // простоту по полям можно проверить, только когда известны все реализации
+        for module in [prelude, m] {
+            for d in &module.decls {
+                p.check_decl(d)?;
             }
         }
         Ok(p)
+    }
+
+    /// Объявление модуля прелюдии (`own`) или программы. Имена прелюдии объявляет только она;
+    /// реализации `Drop` придут в части 6 шага. Реализацию пишет пакет интерфейса или пакет
+    /// типа (решение 2 плана): пакетов два, поэтому программа не реализует интерфейс прелюдии
+    /// для встроенного типа и типа прелюдии и не пишет им собственных методов. У обобщённого
+    /// типа своё — только имя, аргументы не в счёт.
+    fn add(&mut self, d: &'m Decl, own: bool) -> Result<(), Stop> {
+        if let (Decl::Impl(im), false) = (d, own) {
+            let own_type = matches!(&im.for_type, Type::Named(n, _) if !is_prelude_name(n));
+            match &im.iface {
+                Some(i) if is_prelude_name(&i.name) && !own_type => {
+                    return invalid(format!(
+                        "реализация {} для {}: реализацию пишет пакет интерфейса или пакет типа (решение 2 плана), а ни интерфейс, ни тип не объявлены программой",
+                        ir_text::iface_ref(i),
+                        ir_text::ty(&im.for_type)
+                    ))
+                }
+                None if !own_type => {
+                    return invalid(format!(
+                        "собственные методы {}: их пишут только у типов своего пакета",
+                        ir_text::ty(&im.for_type)
+                    ))
+                }
+                _ => {}
+            }
+        }
+        let name = match d {
+            Decl::Struct(s) => Some(&s.name),
+            Decl::Enum(e) => Some(&e.name),
+            Decl::Interface(i) => Some(&i.name),
+            Decl::Func(_) | Decl::Test(_) | Decl::Impl(_) => None,
+        };
+        if let Some(n) = name {
+            if !own && is_prelude_name(n) {
+                return invalid(format!("{}: имя прелюдии объявляет только прелюдия", n));
+            }
+        }
+        match d {
+            Decl::Struct(s) => {
+                if self.is_type(&s.name) {
+                    return invalid(format!("тип {} объявлен дважды", s.name));
+                }
+                for f in &s.fields {
+                    no_ref(&f.ty, &format!("поле {}.{}", s.name, f.name))?;
+                }
+                self.structs.insert(&s.name, s);
+            }
+            Decl::Enum(e) => {
+                if self.is_type(&e.name) {
+                    return invalid(format!("тип {} объявлен дважды", e.name));
+                }
+                for v in &e.variants {
+                    for t in payload_types(&v.payload) {
+                        no_ref(t, &format!("вариант {}.{}", e.name, v.name))?;
+                    }
+                }
+                self.enums.insert(&e.name, e);
+            }
+            Decl::Func(f) => {
+                if self.funcs.insert(&f.name, f).is_some() {
+                    return invalid(format!("функция {} объявлена дважды", f.name));
+                }
+            }
+            Decl::Interface(i) => {
+                if self.interfaces.insert(&i.name, i).is_some() {
+                    return invalid(format!("интерфейс {} объявлен дважды", i.name));
+                }
+            }
+            Decl::Impl(im) => match &im.iface {
+                Some(i) if i.name == "std.Drop" => {
+                    return invalid(format!(
+                        "реализация std.Drop для {} — шаг 4, часть 6 (spec/core-interfaces.md): интерпретатор пока не исполняет",
+                        ir_text::ty(&im.for_type)
+                    ))
+                }
+                Some(i) => self.impls.entry(&i.name).or_default().push(im),
+                None => self.inherent.push(im),
+            },
+            Decl::Test(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Что без догадок нельзя исполнять (план, раздел 4, правила 1 и 2): параметры обобщения
+    /// повторяются — какой аргумент к какому? — или параметр метода повторяет параметр его
+    /// интерфейса или реализации; метод в интерфейсе или реализации повторён; тип со словом
+    /// `copy` без параметров с непростым полем — простота строится на простых полях (10.2).
+    fn check_decl(&self, d: &'m Decl) -> Result<(), Stop> {
+        match d {
+            Decl::Func(f) => distinct(&f.generics, &[], &format_args!("функция {}", f.name)),
+            Decl::Struct(s) => {
+                distinct(&s.generics, &[], &format_args!("запись {}", s.name))?;
+                if s.copy && s.generics.is_empty() {
+                    let t = Type::Named(s.name.clone(), Vec::new());
+                    if let Some(why) = self.copy_fields(&t)? {
+                        return invalid(format!("запись {} со словом copy: {}", s.name, why));
+                    }
+                }
+                Ok(())
+            }
+            Decl::Enum(e) => {
+                distinct(&e.generics, &[], &format_args!("перечисление {}", e.name))?;
+                if e.copy && e.generics.is_empty() {
+                    let t = Type::Named(e.name.clone(), Vec::new());
+                    if let Some(why) = self.copy_fields(&t)? {
+                        return invalid(format!("перечисление {} со словом copy: {}", e.name, why));
+                    }
+                }
+                Ok(())
+            }
+            Decl::Interface(i) => {
+                distinct(&i.generics, &[], &format_args!("интерфейс {}", i.name))?;
+                distinct_methods(
+                    i.methods.iter().map(|m| &m.func),
+                    &i.generics,
+                    &format_args!("интерфейс {}", i.name),
+                )
+            }
+            Decl::Impl(im) => {
+                let what = ImplWhat(im);
+                distinct(&im.generics, &[], &what)?;
+                distinct_methods(im.methods.iter(), &im.generics, &what)
+            }
+            Decl::Test(_) => Ok(()),
+        }
     }
 
     fn is_type(&self, name: &str) -> bool {
         self.structs.contains_key(name) || self.enums.contains_key(name)
     }
 
-    /// Тип записан правильно: все имена типов объявлены, ссылок нет.
+    /// Параметры обобщения объявленного типа.
+    fn type_generics(&self, name: &str) -> Option<&'m [Generic]> {
+        if let Some(s) = self.structs.get(name) {
+            return Some(&s.generics);
+        }
+        self.enums.get(name).map(|e| &e.generics[..])
+    }
+
+    /// Тип записан правильно: все имена типов объявлены, аргументов обобщения столько, сколько
+    /// параметров, параметров типов и `Self` после подстановки не осталось, ссылок нет.
     fn check_type(&self, t: &Type) -> Result<(), Stop> {
         match t {
             Type::Scalar(_) | Type::Unit => Ok(()),
             Type::Tuple(ts) => ts.iter().try_for_each(|t| self.check_type(t)),
             Type::Array(t, _) => self.check_type(t),
-            Type::Named(n, args) if args.is_empty() && self.is_type(n) => Ok(()),
-            Type::Named(n, args) if args.is_empty() => invalid(format!("нет типа {}", n)),
+            Type::Named(n, args) => match self.type_generics(n) {
+                Some(g) => {
+                    if let Err(e) = check_args(g, args) {
+                        return invalid(format!("тип {}: {}", ir_text::ty(t), e));
+                    }
+                    args.iter().try_for_each(|a| match a {
+                        GenArg::Type(t) => self.check_type(t),
+                        GenArg::Reqs(_) => Ok(()),
+                    })
+                }
+                None => invalid(format!("нет типа {}", n)),
+            },
             Type::Ref { .. } => invalid(format!("тип {} — {}", ir_text::ty(t), REF_PLACES)),
-            Type::Named(..) | Type::Param(_) | Type::SelfType => {
-                invalid(format!("тип {} — {}", ir_text::ty(t), STEP4))
-            }
+            Type::Param(n) => invalid(format!("параметр типа {} вне своего обобщения", n)),
+            Type::SelfType => invalid("Self вне интерфейса и реализации".to_string()),
         }
     }
 
@@ -623,8 +1244,8 @@ impl<'m> Program<'m> {
 
     /// Результат-ссылка ведёт внутрь параметра, названного в сигнатуре: `ref(a)` — параметра
     /// для чтения, `mut ref(a)` — параметра `mut` (`spec/ir-borrows.md`, правило 9).
-    fn check_result(&self, f: &Func) -> Result<(), Stop> {
-        let (mutable, source, target) = match &f.result {
+    fn check_result(&self, f: &Func, result: &Type) -> Result<(), Stop> {
+        let (mutable, source, target) = match result {
             Type::Ref {
                 mutable,
                 source,
@@ -632,7 +1253,7 @@ impl<'m> Program<'m> {
             } => (*mutable, source, target),
             _ => return Ok(()),
         };
-        let what = format!("функция {}: результат {}", f.name, ir_text::ty(&f.result));
+        let what = format!("функция {}: результат {}", f.name, ir_text::ty(result));
         let src = match source {
             Some(s) => s,
             None => {
@@ -656,20 +1277,336 @@ impl<'m> Program<'m> {
         }
     }
 
-    fn is_copy(&self, t: &Type) -> bool {
-        match t {
+    /// Простой ли тип без параметров. Скаляры, `()` и ссылки для чтения простые, кортеж и
+    /// массив — если простые элементы; запись и перечисление — по слову `copy` или по
+    /// реализации `std.Copy` (шаг 4). У обобщённого типа со словом `copy` при этих аргументах
+    /// простые поля, как у реализации `Copy` (E0204), — иначе IR неверен; у типа без параметров
+    /// поля проверяет `Program::new`.
+    fn is_copy(&self, t: &Type) -> Result<bool, Stop> {
+        Ok(match t {
             Type::Scalar(_) | Type::Unit => true,
-            Type::Tuple(ts) => ts.iter().all(|t| self.is_copy(t)),
-            Type::Array(t, _) => self.is_copy(t),
-            Type::Named(n, _) => match (self.structs.get(n.as_str()), self.enums.get(n.as_str())) {
-                (Some(s), _) => s.copy,
-                (_, Some(e)) => e.copy,
-                _ => false,
-            },
+            Type::Tuple(ts) => {
+                for t in ts {
+                    if !self.is_copy(t)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            Type::Array(t, _) => self.is_copy(t)?,
+            Type::Named(n, args) => {
+                let keyword = match self.structs.get(n.as_str()) {
+                    Some(s) => s.copy,
+                    None => self.enums.get(n.as_str()).is_some_and(|e| e.copy),
+                };
+                if !keyword {
+                    return Ok(matches!(
+                        self.find_impl(&self.copy_iface, t)?,
+                        Lookup::Found(_)
+                    ));
+                }
+                if !args.is_empty() && !self.copy_checked.borrow().contains(t) {
+                    let key = (self.copy_iface.clone(), t.clone());
+                    self.enter_search(&key)?;
+                    let why = self.copy_fields(t);
+                    self.searching.borrow_mut().pop();
+                    if let Some(why) = why? {
+                        return invalid(format!("{} со словом copy: {}", ir_text::ty(t), why));
+                    }
+                    self.copy_checked.borrow_mut().insert(t.clone());
+                }
+                true
+            }
             Type::Ref { mutable, .. } => !mutable,
-            // записи шага 4 отвергнуты в `Program::new`
-            Type::Param(_) | Type::SelfType => false,
+            Type::Param(n) => return invalid(format!("параметр типа {} вне своего обобщения", n)),
+            Type::SelfType => return invalid("Self вне интерфейса и реализации".to_string()),
+        })
+    }
+
+    /// Первая непростая часть записи или перечисления `t` без параметров — поле или значение
+    /// варианта — словами: простота типа строится на простоте частей (10.2; E0204). `None` —
+    /// все части простые.
+    fn copy_fields(&self, t: &Type) -> Result<Option<String>, Stop> {
+        let (n, args) = match t {
+            Type::Named(n, args) => (n, args),
+            _ => return Ok(None),
+        };
+        if let Some(s) = self.structs.get(n.as_str()) {
+            let sub = bind(&s.generics, args, &format_args!("тип {}", ir_text::ty(t)))?;
+            for f in &s.fields {
+                let ft = sub.ty(&f.ty);
+                if !self.is_copy(&ft)? {
+                    return Ok(Some(format!(
+                        "поле {} типа {} не простое",
+                        f.name,
+                        ir_text::ty(&ft)
+                    )));
+                }
+            }
+        } else if let Some(e) = self.enums.get(n.as_str()) {
+            let sub = bind(&e.generics, args, &format_args!("тип {}", ir_text::ty(t)))?;
+            for v in &e.variants {
+                for pt in payload_types(&v.payload) {
+                    let pt = sub.ty(pt);
+                    if !self.is_copy(&pt)? {
+                        return Ok(Some(format!(
+                            "значение варианта {} типа {} не простое",
+                            v.name,
+                            ir_text::ty(&pt)
+                        )));
+                    }
+                }
+            }
         }
+        Ok(None)
+    }
+
+    /// Выполнено ли ограничение `t: iface` у типа без параметров.
+    fn satisfies(&self, t: &Type, iface: &IfaceRef) -> Result<bool, Stop> {
+        if iface.name == COPY && iface.args.is_empty() {
+            return self.is_copy(t);
+        }
+        Ok(matches!(self.find_impl(iface, t)?, Lookup::Found(_)))
+    }
+
+    /// Первое невыполненное ограничение параметров `generics` при подстановке `s` — словами;
+    /// `None` — все выполнены.
+    fn unmet(&self, generics: &[Generic], s: &Subst) -> Result<Option<String>, Stop> {
+        for g in generics {
+            let (name, bounds) = match g {
+                Generic::Type { name, bounds } => (name, bounds),
+                Generic::Reqs { .. } => continue,
+            };
+            let t = match s.types.get(name) {
+                Some(t) => t,
+                None => return Ok(Some(format!("у параметра {} нет аргумента", name))),
+            };
+            for b in bounds {
+                let b = s.iface(b);
+                if !self.satisfies(t, &b)? {
+                    return Ok(Some(format!(
+                        "ограничение {}: {} не выполнено для {}",
+                        name,
+                        ir_text::iface_ref(&b),
+                        ir_text::ty(t)
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Ограничения вызываемого выполнены: иначе IR неверен (план, раздел 4, правило 4).
+    fn check_bounds(
+        &self,
+        generics: &[Generic],
+        s: &Subst,
+        what: &dyn fmt::Display,
+    ) -> Result<(), Stop> {
+        match self.unmet(generics, s)? {
+            Some(why) => invalid(format!("{}: {}", what, why)),
+            None => Ok(()),
+        }
+    }
+
+    /// Встаёт в стек поиска реализаций. Поиск, который требует сам себя, и поиск глубже
+    /// `IMPL_DEPTH` — неверный IR.
+    fn enter_search(&self, key: &(IfaceRef, Type)) -> Result<(), Stop> {
+        let mut stack = self.searching.borrow_mut();
+        if stack.contains(key) {
+            return invalid(format!(
+                "поиск реализации {} для {} требует сам себя",
+                ir_text::iface_ref(&key.0),
+                ir_text::ty(&key.1)
+            ));
+        }
+        if stack.len() >= IMPL_DEPTH {
+            // называется поиск, с которого всё началось: его ограничение записано в программе
+            let (i, t) = &stack[0];
+            return invalid(format!(
+                "поиск реализации {} для {} глубже {} уровней, как E0275 в Rust",
+                ir_text::iface_ref(i),
+                ir_text::ty(t),
+                IMPL_DEPTH
+            ));
+        }
+        stack.push(key.clone());
+        Ok(())
+    }
+
+    /// Реализация интерфейса `iface` для типа `t` — оба без параметров. Подходит та, чей
+    /// заголовок совпадает с ними при подстановке её параметров; две подходящие — неверный IR
+    /// (решение 2), как и параметр реализации, который не получил аргумента. Если ограничение
+    /// подошедшей не выполнено, тип интерфейс не реализует. У найденной тип реализует и
+    /// интерфейсы, которые требует `iface` (E0277), а у реализации `Copy` части типа простые
+    /// (E0204) — иначе IR неверен. Поиск идёт не глубже `IMPL_DEPTH`; итог запоминается.
+    fn find_impl(&self, iface: &IfaceRef, t: &Type) -> Result<Lookup<'m>, Stop> {
+        let candidates = match self.impls.get(iface.name.as_str()) {
+            Some(c) => c,
+            None => return Ok(Lookup::Missing),
+        };
+        // быстрый отказ без копий: ни одна реализация не начинается так, как этот тип
+        if !candidates.iter().any(|d| same_head(&d.for_type, t)) {
+            return Ok(Lookup::Missing);
+        }
+        let key = (iface.clone(), t.clone());
+        if let Some(hit) = self.found.borrow().get(&key) {
+            return Ok(hit.clone());
+        }
+        self.enter_search(&key)?;
+        let lookup = self.search(iface, t, candidates);
+        self.searching.borrow_mut().pop();
+        let lookup = lookup?;
+        self.found.borrow_mut().insert(key, lookup.clone());
+        Ok(lookup)
+    }
+
+    fn search(
+        &self,
+        iface: &IfaceRef,
+        t: &Type,
+        candidates: &[&'m ImplDecl],
+    ) -> Result<Lookup<'m>, Stop> {
+        let what = ImplFor(iface, t);
+        let mut hit: Option<Found<'m>> = None;
+        for d in candidates {
+            let head = match &d.iface {
+                Some(i) if i.args.len() == iface.args.len() => i,
+                _ => continue,
+            };
+            let mut s = Subst::default();
+            let mut later = Vec::new();
+            let fits = unify(&d.for_type, t, &mut s, &mut later)
+                && head
+                    .args
+                    .iter()
+                    .zip(&iface.args)
+                    .all(|(x, y)| unify_arg(x, y, &mut s, &mut later));
+            if !fits || !sets_fit(&later, &s, &what)? {
+                continue;
+            }
+            if hit.is_some() {
+                return invalid(format!(
+                    "к {} подходят две реализации {}",
+                    ir_text::ty(t),
+                    ir_text::iface_ref(iface)
+                ));
+            }
+            hit = Some(Found { decl: d, subst: s });
+        }
+        let mut h = match hit {
+            Some(h) => h,
+            None => return Ok(Lookup::Missing),
+        };
+        for g in &h.decl.generics {
+            let bound = match g {
+                Generic::Type { name, .. } => h.subst.types.contains_key(name),
+                Generic::Reqs { name, .. } => h.subst.reqs.contains_key(name),
+            };
+            if !bound {
+                return invalid(format!(
+                    "{}: параметр {} не встречается ни в интерфейсе, ни в типе",
+                    what,
+                    g_name(g)
+                ));
+            }
+        }
+        // ограничения реализации могут называть Self
+        h.subst.self_ty = Some(t.clone());
+        if let Some(why) = self.unmet(&h.decl.generics, &h.subst)? {
+            return Ok(Lookup::Unmet(why));
+        }
+        self.check_supers(iface, t)?;
+        if iface.name == COPY {
+            if let Some(why) = self.copy_fields(t)? {
+                return invalid(format!("{}: {} (E0204)", what, why));
+            }
+        }
+        Ok(Lookup::Found(h))
+    }
+
+    /// Тип, который реализует `iface`, реализует и интерфейсы, которые она требует (план,
+    /// раздел 3; E0277): `std.Ord` требует `std.Eq`.
+    fn check_supers(&self, iface: &IfaceRef, t: &Type) -> Result<(), Stop> {
+        let decl = match self.interfaces.get(iface.name.as_str()) {
+            Some(d) => *d,
+            None => return invalid(format!("нет интерфейса {}", iface.name)),
+        };
+        if decl.supers.is_empty() {
+            return Ok(());
+        }
+        let what = ImplFor(iface, t);
+        let mut s = bind(&decl.generics, &iface.args, &what)?;
+        s.self_ty = Some(t.clone());
+        for sup in &decl.supers {
+            let sup = s.iface(sup);
+            if !self.satisfies(t, &sup)? {
+                return invalid(format!(
+                    "{}: {} не реализует {}, а его требует {} (E0277)",
+                    what,
+                    ir_text::ty(t),
+                    ir_text::iface_ref(&sup),
+                    ir_text::iface_ref(iface)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Собственный метод `method` типа `t` без параметров: ровно одна собственная реализация,
+    /// чей заголовок совпадает с типом, содержит его. Её ограничения, где `Self` — это `t`,
+    /// выполнены. Ищется при каждом вызове: реализаций с методом обычно одна-две.
+    fn find_inherent(&self, t: &Type, method: &str) -> Result<(&'m Func, Subst), Stop> {
+        let mut hit: Option<(&'m ImplDecl, &'m Func, Subst)> = None;
+        for d in &self.inherent {
+            if !same_head(&d.for_type, t) {
+                continue;
+            }
+            let f = match d.methods.iter().find(|f| f.name == method) {
+                Some(f) => f,
+                None => continue,
+            };
+            let mut s = Subst::default();
+            let mut later = Vec::new();
+            if !unify(&d.for_type, t, &mut s, &mut later) || !sets_fit(&later, &s, &ImplWhat(d))? {
+                continue;
+            }
+            if hit.is_some() {
+                return invalid(format!(
+                    "к {} подходят два собственных метода {}",
+                    ir_text::ty(t),
+                    method
+                ));
+            }
+            hit = Some((d, f, s));
+        }
+        let (d, f, mut s) = match hit {
+            Some(h) => h,
+            None => {
+                return invalid(format!(
+                    "у {} нет собственного метода {}",
+                    ir_text::ty(t),
+                    method
+                ))
+            }
+        };
+        let what = InherentOf(t);
+        for g in &d.generics {
+            let bound = match g {
+                Generic::Type { name, .. } => s.types.contains_key(name),
+                Generic::Reqs { name, .. } => s.reqs.contains_key(name),
+            };
+            if !bound {
+                return invalid(format!(
+                    "{}: параметр {} не встречается в типе",
+                    what,
+                    g_name(g)
+                ));
+            }
+        }
+        s.self_ty = Some(t.clone());
+        self.check_bounds(&d.generics, &s, &what)?;
+        Ok((f, s))
     }
 
     fn is_never(&self, t: &Type) -> bool {
@@ -682,8 +1619,23 @@ impl<'m> Program<'m> {
         }
     }
 
-    /// Значение целиком подходит к типу: все части на месте и нужных типов.
+    /// Подстановка для типа `Named(n, args)` по параметрам его объявления; `None` — аргументы
+    /// не подходят к параметрам.
+    fn type_subst(generics: &[Generic], args: &[GenArg]) -> Option<Subst> {
+        if generics.is_empty() && args.is_empty() {
+            return Some(Subst::default());
+        }
+        bind(generics, args, &"").ok()
+    }
+
+    /// Значение целиком подходит к типу без параметров: все части на месте и нужных типов.
     fn conforms(&self, v: &Value, t: &Type) -> bool {
+        self.conforms_in(v, t, None)
+    }
+
+    /// То же для типа части обобщённого объявления: его параметры читаются в окружении `env`.
+    /// Типы не копируются, поэтому проверка глубоко вложенного значения линейна.
+    fn conforms_in(&self, v: &Value, t: &Type, env: Option<&Env>) -> bool {
         match (v, t) {
             (Value::Int(s, n), Type::Scalar(s2)) => {
                 s == s2 && s.int_range().is_some_and(|(lo, hi)| lo <= *n && *n <= hi)
@@ -694,19 +1646,31 @@ impl<'m> Program<'m> {
             | (Value::Char(_), Type::Scalar(Scalar::Char))
             | (Value::Unit, Type::Unit) => true,
             (Value::Tuple(xs), Type::Tuple(ts)) => {
-                xs.len() == ts.len() && xs.iter().zip(ts).all(|(x, t)| self.slot_conforms(x, t))
+                xs.len() == ts.len()
+                    && xs
+                        .iter()
+                        .zip(ts)
+                        .all(|(x, t)| self.slot_conforms_in(x, t, env))
             }
             (Value::Array(xs), Type::Array(t, n)) => {
-                xs.len() as u64 == *n && xs.iter().all(|x| self.slot_conforms(x, t))
+                xs.len() as u64 == *n && xs.iter().all(|x| self.slot_conforms_in(x, t, env))
             }
-            (Value::Struct(name, xs), Type::Named(n, _)) => {
+            (Value::Struct(name, xs), Type::Named(n, args)) => {
                 name == n
                     && self.structs.get(n.as_str()).is_some_and(|s| {
-                        s.fields.len() == xs.len()
+                        // у записи без параметров типы полей без параметров
+                        let inner = Env {
+                            generics: &s.generics,
+                            args,
+                            outer: env,
+                        };
+                        let inner = (!s.generics.is_empty()).then_some(&inner);
+                        s.generics.len() == args.len()
+                            && s.fields.len() == xs.len()
                             && xs
                                 .iter()
                                 .zip(&s.fields)
-                                .all(|(x, f)| self.slot_conforms(x, &f.ty))
+                                .all(|(x, f)| self.slot_conforms_in(x, &f.ty, inner))
                     })
             }
             (
@@ -714,57 +1678,300 @@ impl<'m> Program<'m> {
                 Type::Ref {
                     mutable, target, ..
                 },
-            ) => p.mutable == *mutable && p.ty == **target,
-            (Value::Enum(name, vi, xs), Type::Named(n, _)) => {
+            ) => p.mutable == *mutable && same_type(&p.ty, &env_apply(target, env)),
+            (Value::Enum(name, vi, xs), Type::Named(n, args)) => {
                 name == n
-                    && self
-                        .enums
-                        .get(n.as_str())
-                        .and_then(|e| e.variants.get(*vi))
-                        .is_some_and(|var| {
-                            let ts = payload_types(&var.payload);
-                            ts.len() == xs.len()
-                                && xs.iter().zip(ts).all(|(x, t)| self.slot_conforms(x, t))
-                        })
+                    && self.enums.get(n.as_str()).is_some_and(|e| {
+                        let inner = Env {
+                            generics: &e.generics,
+                            args,
+                            outer: env,
+                        };
+                        let inner = (!e.generics.is_empty()).then_some(&inner);
+                        e.generics.len() == args.len()
+                            && e.variants.get(*vi).is_some_and(|var| {
+                                let ts = payload_types(&var.payload);
+                                ts.len() == xs.len()
+                                    && xs
+                                        .iter()
+                                        .zip(ts)
+                                        .all(|(x, t)| self.slot_conforms_in(x, t, inner))
+                            })
+                    })
             }
+            (_, Type::Param(p)) => match env.and_then(|e| e.lookup(p)) {
+                Some((t, outer)) => self.conforms_in(v, t, outer),
+                None => false,
+            },
             _ => false,
         }
     }
 
-    fn slot_conforms(&self, s: &Slot, t: &Type) -> bool {
-        s.as_ref().is_some_and(|v| self.conforms(v, t))
+    fn slot_conforms_in(&self, s: &Slot, t: &Type, env: Option<&Env>) -> bool {
+        s.as_ref().is_some_and(|v| self.conforms_in(v, t, env))
     }
 
     /// Осталось ли в значении то, что нужно отдать или уничтожить. У значения без перемещённых
     /// частей это так, если тип не простой; у частично перемещённого считаются оставшиеся части.
-    fn owns(&self, v: &Value, t: &Type) -> bool {
+    fn owns(&self, v: &Value, t: &Type) -> Result<bool, Stop> {
+        self.owns_in(v, t, None)
+    }
+
+    fn owns_in(&self, v: &Value, t: &Type, env: Option<&Env>) -> Result<bool, Stop> {
+        if let Type::Param(p) = t {
+            return match env.and_then(|e| e.lookup(p)) {
+                Some((t, outer)) => self.owns_in(v, t, outer),
+                None => invalid(format!("параметр типа {} вне своего обобщения", p)),
+            };
+        }
         // ссылка ничем не владеет: её заём кончает `end`, а не `drop`
         if matches!(t, Type::Ref { .. }) {
-            return false;
+            return Ok(false);
         }
         if is_complete(v) {
-            return !self.is_copy(t);
+            let copy = if env.is_some() && has_params(t) {
+                self.is_copy(&env_apply(t, env))?
+            } else {
+                self.is_copy(t)?
+            };
+            return Ok(!copy);
         }
-        let any = |xs: &[Slot], ts: Vec<&Type>| {
-            xs.iter()
-                .zip(ts)
-                .any(|(x, t)| x.as_ref().is_some_and(|x| self.owns(x, t)))
-        };
-        match (v, t) {
-            (Value::Tuple(xs), Type::Tuple(ts)) => any(xs, ts.iter().collect()),
-            (Value::Array(xs), Type::Array(t, _)) => any(xs, vec![t.as_ref(); xs.len()]),
-            (Value::Struct(_, xs), Type::Named(n, _)) => match self.structs.get(n.as_str()) {
-                Some(s) => any(xs, s.fields.iter().map(|f| &f.ty).collect()),
-                None => true,
-            },
-            (Value::Enum(_, vi, xs), Type::Named(n, _)) => {
-                match self.enums.get(n.as_str()).and_then(|e| e.variants.get(*vi)) {
-                    Some(var) => any(xs, payload_types(&var.payload)),
-                    None => true,
+        let any = |xs: &[Slot], ts: Vec<&Type>, env: Option<&Env>| -> Result<bool, Stop> {
+            for (x, t) in xs.iter().zip(ts) {
+                if let Some(x) = x {
+                    if self.owns_in(x, t, env)? {
+                        return Ok(true);
+                    }
                 }
             }
-            _ => true,
+            Ok(false)
+        };
+        match (v, t) {
+            (Value::Tuple(xs), Type::Tuple(ts)) => any(xs, ts.iter().collect(), env),
+            (Value::Array(xs), Type::Array(t, _)) => any(xs, vec![t.as_ref(); xs.len()], env),
+            (Value::Struct(_, xs), Type::Named(n, args)) => match self.structs.get(n.as_str()) {
+                Some(s) => {
+                    let inner = Env {
+                        generics: &s.generics,
+                        args,
+                        outer: env,
+                    };
+                    let inner = (!s.generics.is_empty()).then_some(&inner);
+                    any(xs, s.fields.iter().map(|f| &f.ty).collect(), inner)
+                }
+                None => Ok(true),
+            },
+            (Value::Enum(_, vi, xs), Type::Named(n, args)) => {
+                let e = self.enums.get(n.as_str());
+                match (e, e.and_then(|e| e.variants.get(*vi))) {
+                    (Some(e), Some(var)) => {
+                        let inner = Env {
+                            generics: &e.generics,
+                            args,
+                            outer: env,
+                        };
+                        let inner = (!e.generics.is_empty()).then_some(&inner);
+                        any(xs, payload_types(&var.payload), inner)
+                    }
+                    _ => Ok(true),
+                }
+            }
+            _ => Ok(true),
         }
+    }
+}
+
+/// Окружение типа части обобщённого объявления: параметры объявления и аргументы, а сами
+/// аргументы читаются в окружении снаружи — у типа без параметров его нет.
+#[derive(Clone, Copy)]
+struct Env<'a> {
+    generics: &'a [Generic],
+    args: &'a [GenArg],
+    outer: Option<&'a Env<'a>>,
+}
+
+impl<'a> Env<'a> {
+    /// Аргумент параметра `p` — тип или набор требований — и окружение, в котором его читать.
+    fn arg(&self, p: &str) -> Option<(&'a GenArg, Option<&'a Env<'a>>)> {
+        let i = self.generics.iter().position(|g| g_name(g) == p)?;
+        Some((self.args.get(i)?, self.outer))
+    }
+
+    /// Аргумент параметра типа `p` и окружение, в котором его читать.
+    fn lookup(&self, p: &str) -> Option<(&'a Type, Option<&'a Env<'a>>)> {
+        match self.arg(p)? {
+            (GenArg::Type(t), outer) => Some((t, outer)),
+            (GenArg::Reqs(_), _) => None,
+        }
+    }
+}
+
+/// Набор требований в окружении: переменная раскрывается в свой набор, повторы убираются.
+fn env_reqs(r: &[Req], env: Option<&Env>) -> Vec<Req> {
+    fn add(out: &mut Vec<Req>, q: Req) {
+        if !out.iter().any(|x| same_req(x, &q)) {
+            out.push(q);
+        }
+    }
+    let mut out = Vec::new();
+    for q in r {
+        match q {
+            Req::Var(v) => match env.and_then(|e| e.arg(v)) {
+                Some((GenArg::Reqs(set), outer)) => env_reqs(set, outer)
+                    .into_iter()
+                    .for_each(|x| add(&mut out, x)),
+                _ => add(&mut out, q.clone()),
+            },
+            Req::Method { ty, iface, method } => add(
+                &mut out,
+                Req::Method {
+                    ty: env_apply(ty, env),
+                    iface: IfaceRef {
+                        name: iface.name.clone(),
+                        args: env_args(&iface.args, env),
+                    },
+                    method: method.clone(),
+                },
+            ),
+            Req::Name(_) | Req::Crash => add(&mut out, q.clone()),
+        }
+    }
+    out
+}
+
+fn env_args(args: &[GenArg], env: Option<&Env>) -> Vec<GenArg> {
+    args.iter()
+        .map(|a| match a {
+            GenArg::Type(t) => GenArg::Type(env_apply(t, env)),
+            GenArg::Reqs(r) => GenArg::Reqs(env_reqs(r, env)),
+        })
+        .collect()
+}
+
+/// Тип в окружении — уже без параметров; без окружения — тот же тип.
+fn env_apply(t: &Type, env: Option<&Env>) -> Type {
+    match env {
+        None => t.clone(),
+        Some(e) => match t {
+            Type::Param(p) => match e.lookup(p) {
+                Some((t, outer)) => env_apply(t, outer),
+                None => t.clone(),
+            },
+            Type::Named(n, args) => Type::Named(n.clone(), env_args(args, env)),
+            Type::Tuple(ts) => Type::Tuple(ts.iter().map(|t| env_apply(t, env)).collect()),
+            Type::Array(t, n) => Type::Array(Box::new(env_apply(t, env)), *n),
+            Type::Ref {
+                mutable,
+                source,
+                target,
+            } => Type::Ref {
+                mutable: *mutable,
+                source: source.clone(),
+                target: Box::new(env_apply(target, env)),
+            },
+            Type::Scalar(_) | Type::Unit | Type::SelfType => t.clone(),
+        },
+    }
+}
+
+/// Имя параметра обобщения — для сообщений.
+fn g_name(g: &Generic) -> &str {
+    match g {
+        Generic::Type { name, .. } | Generic::Reqs { name, .. } => name,
+    }
+}
+
+/// Параметры обобщения не повторяются — ни в своём списке, ни в `outer`: у метода одна
+/// область с параметрами его интерфейса или реализации.
+fn distinct(generics: &[Generic], outer: &[Generic], what: &dyn fmt::Display) -> Result<(), Stop> {
+    for (i, g) in generics.iter().enumerate() {
+        let n = g_name(g);
+        if generics[..i].iter().any(|h| g_name(h) == n) {
+            return invalid(format!("{}: параметр обобщения {} повторён", what, n));
+        }
+        if outer.iter().any(|h| g_name(h) == n) {
+            return invalid(format!(
+                "{}: параметр обобщения {} уже объявлен в заголовке",
+                what, n
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Методы интерфейса или реализации не повторяются, а их параметры обобщения — свои и
+/// заголовка `outer`.
+fn distinct_methods<'a>(
+    methods: impl Iterator<Item = &'a Func>,
+    outer: &[Generic],
+    what: &dyn fmt::Display,
+) -> Result<(), Stop> {
+    let mut seen = HashSet::new();
+    for f in methods {
+        if !seen.insert(f.name.as_str()) {
+            return invalid(format!("{}: метод {} повторён", what, f.name));
+        }
+        distinct(
+            &f.generics,
+            outer,
+            &format_args!("{}, метод {}", what, f.name),
+        )?;
+    }
+    Ok(())
+}
+
+/// Реализация интерфейса для типа без параметров — для сообщений.
+struct ImplFor<'a>(&'a IfaceRef, &'a Type);
+
+impl fmt::Display for ImplFor<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "реализация {} для {}",
+            ir_text::iface_ref(self.0),
+            ir_text::ty(self.1)
+        )
+    }
+}
+
+/// Собственные методы типа без параметров — для сообщений.
+struct InherentOf<'a>(&'a Type);
+
+impl fmt::Display for InherentOf<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "собственные методы {}", ir_text::ty(self.0))
+    }
+}
+
+/// Объявление реализации — для сообщений: `реализация I для T` или `собственные методы T`.
+struct ImplWhat<'a>(&'a ImplDecl);
+
+impl fmt::Display for ImplWhat<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match &self.0.iface {
+            Some(i) => write!(
+                f,
+                "реализация {} для {}",
+                ir_text::iface_ref(i),
+                ir_text::ty(&self.0.for_type)
+            ),
+            None => write!(f, "собственные методы {}", ir_text::ty(&self.0.for_type)),
+        }
+    }
+}
+
+/// Может ли заголовок реализации подойти к типу: параметр подходит к любому, иначе вид и имя
+/// совпадают. Проверка без копий — до поиска в запомненном.
+fn same_head(pat: &Type, t: &Type) -> bool {
+    match (pat, t) {
+        (Type::Param(_), _) => true,
+        (Type::Named(a, _), Type::Named(b, _)) => a == b,
+        (Type::Scalar(a), Type::Scalar(b)) => a == b,
+        (Type::Tuple(a), Type::Tuple(b)) => a.len() == b.len(),
+        (Type::Array(..), Type::Array(..))
+        | (Type::Unit, Type::Unit)
+        | (Type::Ref { .. }, Type::Ref { .. }) => true,
+        _ => false,
     }
 }
 
@@ -783,11 +1990,110 @@ struct Var {
     forgotten: bool,
 }
 
-struct Frame {
-    /// Что исполняется — для сообщений.
-    what: String,
-    /// Имя функции или теста — для перечня уничтоженного при отмене.
-    name: String,
+/// Что исполняет кадр: тест, функция, вызванная снаружи интерпретатора, или функция или метод,
+/// вызванные из IR. У вызова из IR хранятся инструкция и подстановка кадра вызывающего: текст
+/// после подстановки строится, только когда нужен — для сообщения или перечня при отмене.
+enum What<'m> {
+    Test(&'m str),
+    Entry(&'m str),
+    Call(&'m Callee, Rc<Subst>),
+}
+
+/// Вызываемое после подстановки; без подстановки — то же, без копии.
+fn substituted<'c>(c: &'c Callee, sub: &Subst) -> Cow<'c, Callee> {
+    if sub.is_empty() {
+        return Cow::Borrowed(c);
+    }
+    Cow::Owned(match c {
+        Callee::Func { name, args } => Callee::Func {
+            name: name.clone(),
+            args: sub.args(args),
+        },
+        Callee::Inherent { ty, method, args } => Callee::Inherent {
+            ty: sub.apply(ty),
+            method: method.clone(),
+            args: sub.args(args),
+        },
+        Callee::Iface {
+            ty,
+            iface,
+            method,
+            args,
+        } => Callee::Iface {
+            ty: sub.apply(ty),
+            iface: sub.iface(iface),
+            method: method.clone(),
+            args: sub.args(args),
+        },
+    })
+}
+
+impl What<'_> {
+    /// Имя в перечне уничтоженного при отмене: имя теста или функции, у метода — тип и
+    /// метод, `(Pair[i64]).first` или `(Point as Shape).area`.
+    fn name(&self) -> String {
+        let (c, sub) = match self {
+            What::Test(n) | What::Entry(n) => return n.to_string(),
+            What::Call(c, sub) => (c, sub),
+        };
+        match &*substituted(c, sub) {
+            Callee::Func { name, .. } => name.clone(),
+            Callee::Inherent { ty, method, .. } => format!("({}).{}", ir_text::ty(ty), method),
+            Callee::Iface {
+                ty, iface, method, ..
+            } => format!(
+                "({} as {}).{}",
+                ir_text::ty(ty),
+                ir_text::iface_ref(iface),
+                method
+            ),
+        }
+    }
+}
+
+impl fmt::Display for What<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            What::Test(n) => write!(f, "тест «{}»", n),
+            What::Entry(n) => write!(f, "функция {}", n),
+            What::Call(c, sub) => match &*substituted(c, sub) {
+                Callee::Func { name, args } => {
+                    write!(f, "функция {}{}", name, ir_text::gen_args(args))
+                }
+                c => write!(f, "метод {}", ir_text::callee_text(c)),
+            },
+        }
+    }
+}
+
+/// Вызываемое, как оно записано в инструкции: функция — по имени, метод — как в текстовой
+/// форме.
+fn callee_name(c: &Callee) -> String {
+    match c {
+        Callee::Func { name, args } => format!("{}{}", name, ir_text::gen_args(args)),
+        _ => ir_text::callee_text(c),
+    }
+}
+
+/// `make` — для сообщений: тип с аргументами и вариант.
+struct MakeText<'a>(&'a str, &'a [GenArg], Option<&'a str>);
+
+impl fmt::Display for MakeText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "make {}{}", self.0, ir_text::gen_args(self.1))?;
+        match self.2 {
+            Some(v) => write!(f, ".{}", v),
+            None => Ok(()),
+        }
+    }
+}
+
+struct Frame<'m> {
+    /// Что исполняется — для сообщений и перечня уничтоженного при отмене.
+    what: What<'m>,
+    /// Шаг 4: подстановка параметров обобщения; типы кадра — параметров, переменных,
+    /// результата — уже с ней.
+    subst: Rc<Subst>,
     result: Type,
     vars: HashMap<String, Var>,
     /// Номер следующего объявления.
@@ -856,12 +2162,10 @@ enum Key {
 }
 
 /// Имена и типы всех переменных тела: из `local` и определений, по порядку записи.
-fn collect_locals(b: &Block, out: &mut Vec<(String, Type)>) {
+fn collect_locals<'b>(b: &'b Block, out: &mut Vec<(&'b str, &'b Type)>) {
     for s in &b.stmts {
         match s {
-            Stmt::Local { name, ty } | Stmt::Define { name, ty, .. } => {
-                out.push((name.clone(), ty.clone()))
-            }
+            Stmt::Local { name, ty } | Stmt::Define { name, ty, .. } => out.push((name, ty)),
             Stmt::If {
                 then, otherwise, ..
             } => {
@@ -1018,37 +2322,127 @@ fn end_loan(frame: &mut Frame, id: usize, log: &mut Vec<String>) {
         }
     }
     frame.loans[id].live = false;
-    log.push(format!("{}: end {}", frame.name, frame.loans[id].name));
+    log.push(format!(
+        "{}: end {}",
+        frame.what.name(),
+        frame.loans[id].name
+    ));
+}
+
+/// Что вызывается: функция или метод, подстановка в её кадре и что это — для сообщений.
+struct Target<'m> {
+    f: &'m Func,
+    subst: Rc<Subst>,
+    what: What<'m>,
 }
 
 struct Machine<'p, 'm> {
     prog: &'p Program<'m>,
-    steps: u64,
+    /// Сколько шагов осталось.
+    steps: Cell<u64>,
     depth: usize,
     max_depth: usize,
     /// Сколько исполнено `await`.
     awaits: u64,
     /// На каком `await` отменить задачу — тестовый крючок опыта шага 3.
     cancel_at: Option<u64>,
+    /// Пустая подстановка — общая для кадров без обобщений.
+    empty: Rc<Subst>,
 }
 
 impl<'p, 'm> Machine<'p, 'm> {
     fn new(prog: &'p Program<'m>, limits: Limits) -> Self {
         Machine {
             prog,
-            steps: limits.steps,
+            steps: Cell::new(limits.steps),
             depth: 0,
             max_depth: limits.depth,
             awaits: 0,
             cancel_at: None,
+            empty: Rc::new(Subst::default()),
         }
     }
 
-    fn tick(&mut self) -> Result<(), Stop> {
-        if self.steps == 0 {
+    fn tick(&self) -> Result<(), Stop> {
+        let left = self.steps.get();
+        if left == 0 {
             return Err(Stop::OutOfSteps);
         }
-        self.steps -= 1;
+        self.steps.set(left - 1);
+        Ok(())
+    }
+
+    /// Тип после подстановки кадра. Каждый узел типа, построенного подстановкой, — шаг
+    /// бюджета: иначе тип, растущий с глубиной полиморфной рекурсии, обходил бы бюджет —
+    /// `f[T]`, вызывающая `f[(T, T)]`, удваивает его на каждом уровне.
+    #[inline]
+    fn subst_ty<'t>(&self, sub: &Subst, t: &'t Type) -> Result<Cow<'t, Type>, Stop> {
+        if sub.is_empty() {
+            return Ok(Cow::Borrowed(t));
+        }
+        self.subst_built(sub, t)
+    }
+
+    /// Подстановка в кадре с обобщениями — не встраивается: без обобщений до неё не доходит.
+    #[inline(never)]
+    fn subst_built<'t>(&self, sub: &Subst, t: &'t Type) -> Result<Cow<'t, Type>, Stop> {
+        if !has_params(t) {
+            return Ok(Cow::Borrowed(t));
+        }
+        self.within(|left| sub.apply_in(t, left)).map(Cow::Owned)
+    }
+
+    /// Строит подстановкой то, чьи узлы списываются с бюджета по ходу: если шагов не хватит,
+    /// строить дальше не нужно, и память не растёт сверх бюджета.
+    fn within<T>(&self, build: impl FnOnce(&mut u64) -> Option<T>) -> Result<T, Stop> {
+        let mut left = self.steps.get();
+        match build(&mut left) {
+            Some(built) => {
+                self.steps.set(left);
+                Ok(built)
+            }
+            None => {
+                self.steps.set(0);
+                Err(Stop::OutOfSteps)
+            }
+        }
+    }
+
+    /// Аргументы обобщения после подстановки кадра; построенное подстановкой — тоже шаги.
+    #[inline]
+    fn subst_args<'a>(&self, sub: &Subst, args: &'a [GenArg]) -> Result<Cow<'a, [GenArg]>, Stop> {
+        if sub.is_empty() || args.is_empty() {
+            return Ok(Cow::Borrowed(args));
+        }
+        self.args_built(sub, args)
+    }
+
+    #[inline(never)]
+    fn args_built<'a>(&self, sub: &Subst, args: &'a [GenArg]) -> Result<Cow<'a, [GenArg]>, Stop> {
+        if !args_have_params(args) {
+            return Ok(Cow::Borrowed(args));
+        }
+        self.within(|left| sub.args_in(args, left)).map(Cow::Owned)
+    }
+
+    fn subst_iface<'a>(&self, sub: &Subst, i: &'a IfaceRef) -> Result<Cow<'a, IfaceRef>, Stop> {
+        Ok(match self.subst_args(sub, &i.args)? {
+            Cow::Borrowed(_) => Cow::Borrowed(i),
+            Cow::Owned(args) => Cow::Owned(IfaceRef {
+                name: i.name.clone(),
+                args,
+            }),
+        })
+    }
+
+    /// Аргументы-типы вызова или `make` записаны правильно, даже те, которых вызываемое не
+    /// использует.
+    fn check_gen_args(&self, args: &[GenArg]) -> Result<(), Stop> {
+        for a in args {
+            if let GenArg::Type(t) = a {
+                self.prog.check_type(t)?;
+            }
+        }
         Ok(())
     }
 
@@ -1059,39 +2453,159 @@ impl<'p, 'm> Machine<'p, 'm> {
         }
     }
 
-    /// Имя функции, которую вызывают. Вызовы шага 4 — с аргументами обобщения и методы у типа —
-    /// сюда не доходят: их отвергает `Program::new`.
-    fn callee<'c>(&self, callee: &'c Callee) -> Result<&'c str, Stop> {
-        match callee.plain() {
-            Some(name) => Ok(name),
-            None => invalid(format!(
-                "вызов {} — {}",
-                ir_text::callee_text(callee),
-                STEP4
-            )),
+    /// Что вызывается: функция по имени с аргументами обобщения, собственный метод типа или
+    /// метод интерфейса у типа (шаг 4). Типы и аргументы вызова — после подстановки кадра
+    /// вызывающего. Метод интерфейса берётся из реализации, найденной по типу, а если в ней его
+    /// нет — тело по умолчанию из интерфейса. Ограничения вызываемого проверяются; в них `Self`
+    /// — тип, у которого вызван метод.
+    fn target(&self, frame: &Frame, callee: &'m Callee) -> Result<Target<'m>, Stop> {
+        let sub = &frame.subst;
+        let what = What::Call(callee, sub.clone());
+        match callee {
+            Callee::Func { name, args } => {
+                let f = self.func(name)?;
+                if args.is_empty() && f.generics.is_empty() {
+                    // вызов шага 2: подставлять нечего
+                    return Ok(Target {
+                        f,
+                        subst: self.empty.clone(),
+                        what,
+                    });
+                }
+                let args = self.subst_args(sub, args)?;
+                self.check_gen_args(&args)?;
+                let s = bind_cow(&f.generics, args, &format_args!("вызов {}", name))?;
+                self.prog.check_bounds(&f.generics, &s, &what)?;
+                Ok(Target {
+                    f,
+                    subst: Rc::new(s),
+                    what,
+                })
+            }
+            Callee::Inherent { ty, method, args } => {
+                let t = self.subst_ty(sub, ty)?;
+                self.prog.check_type(&t)?;
+                let (f, mut s) = self.prog.find_inherent(&t, method)?;
+                let args = self.subst_args(sub, args)?;
+                self.check_gen_args(&args)?;
+                // ограничения метода могут называть параметры реализации и Self
+                s.extend(bind_cow(&f.generics, args, &what)?);
+                s.self_ty = Some(t.into_owned());
+                self.prog.check_bounds(&f.generics, &s, &what)?;
+                Ok(Target {
+                    f,
+                    subst: Rc::new(s),
+                    what,
+                })
+            }
+            Callee::Iface {
+                ty,
+                iface,
+                method,
+                args,
+            } => {
+                let t = self.subst_ty(sub, ty)?;
+                self.prog.check_type(&t)?;
+                let i = self.subst_iface(sub, iface)?;
+                self.check_gen_args(&i.args)?;
+                let args = self.subst_args(sub, args)?;
+                self.check_gen_args(&args)?;
+                let (f, s) = self.iface_method(t.into_owned(), &i, method, args, &what)?;
+                Ok(Target {
+                    f,
+                    subst: Rc::new(s),
+                    what,
+                })
+            }
         }
+    }
+
+    /// Метод `m` интерфейса `i` у типа `t` с аргументами обобщения метода `args` — всё без
+    /// параметров — и подстановка его кадра.
+    fn iface_method(
+        &self,
+        t: Type,
+        i: &IfaceRef,
+        method: &str,
+        args: Cow<[GenArg]>,
+        what: &What,
+    ) -> Result<(&'m Func, Subst), Stop> {
+        let decl = match self.prog.interfaces.get(i.name.as_str()) {
+            Some(d) => *d,
+            None => return invalid(format!("{}: нет интерфейса {}", what, i.name)),
+        };
+        let mut params = bind(&decl.generics, &i.args, what)?;
+        // ограничения параметров интерфейса могут называть Self
+        params.self_ty = Some(t.clone());
+        self.prog.check_bounds(&decl.generics, &params, what)?;
+        let declared = match decl.methods.iter().find(|m| m.func.name == method) {
+            Some(m) => m,
+            None => {
+                return invalid(format!(
+                    "{}: у интерфейса {} нет метода {}",
+                    what, i.name, method
+                ))
+            }
+        };
+        let found = match self.prog.find_impl(i, &t)? {
+            Lookup::Found(found) => found,
+            Lookup::Missing => {
+                return invalid(format!(
+                    "{}: нет реализации {} для {}",
+                    what,
+                    ir_text::iface_ref(i),
+                    ir_text::ty(&t)
+                ))
+            }
+            Lookup::Unmet(why) => {
+                return invalid(format!(
+                    "{}: нет реализации {} для {}: {}",
+                    what,
+                    ir_text::iface_ref(i),
+                    ir_text::ty(&t),
+                    why
+                ))
+            }
+        };
+        let (f, mut s) = match found.decl.methods.iter().find(|f| f.name == method) {
+            Some(f) => (f, found.subst),
+            None if declared.default => (&declared.func, params),
+            None => {
+                return invalid(format!(
+                    "{}: в реализации нет метода {}, а у интерфейса нет тела по умолчанию",
+                    what, method
+                ))
+            }
+        };
+        // ограничения метода могут называть параметры реализации или интерфейса и Self
+        s.extend(bind_cow(&f.generics, args, what)?);
+        s.self_ty = Some(t);
+        self.prog.check_bounds(&f.generics, &s, what)?;
+        Ok((f, s))
     }
 
     /// Переменные функции заводятся при входе, пустыми: у переменной одно место и один тип
     /// на всю функцию, на каком бы пути её ни объявили.
     fn with_locals(
         &self,
-        what: &str,
+        what: &What,
         body: &Block,
         mut vars: HashMap<String, Var>,
+        subst: &Subst,
     ) -> Result<HashMap<String, Var>, Stop> {
         let mut locals = Vec::new();
         collect_locals(body, &mut locals);
         for (name, ty) in locals {
+            let ty = self.subst_ty(subst, ty)?.into_owned();
             self.prog.check_var_type(&ty)?;
-            match vars.get(&name) {
+            match vars.get(name) {
                 Some(var) if var.mode.is_some() => {
                     return invalid(format!(
                         "{}: {} — параметр, объявить его заново нельзя",
                         what, name
                     ))
                 }
-                Some(var) if var.ty != ty => {
+                Some(var) if !same_type(&var.ty, &ty) => {
                     return invalid(format!(
                         "{}: {} объявлена с типом {}, а здесь {}",
                         what,
@@ -1109,19 +2623,19 @@ impl<'p, 'm> Machine<'p, 'm> {
                         seq: 0,
                         forgotten: false,
                     };
-                    vars.insert(name, var);
+                    vars.insert(name.to_string(), var);
                 }
             }
         }
         Ok(vars)
     }
 
-    fn run_test(&mut self, t: &Test) -> Result<(), Stop> {
-        let what = format!("тест «{}»", t.name);
-        let vars = self.with_locals(&what, &t.body, HashMap::new())?;
+    fn run_test(&mut self, t: &'m Test) -> Result<(), Stop> {
+        let what = What::Test(&t.name);
+        let vars = self.with_locals(&what, &t.body, HashMap::new(), &Subst::default())?;
         let mut frame = Frame {
             what,
-            name: t.name.clone(),
+            subst: self.empty.clone(),
             result: Type::Unit,
             vars,
             next_seq: 1,
@@ -1133,6 +2647,12 @@ impl<'p, 'm> Machine<'p, 'm> {
 
     fn call_with_values(&mut self, name: &str, args: Vec<Value>) -> Result<Value, Stop> {
         let f = self.func(name)?;
+        if !f.generics.is_empty() {
+            return invalid(format!(
+                "функция {} с параметрами обобщения: её вызывают из IR с аргументами обобщения",
+                f.name
+            ));
+        }
         if args.len() != f.params.len() {
             return invalid(format!(
                 "функция {} берёт аргументов: {}; дано: {}",
@@ -1171,21 +2691,27 @@ impl<'p, 'm> Machine<'p, 'm> {
                 return invalid(format!("параметр {} повторён", p.name));
             }
         }
-        let mut frame = self.enter(f, vars)?;
+        let target = Target {
+            f,
+            subst: self.empty.clone(),
+            what: What::Entry(&f.name),
+        };
+        let mut frame = self.enter(target, vars)?;
         self.run(f, &mut frame)
     }
 
     /// Кадр вызова с готовыми параметрами: они объявлены по порядку, переменные тела заведены
     /// пустыми.
-    fn enter(&self, f: &'m Func, mut vars: HashMap<String, Var>) -> Result<Frame, Stop> {
+    fn enter(&self, target: Target<'m>, mut vars: HashMap<String, Var>) -> Result<Frame<'m>, Stop> {
+        let Target { f, subst, what } = target;
         if self.depth >= self.max_depth {
             return crash(format!(
                 "переполнение стека: глубина вызовов больше {}",
                 self.max_depth
             ));
         }
-        self.prog.check_result(f)?;
-        let what = format!("функция {}", f.name);
+        let result = self.subst_ty(&subst, &f.result)?.into_owned();
+        self.prog.check_result(f, &result)?;
         let mut next_seq = 1;
         for p in &f.params {
             if let Some(var) = vars.get_mut(&p.name) {
@@ -1193,11 +2719,11 @@ impl<'p, 'm> Machine<'p, 'm> {
                 next_seq += 1;
             }
         }
-        let vars = self.with_locals(&what, &f.body, vars)?;
+        let vars = self.with_locals(&what, &f.body, vars, &subst)?;
         Ok(Frame {
             what,
-            name: f.name.clone(),
-            result: f.result.clone(),
+            subst,
+            result,
             vars,
             next_seq,
             loans: Vec::new(),
@@ -1213,7 +2739,7 @@ impl<'p, 'm> Machine<'p, 'm> {
         match flow {
             Ok(flow) => self.finish(frame, flow),
             Err(Stop::Cancelled(mut log)) => {
-                self.destroy(frame, &mut log);
+                self.destroy(frame, &mut log)?;
                 Err(Stop::Cancelled(log))
             }
             Err(stop) => Err(stop),
@@ -1244,7 +2770,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                 continue;
             }
             if let Some(v) = &var.slot {
-                if self.prog.owns(v, &var.ty) {
+                if self.prog.owns(v, &var.ty)? {
                     return invalid(format!(
                         "{}: значение в {} не отдано и не уничтожено",
                         frame.what, name
@@ -1318,7 +2844,7 @@ impl<'p, 'm> Machine<'p, 'm> {
     /// Значение, которым функция владеет, уничтожается, а прежде кончаются живые заёмы на нём.
     /// Параметры чтения и `mut` функции не принадлежат. Заёмы, которые остались живы,
     /// кончаются последними, от поздних к ранним.
-    fn destroy(&self, frame: &mut Frame, log: &mut Vec<String>) {
+    fn destroy(&self, frame: &mut Frame, log: &mut Vec<String>) -> Result<(), Stop> {
         let mut order: Vec<(u64, String)> = frame
             .vars
             .iter()
@@ -1335,18 +2861,17 @@ impl<'p, 'm> Machine<'p, 'm> {
                 }
                 continue;
             }
-            let owned = matches!(var.mode, None | Some(Mode::Take))
-                && var
-                    .slot
-                    .as_ref()
-                    .is_some_and(|v| self.prog.owns(v, &var.ty));
+            let owned = match (&var.mode, &var.slot) {
+                (None | Some(Mode::Take), Some(v)) => self.prog.owns(v, &var.ty)?,
+                _ => false,
+            };
             if owned {
                 for id in (0..frame.loans.len()).rev() {
                     if frame.loans[id].base == name {
                         end_loan(frame, id, log);
                     }
                 }
-                log.push(format!("{}: drop {}", frame.name, name));
+                log.push(format!("{}: drop {}", frame.what.name(), name));
                 if let Some(var) = frame.vars.get_mut(&name) {
                     var.slot = None;
                 }
@@ -1355,9 +2880,10 @@ impl<'p, 'm> Machine<'p, 'm> {
         for id in (0..frame.loans.len()).rev() {
             end_loan(frame, id, log);
         }
+        Ok(())
     }
 
-    fn block(&mut self, frame: &mut Frame, b: &Block) -> Result<Flow, Stop> {
+    fn block(&mut self, frame: &mut Frame, b: &'m Block) -> Result<Flow, Stop> {
         for s in &b.stmts {
             let flow = self.stmt(frame, s)?;
             if !matches!(flow, Flow::Next) {
@@ -1367,18 +2893,11 @@ impl<'p, 'm> Machine<'p, 'm> {
         Ok(Flow::Next)
     }
 
-    fn stmt(&mut self, frame: &mut Frame, s: &Stmt) -> Result<Flow, Stop> {
+    fn stmt(&mut self, frame: &mut Frame, s: &'m Stmt) -> Result<Flow, Stop> {
         self.tick()?;
         match s {
-            Stmt::Local { name, ty } => self.declare(frame, name, ty)?,
-            Stmt::Define { name, ty, value } => {
-                self.prog.check_var_type(ty)?;
-                let v = self.rhs(frame, value, ty, name)?;
-                self.declare(frame, name, ty)?;
-                if let Some(var) = frame.vars.get_mut(name) {
-                    var.slot = Some(v);
-                }
-            }
+            Stmt::Local { name, ty } => self.define(frame, name, ty, None)?,
+            Stmt::Define { name, ty, value } => self.define(frame, name, ty, Some(value))?,
             Stmt::Assign { place, value } => {
                 // номера элементов читаются до правой части, границы проверяются при записи
                 let loc = self.resolve(frame, place, true)?;
@@ -1415,7 +2934,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                 // номера элементов обоих мест читаются слева направо, границы проверяются до обмена
                 let la = self.resolve(frame, a, true)?;
                 let lb = self.resolve(frame, b, true)?;
-                if la.ty != lb.ty {
+                if !same_type(&la.ty, &lb.ty) {
                     return invalid(format!(
                         "swap {}, {}: типы {} и {} разные",
                         ir_text::place(a),
@@ -1437,15 +2956,9 @@ impl<'p, 'm> Machine<'p, 'm> {
                 args,
                 awaited,
             } => {
-                let name = self.callee(callee)?;
-                let f = self.func(name)?;
-                if f.result != Type::Unit && !self.prog.is_never(&f.result) {
-                    return invalid(format!(
-                        "результат вызова {} не используется; инструкция call — для функций с результатом ()",
-                        name
-                    ));
-                }
-                self.call(frame, name, args, *awaited, "")?;
+                let target = self.target(frame, callee)?;
+                self.unit_result(&target, callee)?;
+                self.call(frame, target, args, *awaited, "")?;
             }
             Stmt::If {
                 cond,
@@ -1523,6 +3036,46 @@ impl<'p, 'm> Machine<'p, 'm> {
         Ok(Flow::Next)
     }
 
+    /// `local` — объявление без значения — и определение. Тип — после подстановки кадра.
+    /// Отдельно от `stmt`: та лежит на пути рекурсии по вложенности блоков, и в отладочной
+    /// сборке, где ничего не встраивается, её кадр стека не должен расти; в выпускной
+    /// встраивание быстрее, а кадр `stmt` от него почти не растёт.
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn define(
+        &mut self,
+        frame: &mut Frame,
+        name: &str,
+        ty: &Type,
+        value: Option<&'m Rhs>,
+    ) -> Result<(), Stop> {
+        let ty = self.subst_ty(&frame.subst, ty)?;
+        let value = match value {
+            Some(value) => value,
+            None => return self.declare(frame, name, &ty),
+        };
+        self.prog.check_var_type(&ty)?;
+        let v = self.rhs(frame, value, &ty, name)?;
+        self.declare(frame, name, &ty)?;
+        if let Some(var) = frame.vars.get_mut(name) {
+            var.slot = Some(v);
+        }
+        Ok(())
+    }
+
+    /// Инструкция `call` — для вызываемого с результатом `()` или `Never`. Отдельно от `stmt`:
+    /// та лежит на пути рекурсии интерпретатора, и её кадр стека не должен расти.
+    #[inline(never)]
+    fn unit_result(&self, target: &Target, callee: &Callee) -> Result<(), Stop> {
+        let result = self.subst_ty(&target.subst, &target.f.result)?;
+        if *result != Type::Unit && !self.prog.is_never(&result) {
+            return invalid(format!(
+                "результат вызова {} не используется; инструкция call — для функций с результатом ()",
+                callee_name(callee)
+            ));
+        }
+        Ok(())
+    }
+
     /// `local` и определение: переменная объявлена один раз с одним типом; повтор — только
     /// когда в ней нет значения, которое надо отдать или уничтожить, и в неё не ведёт живой
     /// заём. Номер объявления растёт.
@@ -1534,7 +3087,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                 if var.mode.is_some() {
                     return invalid(format!("{} — параметр, объявить его заново нельзя", name));
                 }
-                if var.ty != *ty {
+                if !same_type(&var.ty, ty) {
                     return invalid(format!(
                         "{} объявлена с типом {}, а здесь {}",
                         name,
@@ -1543,7 +3096,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                     ));
                 }
                 if let Some(v) = &var.slot {
-                    if self.prog.owns(v, &var.ty) {
+                    if self.prog.owns(v, &var.ty)? {
                         return invalid(format!("в {} ещё есть значение: сначала drop", name));
                     }
                 }
@@ -1619,13 +3172,21 @@ impl<'p, 'm> Machine<'p, 'm> {
         let mut i = 0;
         while i < p.path.len() {
             let (step, next) = match (&p.path[i], &loc.ty) {
-                (Seg::Field(f), Type::Named(n, _)) => {
+                (Seg::Field(f), Type::Named(n, args)) => {
                     if let Some(s) = self.prog.structs.get(n.as_str()) {
+                        let sub = match Program::type_subst(&s.generics, args) {
+                            Some(sub) => sub,
+                            None => return bad_path(),
+                        };
                         match s.fields.iter().position(|x| x.name == *f) {
-                            Some(k) => (Step::Field(k), s.fields[k].ty.clone()),
+                            Some(k) => (Step::Field(k), sub.ty(&s.fields[k].ty).into_owned()),
                             None => return bad_path(),
                         }
                     } else if let Some(e) = self.prog.enums.get(n.as_str()) {
+                        let sub = match Program::type_subst(&e.generics, args) {
+                            Some(sub) => sub,
+                            None => return bad_path(),
+                        };
                         let vi = match e.variants.iter().position(|v| v.name == *f) {
                             Some(vi) => vi,
                             None => return bad_path(),
@@ -1633,11 +3194,13 @@ impl<'p, 'm> Machine<'p, 'm> {
                         i += 1;
                         match (&e.variants[vi].payload, p.path.get(i)) {
                             (Payload::One(t), Some(Seg::Pos(0))) => {
-                                (Step::Variant(vi, 0), t.clone())
+                                (Step::Variant(vi, 0), sub.ty(t).into_owned())
                             }
                             (Payload::Fields(fs), Some(Seg::Field(name))) => {
                                 match fs.iter().position(|x| x.name == *name) {
-                                    Some(k) => (Step::Variant(vi, k), fs[k].ty.clone()),
+                                    Some(k) => {
+                                        (Step::Variant(vi, k), sub.ty(&fs[k].ty).into_owned())
+                                    }
                                     None => return bad_path(),
                                 }
                             }
@@ -1753,7 +3316,7 @@ impl<'p, 'm> Machine<'p, 'm> {
 
     fn copy_of(&self, frame: &mut Frame, p: &Place) -> Result<Value, Stop> {
         let loc = self.resolve(frame, p, true)?;
-        if !self.prog.is_copy(&loc.ty) {
+        if !self.prog.is_copy(&loc.ty)? {
             return invalid(format!(
                 "copy {}: тип {} не простой",
                 ir_text::place(p),
@@ -1894,7 +3457,7 @@ impl<'p, 'm> Machine<'p, 'm> {
         };
         let slot = walk(&mut var.slot, &loc.steps, p)?;
         if let Some(old) = slot {
-            if self.prog.owns(old, &loc.ty) {
+            if self.prog.owns(old, &loc.ty)? {
                 return invalid(format!(
                     "в {} ещё есть значение: сначала drop",
                     ir_text::place(p)
@@ -2051,7 +3614,7 @@ impl<'p, 'm> Machine<'p, 'm> {
     fn rhs(
         &mut self,
         frame: &mut Frame,
-        r: &Rhs,
+        r: &'m Rhs,
         expected: &Type,
         into: &str,
     ) -> Result<Value, Stop> {
@@ -2080,12 +3643,15 @@ impl<'p, 'm> Machine<'p, 'm> {
                 args,
                 awaited,
             } => {
-                let name = self.callee(callee)?;
-                self.call(frame, name, args, *awaited, into)?
+                let target = self.target(frame, callee)?;
+                self.call(frame, target, args, *awaited, into)?
             }
             Rhs::Make {
-                ty, variant, args, ..
-            } => self.make(frame, ty, variant.as_deref(), args.as_deref())?,
+                ty,
+                targs,
+                variant,
+                args,
+            } => self.make(frame, ty, targs, variant.as_deref(), args.as_deref())?,
             Rhs::Tuple(items) => match expected {
                 Type::Tuple(ts) if ts.len() == items.len() => {
                     let mut xs = Vec::new();
@@ -2132,8 +3698,9 @@ impl<'p, 'm> Machine<'p, 'm> {
         &mut self,
         frame: &mut Frame,
         fields: &[Field],
+        sub: &Subst,
         args: &[Arg],
-        what: &str,
+        what: &dyn fmt::Display,
     ) -> Result<Vec<Slot>, Stop> {
         let mut slots: Vec<Slot> = vec![None; fields.len()];
         for a in args {
@@ -2145,7 +3712,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                 Some(k) if slots[k].is_none() => k,
                 _ => return invalid(format!("{}: поля указаны не так, как объявлены", what)),
             };
-            slots[k] = Some(self.operand(frame, &a.value, &fields[k].ty)?);
+            slots[k] = Some(self.operand(frame, &a.value, &sub.ty(&fields[k].ty))?);
         }
         if slots.iter().any(Option::is_none) {
             return invalid(format!("{}: указаны не все поля", what));
@@ -2153,28 +3720,47 @@ impl<'p, 'm> Machine<'p, 'm> {
         Ok(slots)
     }
 
+    /// Подстановка параметров типа для `make`: аргументы подходят к параметрам и записаны
+    /// правильно, ограничения параметров выполнены.
+    fn type_args(
+        &self,
+        generics: &[Generic],
+        targs: &[GenArg],
+        what: &dyn fmt::Display,
+    ) -> Result<Subst, Stop> {
+        if generics.is_empty() && targs.is_empty() {
+            return Ok(Subst::default());
+        }
+        let sub = bind(generics, targs, what)?;
+        self.check_gen_args(targs)?;
+        self.prog.check_bounds(generics, &sub, what)?;
+        Ok(sub)
+    }
+
+    /// Запись или вариант. Шаг 4: аргументы обобщения типа — после подстановки кадра; типы
+    /// полей и значений варианта — с ними.
     fn make(
         &mut self,
         frame: &mut Frame,
         ty: &str,
+        targs: &[GenArg],
         variant: Option<&str>,
         args: Option<&[Arg]>,
     ) -> Result<Value, Stop> {
-        let what = match variant {
-            Some(v) => format!("make {}.{}", ty, v),
-            None => format!("make {}", ty),
-        };
+        let targs = self.subst_args(&frame.subst, targs)?;
+        let what = MakeText(ty, &targs, variant);
         let vname = match variant {
             None => {
                 let s: &'m StructDecl = match self.prog.structs.get(ty) {
                     Some(s) => s,
                     None => return invalid(format!("{}: нет такой записи", what)),
                 };
+                let sub = self.type_args(&s.generics, &targs, &what)?;
                 let args = match args {
                     Some(args) => args,
                     None => return invalid(format!("{}: поля записи — в скобках", what)),
                 };
-                let fields = self.named_fields(frame, &s.fields, args, &what)?;
+                let fields = self.named_fields(frame, &s.fields, &sub, args, &what)?;
                 return Ok(Value::Struct(ty.to_string(), fields));
             }
             Some(v) => v,
@@ -2183,6 +3769,7 @@ impl<'p, 'm> Machine<'p, 'm> {
             Some(e) => e,
             None => return invalid(format!("{}: нет такого перечисления", what)),
         };
+        let sub = self.type_args(&e.generics, &targs, &what)?;
         let vi = match e.variants.iter().position(|v| v.name == vname) {
             Some(vi) => vi,
             None => return invalid(format!("{}: нет такого варианта", what)),
@@ -2190,9 +3777,9 @@ impl<'p, 'm> Machine<'p, 'm> {
         let payload = match (&e.variants[vi].payload, args) {
             (Payload::None, None) => Vec::new(),
             (Payload::One(t), Some([a])) if a.name.is_none() => {
-                vec![Some(self.operand(frame, &a.value, t)?)]
+                vec![Some(self.operand(frame, &a.value, &sub.ty(t))?)]
             }
-            (Payload::Fields(fs), Some(args)) => self.named_fields(frame, fs, args, &what)?,
+            (Payload::Fields(fs), Some(args)) => self.named_fields(frame, fs, &sub, args, &what)?,
             _ => {
                 return invalid(format!(
                     "{}: значения не подходят к объявлению варианта",
@@ -2231,7 +3818,7 @@ impl<'p, 'm> Machine<'p, 'm> {
             }
         };
         let loc = self.resolve(frame, p, true)?;
-        if loc.ty != **target {
+        if !same_type(&loc.ty, target) {
             return invalid(format!(
                 "{} {}: место типа {}, а ссылка на {}",
                 word,
@@ -2329,16 +3916,16 @@ impl<'p, 'm> Machine<'p, 'm> {
     fn call(
         &mut self,
         frame: &mut Frame,
-        name: &str,
+        target: Target<'m>,
         args: &[Operand],
         awaited: bool,
         into: &str,
     ) -> Result<Value, Stop> {
-        let f = self.func(name)?;
+        let f = target.f;
         if args.len() != f.params.len() {
             return invalid(format!(
-                "функция {} берёт аргументов: {}; дано: {}",
-                f.name,
+                "{} берёт аргументов: {}; дано: {}",
+                target.what,
                 f.params.len(),
                 args.len()
             ));
@@ -2348,7 +3935,8 @@ impl<'p, 'm> Machine<'p, 'm> {
         // переносится результат-ссылка
         let mut borrowed: Vec<(&'m str, &Place, Loc)> = Vec::new();
         for (p, a) in f.params.iter().zip(args) {
-            self.prog.check_type(&p.ty)?;
+            let pty = self.subst_ty(&target.subst, &p.ty)?.into_owned();
+            self.prog.check_type(&pty)?;
             let v = match (p.mode, a) {
                 (Mode::Read, Operand::Borrow(place)) => {
                     let (v, loc) = self.lend_read(frame, place)?;
@@ -2356,7 +3944,7 @@ impl<'p, 'm> Machine<'p, 'm> {
                     v
                 }
                 (Mode::Read, Operand::Copy(_) | Operand::Const(_)) => {
-                    self.operand(frame, a, &p.ty)?
+                    self.operand(frame, a, &pty)?
                 }
                 (Mode::Mut, Operand::BorrowMut(place)) => {
                     let (v, loc) = self.take_from(frame, place, true)?;
@@ -2364,39 +3952,40 @@ impl<'p, 'm> Machine<'p, 'm> {
                     v
                 }
                 (Mode::Take, Operand::Move(_) | Operand::Copy(_) | Operand::Const(_)) => {
-                    self.operand(frame, a, &p.ty)?
+                    self.operand(frame, a, &pty)?
                 }
                 _ => {
                     return invalid(format!(
                         "вызов {}: аргумент не подходит к режиму параметра {}",
-                        f.name, p.name
+                        target.what.name(),
+                        p.name
                     ))
                 }
             };
-            if !self.prog.conforms(&v, &p.ty) {
+            if !self.prog.conforms(&v, &pty) {
                 return invalid(format!(
                     "вызов {}: аргумент {} не подходит к параметру {}",
-                    f.name,
+                    target.what.name(),
                     show(&v),
                     p.name
                 ));
             }
             let var = Var {
-                ty: p.ty.clone(),
+                ty: pty,
                 mode: Some(p.mode),
                 slot: Some(v),
                 seq: 0,
                 forgotten: false,
             };
             if vars.insert(p.name.clone(), var).is_some() {
-                return invalid(format!("функция {}: параметр {} повторён", f.name, p.name));
+                return invalid(format!("{}: параметр {} повторён", target.what, p.name));
             }
         }
-        let mut callee = self.enter(f, vars)?;
+        let mut callee = self.enter(target, vars)?;
         let outcome = if awaited && self.cancel_now() {
             // отмена в этом await: тело вызываемой функции не начато
             let mut log = Vec::new();
-            self.destroy(&mut callee, &mut log);
+            self.destroy(&mut callee, &mut log)?;
             Err(Stop::Cancelled(log))
         } else {
             self.run(f, &mut callee)
