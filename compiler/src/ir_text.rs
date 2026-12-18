@@ -2,6 +2,10 @@
 //!
 //! `print` даёт одну каноническую запись модуля, `parse` читает её обратно без потерь:
 //! `parse(&print(m)) == Ok(m)`, а для канонического текста `print(&parse(t)?) == t`.
+//! Шаг 4: параметры обобщения читаются по области видимости — имя параметра типа в месте типа
+//! и имя переменной требований в требованиях. Поэтому без потерь записывается модуль, где
+//! параметр назван только в своей области и не делит имя с типом, интерфейсом или службой,
+//! которые названы в ней, а у метода интерфейса без реализации по умолчанию нет тела.
 //! Чтение допускает любые пробелы и переводы строк и комментарии от `;` до конца строки.
 //! Имя пишется в обратных кавычках, если оно не из букв, цифр и `_`, начинается с цифры или
 //! совпадает со словом формы или с именем скаляра: `` `copy` ``. Описание формы —
@@ -9,14 +13,56 @@
 
 use crate::ir::*;
 use crate::lexer::{ident_cont, ident_start};
+use std::collections::HashMap;
 
 /// Слова текстовой формы. Имена с таким написанием пишутся в обратных кавычках.
 const WORDS: &[&str] = &[
-    "ir", "struct", "enum", "copy", "func", "test", "uses", "mut", "take", "local", "drop", "swap",
-    "call", "if", "else", "switch", "case", "loop", "break", "continue", "return", "crash", "move",
-    "borrow", "const", "make", "tuple", "array", "conv", "held", "true", "false", "Array",
+    "ir",
+    "struct",
+    "enum",
+    "copy",
+    "func",
+    "test",
+    "uses",
+    "mut",
+    "take",
+    "local",
+    "drop",
+    "swap",
+    "call",
+    "if",
+    "else",
+    "switch",
+    "case",
+    "loop",
+    "break",
+    "continue",
+    "return",
+    "crash",
+    "move",
+    "borrow",
+    "const",
+    "make",
+    "tuple",
+    "array",
+    "conv",
+    "held",
+    "true",
+    "false",
+    "Array",
     // опыт шага 3 (spec/ir-borrows.md)
-    "ref", "end", "await", "loans",
+    "ref",
+    "end",
+    "await",
+    "loans",
+    // шаг 4 (spec/core-interfaces.md)
+    "interface",
+    "impl",
+    "for",
+    "as",
+    "Self",
+    "without",
+    "std",
 ];
 
 fn reserved(s: &str) -> bool {
@@ -58,6 +104,16 @@ fn func_name(s: &str) -> String {
     s.split('.').map(name).collect::<Vec<_>>().join(".")
 }
 
+/// Имя записи, перечисления или интерфейса: своё или прелюдии — `std.Option`. `std` — слово
+/// формы, поэтому после `std.` стоит ровно одно имя, и `make std.Order.Less` читается однозначно:
+/// тип `std.Order`, вариант `Less`.
+fn type_name(s: &str) -> String {
+    match s.strip_prefix(STD_PREFIX) {
+        Some(rest) if is_prelude_name(s) => format!("{}{}", STD_PREFIX, name(rest)),
+        _ => name(s),
+    }
+}
+
 fn join<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
     items.iter().map(f).collect::<Vec<_>>().join(", ")
 }
@@ -78,28 +134,155 @@ fn field(f: &Field) -> String {
 fn decl(d: &Decl) -> String {
     match d {
         Decl::Struct(s) => format!(
-            "{}struct {} {}",
+            "{}struct {}{} {}",
             if s.copy { "copy " } else { "" },
-            name(&s.name),
+            type_name(&s.name),
+            generics(&s.generics),
             braces(join(&s.fields, field))
         ),
         Decl::Enum(e) => format!(
-            "{}enum {} {}",
+            "{}enum {}{} {}",
             if e.copy { "copy " } else { "" },
-            name(&e.name),
+            type_name(&e.name),
+            generics(&e.generics),
             braces(join(&e.variants, variant))
         ),
-        Decl::Func(f) => {
-            let mut head = format!("func {}({})", func_name(&f.name), join(&f.params, param));
-            if f.result != Type::Unit {
-                head.push_str(&format!(" -> {}", ty(&f.result)));
-            }
-            if !f.uses.is_empty() {
-                head.push_str(&format!(" uses ({})", join(&f.uses, |u| name(u))));
-            }
-            format!("{} {}", head, block(&f.body, 0))
-        }
+        Decl::Func(f) => format!("{} {}", func_sig(f, false), block(&f.body, 0)),
         Decl::Test(t) => format!("test {} {}", string(&t.name), block(&t.body, 0)),
+        Decl::Interface(i) => {
+            let mut head = format!("interface {}{}", type_name(&i.name), generics(&i.generics));
+            if !i.supers.is_empty() {
+                head.push_str(&format!(": {}", and_list(&i.supers)));
+            }
+            members(
+                head,
+                i.methods
+                    .iter()
+                    .map(|m| {
+                        if m.default {
+                            format!("{} {}", func_sig(&m.func, true), block(&m.func.body, 1))
+                        } else {
+                            func_sig(&m.func, true)
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        Decl::Impl(im) => {
+            let mut head = format!("impl{}", generics(&im.generics));
+            if let Some(i) = &im.iface {
+                head.push_str(&format!(" {} for", iface_ref(i)));
+            }
+            head.push_str(&format!(" {}", ty(&im.for_type)));
+            members(
+                head,
+                im.methods
+                    .iter()
+                    .map(|f| format!("{} {}", func_sig(f, true), block(&f.body, 1)))
+                    .collect(),
+            )
+        }
+    }
+}
+
+/// Заголовок функции: имя, параметры обобщения, параметры, результат, требования, запреты.
+/// Имя метода интерфейса или реализации — одно имя, без частей через точку.
+fn func_sig(f: &Func, method: bool) -> String {
+    let mut head = format!(
+        "func {}{}({})",
+        if method {
+            name(&f.name)
+        } else {
+            func_name(&f.name)
+        },
+        generics(&f.generics),
+        join(&f.params, param)
+    );
+    if f.result != Type::Unit {
+        head.push_str(&format!(" -> {}", ty(&f.result)));
+    }
+    if !f.uses.is_empty() {
+        head.push_str(&format!(" uses ({})", join(&f.uses, req)));
+    }
+    if !f.without.is_empty() {
+        head.push_str(&format!(" without ({})", join(&f.without, req)));
+    }
+    head
+}
+
+/// Объявление с членами — методами интерфейса или реализации — по одному на строке.
+fn members(head: String, items: Vec<String>) -> String {
+    if items.is_empty() {
+        return format!("{} {{ }}", head);
+    }
+    let mut out = format!("{} {{\n", head);
+    for item in items {
+        out.push_str(&indent(1));
+        out.push_str(&item);
+        out.push('\n');
+    }
+    out.push('}');
+    out
+}
+
+/// Параметры обобщения `[T: A and B, uses E without (…)]`; без параметров — ничего.
+fn generics(g: &[Generic]) -> String {
+    if g.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", join(g, generic))
+    }
+}
+
+fn generic(g: &Generic) -> String {
+    match g {
+        Generic::Type { name: n, bounds } if bounds.is_empty() => name(n),
+        Generic::Type { name: n, bounds } => format!("{}: {}", name(n), and_list(bounds)),
+        Generic::Reqs { name: n, without } if without.is_empty() => format!("uses {}", name(n)),
+        Generic::Reqs { name: n, without } => {
+            format!("uses {} without ({})", name(n), join(without, req))
+        }
+    }
+}
+
+/// Интерфейсы через `and`: ограничения параметра и требуемые интерфейсы.
+fn and_list(items: &[IfaceRef]) -> String {
+    items
+        .iter()
+        .map(iface_ref)
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+fn iface_ref(r: &IfaceRef) -> String {
+    format!("{}{}", type_name(&r.name), gen_args(&r.args))
+}
+
+/// Аргументы обобщения `[i64, uses (fs)]`; без аргументов — ничего.
+fn gen_args(a: &[GenArg]) -> String {
+    if a.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", join(a, gen_arg))
+    }
+}
+
+fn gen_arg(a: &GenArg) -> String {
+    match a {
+        GenArg::Type(t) => ty(t),
+        GenArg::Reqs(r) => format!("uses ({})", join(r, req)),
+    }
+}
+
+pub(crate) fn req(r: &Req) -> String {
+    match r {
+        Req::Name(n) | Req::Var(n) => name(n),
+        Req::Crash => "crash".to_string(),
+        Req::Method {
+            ty: t,
+            iface,
+            method,
+        } => format!("({} as {}).{}", ty(t), iface_ref(iface), name(method)),
     }
 }
 
@@ -127,7 +310,9 @@ pub(crate) fn ty(t: &Type) -> String {
         Type::Unit => "()".to_string(),
         Type::Tuple(items) => format!("({})", join(items, ty)),
         Type::Array(elem, n) => format!("Array[{}, {}]", ty(elem), n),
-        Type::Named(n) => name(n),
+        Type::Named(n, args) => format!("{}{}", type_name(n), gen_args(args)),
+        Type::Param(n) => name(n),
+        Type::SelfType => "Self".to_string(),
         Type::Ref {
             mutable,
             source,
@@ -192,13 +377,37 @@ fn loan(l: &Loan) -> String {
     )
 }
 
-fn call(func: &str, args: &[Operand], awaited: bool) -> String {
+fn call(callee: &Callee, args: &[Operand], awaited: bool) -> String {
     format!(
         "{}call {}({})",
         if awaited { "await " } else { "" },
-        func_name(func),
+        callee_text(callee),
         join(args, operand)
     )
+}
+
+/// Кого вызывают: `f[…]`, `(T).m[…]` или `(T as I).m[…]`.
+pub(crate) fn callee_text(c: &Callee) -> String {
+    match c {
+        Callee::Func { name: n, args } => format!("{}{}", func_name(n), gen_args(args)),
+        Callee::Inherent {
+            ty: t,
+            method,
+            args,
+        } => format!("({}).{}{}", ty(t), name(method), gen_args(args)),
+        Callee::Iface {
+            ty: t,
+            iface,
+            method,
+            args,
+        } => format!(
+            "({} as {}).{}{}",
+            ty(t),
+            iface_ref(iface),
+            name(method),
+            gen_args(args)
+        ),
+    }
 }
 
 fn stmt(s: &Stmt, level: usize) -> String {
@@ -213,10 +422,10 @@ fn stmt(s: &Stmt, level: usize) -> String {
         Stmt::Drop(p) => format!("drop {}", place(p)),
         Stmt::Swap(a, b) => format!("swap {}, {}", place(a), place(b)),
         Stmt::Call {
-            func,
+            callee,
             args,
             awaited,
-        } => call(func, args, *awaited),
+        } => call(callee, args, *awaited),
         Stmt::End(r) => format!("end {}", name(r)),
         Stmt::If {
             cond,
@@ -297,12 +506,17 @@ fn rhs(r: &Rhs) -> String {
             format!("conv.{}.{}({})", from.name(), to.name(), operand(arg))
         }
         Rhs::Call {
-            func,
+            callee,
             args,
             awaited,
-        } => call(func, args, *awaited),
-        Rhs::Make { ty, variant, args } => {
-            let mut out = format!("make {}", name(ty));
+        } => call(callee, args, *awaited),
+        Rhs::Make {
+            ty,
+            targs,
+            variant,
+            args,
+        } => {
+            let mut out = format!("make {}{}", type_name(ty), gen_args(targs));
             if let Some(v) = variant {
                 out.push('.');
                 out.push_str(&name(v));
@@ -644,6 +858,8 @@ pub fn parse(text: &str) -> Res<Module> {
     let mut p = Parser {
         toks: lex(text)?,
         pos: 0,
+        types: Scope::default(),
+        reqs: Scope::default(),
     };
     p.module()
 }
@@ -651,6 +867,59 @@ pub fn parse(text: &str) -> Res<Module> {
 struct Parser {
     toks: Vec<Lexed>,
     pos: usize,
+    /// Шаг 4: параметры типов, видимые в этом месте, — имя среди них читается как параметр,
+    /// а не как объявленный тип. Параметр виден во всём объявлении, где объявлен.
+    types: Scope,
+    /// Шаг 4: видимые переменные требований — имя среди них в требованиях читается как
+    /// переменная, а не как служба.
+    reqs: Scope,
+}
+
+/// Шаг 4: имена, видимые в этом месте, в порядке объявления. Имя ищется по таблице, а не
+/// перебором: иначе объявление с N параметрами и N обращениями к ним читалось бы за квадрат
+/// от N. Одно имя может быть объявлено дважды — таблица считает повторы.
+#[derive(Default)]
+struct Scope {
+    names: Vec<String>,
+    count: HashMap<String, usize>,
+}
+
+impl Scope {
+    fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    fn push(&mut self, name: String) {
+        *self.count.entry(name.clone()).or_insert(0) += 1;
+        self.names.push(name);
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.count.contains_key(name)
+    }
+
+    /// Снимает имена, объявленные после первых `len`.
+    fn truncate(&mut self, len: usize) {
+        while self.names.len() > len {
+            if let Some(name) = self.names.pop() {
+                match self.count.get_mut(&name) {
+                    Some(n) if *n > 1 => *n -= 1,
+                    _ => {
+                        self.count.remove(&name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Где стоит функция: в модуле, в интерфейсе — там у метода может не быть тела — или
+/// в реализации.
+#[derive(Clone, Copy, PartialEq)]
+enum FuncAt {
+    Module,
+    Interface,
+    Impl,
 }
 
 fn describe(t: &Tok) -> String {
@@ -770,6 +1039,15 @@ impl Parser {
         }
     }
 
+    /// Имя записи, перечисления или интерфейса: своё или прелюдии — `std.Option`.
+    fn type_name(&mut self) -> Res<String> {
+        if self.eat_word("std") {
+            self.expect_punct(".")?;
+            return Ok(format!("{}{}", STD_PREFIX, self.name()?));
+        }
+        self.name()
+    }
+
     /// Составное имя функции: части через точку, сами части точек не содержат.
     fn func_name(&mut self) -> Res<String> {
         let mut out = self.segment()?;
@@ -848,16 +1126,31 @@ impl Parser {
     }
 
     fn decl(&mut self) -> Res<Decl> {
+        let mark = (self.types.len(), self.reqs.len());
+        let d = self.decl_inner();
+        self.types.truncate(mark.0);
+        self.reqs.truncate(mark.1);
+        d
+    }
+
+    fn decl_inner(&mut self) -> Res<Decl> {
         let copy = self.eat_word("copy");
         if self.eat_word("struct") {
-            let name = self.name()?;
+            let name = self.type_name()?;
+            let generics = self.generics()?;
             self.expect_punct("{")?;
             let fields = self.fields("}")?;
             self.expect_punct("}")?;
-            return Ok(Decl::Struct(StructDecl { name, copy, fields }));
+            return Ok(Decl::Struct(StructDecl {
+                name,
+                generics,
+                copy,
+                fields,
+            }));
         }
         if self.eat_word("enum") {
-            let name = self.name()?;
+            let name = self.type_name()?;
+            let generics = self.generics()?;
             self.expect_punct("{")?;
             let mut variants = Vec::new();
             if !self.at_punct("}") {
@@ -869,6 +1162,7 @@ impl Parser {
             self.expect_punct("}")?;
             return Ok(Decl::Enum(EnumDecl {
                 name,
+                generics,
                 copy,
                 variants,
             }));
@@ -876,48 +1170,293 @@ impl Parser {
         if copy {
             return self.fail("«struct» или «enum» после «copy»");
         }
-        if self.eat_word("func") {
-            let name = self.func_name()?;
-            self.expect_punct("(")?;
-            let mut params = Vec::new();
-            if !self.at_punct(")") {
-                params.push(self.param()?);
-                while self.eat_punct(",") {
-                    params.push(self.param()?);
-                }
-            }
-            self.expect_punct(")")?;
-            let result = if self.eat_punct("->") {
-                self.ty()?
-            } else {
-                Type::Unit
-            };
-            let mut uses = Vec::new();
-            if self.eat_word("uses") {
-                self.expect_punct("(")?;
-                if !self.at_punct(")") {
-                    uses.push(self.name()?);
-                    while self.eat_punct(",") {
-                        uses.push(self.name()?);
-                    }
-                }
-                self.expect_punct(")")?;
-            }
-            let body = self.block()?;
-            return Ok(Decl::Func(Func {
-                name,
-                params,
-                result,
-                uses,
-                body,
-            }));
+        if self.at_word("func") {
+            let (f, _) = self.func(FuncAt::Module)?;
+            return Ok(Decl::Func(f));
         }
         if self.eat_word("test") {
             let name = self.string()?;
             let body = self.block()?;
             return Ok(Decl::Test(Test { name, body }));
         }
-        self.fail("объявление: struct, enum, func или test")
+        if self.eat_word("interface") {
+            let name = self.type_name()?;
+            let generics = self.generics()?;
+            let mut supers = Vec::new();
+            if self.eat_punct(":") {
+                supers.push(self.iface_ref()?);
+                while self.eat_word("and") {
+                    supers.push(self.iface_ref()?);
+                }
+            }
+            self.expect_punct("{")?;
+            let mut methods = Vec::new();
+            while self.at_word("func") {
+                let (func, default) = self.func(FuncAt::Interface)?;
+                methods.push(IfaceMethod { func, default });
+            }
+            self.expect_punct("}")?;
+            return Ok(Decl::Interface(InterfaceDecl {
+                name,
+                generics,
+                supers,
+                methods,
+            }));
+        }
+        if self.eat_word("impl") {
+            let generics = self.generics()?;
+            let line = self.line();
+            let first = self.ty()?;
+            let (iface, for_type) = if self.eat_word("for") {
+                match first {
+                    Type::Named(name, args) => (Some(IfaceRef { name, args }), self.ty()?),
+                    _ => return err(line, "перед «for» стоит интерфейс — имя".to_string()),
+                }
+            } else {
+                (None, first)
+            };
+            self.expect_punct("{")?;
+            let mut methods = Vec::new();
+            while self.at_word("func") {
+                methods.push(self.func(FuncAt::Impl)?.0);
+            }
+            self.expect_punct("}")?;
+            return Ok(Decl::Impl(ImplDecl {
+                generics,
+                iface,
+                for_type,
+                methods,
+            }));
+        }
+        self.fail("объявление: struct, enum, func, test, interface или impl")
+    }
+
+    /// Функция: заголовок и тело. Метод интерфейса может быть без тела — тогда второе значение
+    /// `false`, а тело пусто. У метода одно имя, без частей через точку.
+    fn func(&mut self, at: FuncAt) -> Res<(Func, bool)> {
+        let mark = (self.types.len(), self.reqs.len());
+        let f = self.func_inner(at);
+        self.types.truncate(mark.0);
+        self.reqs.truncate(mark.1);
+        f
+    }
+
+    fn func_inner(&mut self, at: FuncAt) -> Res<(Func, bool)> {
+        self.expect_word("func")?;
+        let name = if at == FuncAt::Module {
+            self.func_name()?
+        } else {
+            self.name()?
+        };
+        let generics = self.generics()?;
+        self.expect_punct("(")?;
+        let mut params = Vec::new();
+        if !self.at_punct(")") {
+            params.push(self.param()?);
+            while self.eat_punct(",") {
+                params.push(self.param()?);
+            }
+        }
+        self.expect_punct(")")?;
+        let result = if self.eat_punct("->") {
+            self.ty()?
+        } else {
+            Type::Unit
+        };
+        let uses = if self.eat_word("uses") {
+            self.reqs_list()?
+        } else {
+            Vec::new()
+        };
+        let without = if self.eat_word("without") {
+            self.reqs_list()?
+        } else {
+            Vec::new()
+        };
+        let (body, has_body) = if at == FuncAt::Interface && !self.at_punct("{") {
+            (Block::default(), false)
+        } else {
+            (self.block()?, true)
+        };
+        Ok((
+            Func {
+                name,
+                generics,
+                params,
+                result,
+                uses,
+                without,
+                body,
+            },
+            has_body,
+        ))
+    }
+
+    /// Шаг 4: параметры обобщения в квадратных скобках, если они есть. Их имена становятся
+    /// видимыми сразу для всего списка — ограничение может назвать параметр правее — и до конца
+    /// объявления: снимает их `decl` или `func`.
+    fn generics(&mut self) -> Res<Vec<Generic>> {
+        if !self.at_punct("[") {
+            return Ok(Vec::new());
+        }
+        self.declare_generics();
+        self.advance();
+        if self.at_punct("]") {
+            return err(
+                self.line(),
+                "пустые скобки параметров обобщения: без параметров скобок не пишут".to_string(),
+            );
+        }
+        let mut out = vec![self.generic()?];
+        while self.eat_punct(",") {
+            out.push(self.generic()?);
+        }
+        self.expect_punct("]")?;
+        Ok(out)
+    }
+
+    /// Просматривает список параметров обобщения вперёд и делает видимыми их имена: первое имя
+    /// каждого пункта верхнего уровня, а после `uses` — следующее.
+    fn declare_generics(&mut self) {
+        let mut depth = 0usize;
+        let mut item_start = true;
+        let mut i = self.pos;
+        loop {
+            let t = &self.toks[i].tok;
+            match t {
+                Tok::End => return,
+                Tok::Punct("[") | Tok::Punct("(") => {
+                    depth += 1;
+                    item_start = depth == 1;
+                }
+                Tok::Punct("]") | Tok::Punct(")") => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return;
+                    }
+                }
+                Tok::Punct(",") if depth == 1 => item_start = true,
+                _ if depth == 1 && item_start => {
+                    item_start = false;
+                    if matches!(t, Tok::Word(w) if w == "uses") {
+                        if let Some(n) = Self::name_of(&self.toks[i + 1].tok) {
+                            self.reqs.push(n);
+                        }
+                    } else if let Some(n) = Self::name_of(t) {
+                        self.types.push(n);
+                    }
+                }
+                _ => {}
+            }
+            if i + 1 >= self.toks.len() {
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    fn name_of(t: &Tok) -> Option<String> {
+        match t {
+            Tok::Word(w) if !reserved(w) => Some(w.clone()),
+            Tok::Quoted(w) => Some(w.clone()),
+            _ => None,
+        }
+    }
+
+    fn generic(&mut self) -> Res<Generic> {
+        if self.eat_word("uses") {
+            let name = self.name()?;
+            let without = if self.eat_word("without") {
+                self.reqs_list()?
+            } else {
+                Vec::new()
+            };
+            return Ok(Generic::Reqs { name, without });
+        }
+        let name = self.name()?;
+        let mut bounds = Vec::new();
+        if self.eat_punct(":") {
+            bounds.push(self.iface_ref()?);
+            while self.eat_word("and") {
+                bounds.push(self.iface_ref()?);
+            }
+        }
+        Ok(Generic::Type { name, bounds })
+    }
+
+    fn iface_ref(&mut self) -> Res<IfaceRef> {
+        let line = self.line();
+        let std = self.at_word("std");
+        let name = self.type_name()?;
+        if !std && self.types.contains(&name) {
+            return err(
+                line,
+                format!("{} — параметр типа, а здесь нужен интерфейс", name),
+            );
+        }
+        let args = self.gen_args()?;
+        Ok(IfaceRef { name, args })
+    }
+
+    /// Шаг 4: аргументы обобщения в квадратных скобках, если они есть.
+    fn gen_args(&mut self) -> Res<Vec<GenArg>> {
+        if !self.eat_punct("[") {
+            return Ok(Vec::new());
+        }
+        if self.at_punct("]") {
+            return err(
+                self.line(),
+                "пустые скобки аргументов обобщения: без аргументов скобок не пишут".to_string(),
+            );
+        }
+        let mut out = vec![self.gen_arg()?];
+        while self.eat_punct(",") {
+            out.push(self.gen_arg()?);
+        }
+        self.expect_punct("]")?;
+        Ok(out)
+    }
+
+    fn gen_arg(&mut self) -> Res<GenArg> {
+        if self.eat_word("uses") {
+            return Ok(GenArg::Reqs(self.reqs_list()?));
+        }
+        Ok(GenArg::Type(self.ty()?))
+    }
+
+    /// Требования или запреты в скобках: `(crash, fs, E, (T as Eq).eq)`; пустой набор — `()`.
+    fn reqs_list(&mut self) -> Res<Vec<Req>> {
+        self.expect_punct("(")?;
+        let mut out = Vec::new();
+        if !self.at_punct(")") {
+            out.push(self.req()?);
+            while self.eat_punct(",") {
+                out.push(self.req()?);
+            }
+        }
+        self.expect_punct(")")?;
+        Ok(out)
+    }
+
+    fn req(&mut self) -> Res<Req> {
+        if self.eat_word("crash") {
+            return Ok(Req::Crash);
+        }
+        if self.eat_punct("(") {
+            let ty = self.ty()?;
+            self.expect_word("as")?;
+            let iface = self.iface_ref()?;
+            self.expect_punct(")")?;
+            self.expect_punct(".")?;
+            let method = self.name()?;
+            return Ok(Req::Method { ty, iface, method });
+        }
+        let name = self.name()?;
+        if self.reqs.contains(&name) {
+            Ok(Req::Var(name))
+        } else {
+            Ok(Req::Name(name))
+        }
     }
 
     /// Поля `имя: тип` через запятую до закрывающего знака (сам знак остаётся).
@@ -1025,8 +1564,24 @@ impl Parser {
                 target,
             });
         }
-        if self.at_name() {
-            return Ok(Type::Named(self.name()?));
+        if self.eat_word("Self") {
+            return Ok(Type::SelfType);
+        }
+        let std = self.at_word("std");
+        if std || self.at_name() {
+            let name = self.type_name()?;
+            // имя прелюдии параметром не бывает
+            if !std && self.types.contains(&name) {
+                if self.at_punct("[") {
+                    return err(
+                        self.line(),
+                        format!("у параметра типа {} нет аргументов обобщения", name),
+                    );
+                }
+                return Ok(Type::Param(name));
+            }
+            let args = self.gen_args()?;
+            return Ok(Type::Named(name, args));
         }
         self.fail("тип")
     }
@@ -1110,18 +1665,18 @@ impl Parser {
             return Ok(Stmt::Swap(a, b));
         }
         if self.eat_word("call") {
-            let (func, args) = self.call_tail()?;
+            let (callee, args) = self.call_tail()?;
             return Ok(Stmt::Call {
-                func,
+                callee,
                 args,
                 awaited: false,
             });
         }
         if self.eat_word("await") {
             self.expect_word("call")?;
-            let (func, args) = self.call_tail()?;
+            let (callee, args) = self.call_tail()?;
             return Ok(Stmt::Call {
-                func,
+                callee,
                 args,
                 awaited: true,
             });
@@ -1228,12 +1783,41 @@ impl Parser {
         }
     }
 
-    fn call_tail(&mut self) -> Res<(String, Vec<Operand>)> {
-        let func = self.func_name()?;
+    fn call_tail(&mut self) -> Res<(Callee, Vec<Operand>)> {
+        let callee = self.callee()?;
         self.expect_punct("(")?;
         let args = self.operands()?;
         self.expect_punct(")")?;
-        Ok((func, args))
+        Ok((callee, args))
+    }
+
+    /// Кого вызывают: функцию по имени `f[…]` или, шаг 4, метод у типа — собственный `(T).m[…]`
+    /// или интерфейса `(T as I).m[…]`.
+    fn callee(&mut self) -> Res<Callee> {
+        if self.eat_punct("(") {
+            let ty = self.ty()?;
+            let iface = if self.eat_word("as") {
+                Some(self.iface_ref()?)
+            } else {
+                None
+            };
+            self.expect_punct(")")?;
+            self.expect_punct(".")?;
+            let method = self.name()?;
+            let args = self.gen_args()?;
+            return Ok(match iface {
+                Some(iface) => Callee::Iface {
+                    ty,
+                    iface,
+                    method,
+                    args,
+                },
+                None => Callee::Inherent { ty, method, args },
+            });
+        }
+        let name = self.func_name()?;
+        let args = self.gen_args()?;
+        Ok(Callee::Func { name, args })
     }
 
     /// Операнды через запятую до `)` (сама скобка остаётся).
@@ -1254,25 +1838,26 @@ impl Parser {
             return Ok(Rhs::Use(self.operand()?));
         }
         if self.eat_word("call") {
-            let (func, args) = self.call_tail()?;
+            let (callee, args) = self.call_tail()?;
             return Ok(Rhs::Call {
-                func,
+                callee,
                 args,
                 awaited: false,
             });
         }
         if self.eat_word("await") {
             self.expect_word("call")?;
-            let (func, args) = self.call_tail()?;
+            let (callee, args) = self.call_tail()?;
             return Ok(Rhs::Call {
-                func,
+                callee,
                 args,
                 awaited: true,
             });
         }
         if self.eat_word("make") {
             let line = self.line();
-            let ty = self.name()?;
+            let ty = self.type_name()?;
+            let targs = self.gen_args()?;
             let variant = if self.eat_punct(".") {
                 Some(self.name()?)
             } else {
@@ -1297,7 +1882,12 @@ impl Parser {
                     "запись создаётся с полями в скобках: make T(…)".to_string(),
                 );
             }
-            return Ok(Rhs::Make { ty, variant, args });
+            return Ok(Rhs::Make {
+                ty,
+                targs,
+                variant,
+                args,
+            });
         }
         if self.eat_word("tuple") {
             let line = self.line();

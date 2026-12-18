@@ -510,7 +510,9 @@ fn gen(m: &Module, t: &Type, rng: &mut Rng, depth: usize) -> Option<Value> {
         }
         // опыт шага 3: значений-ссылок для аргументов фаззер не строит
         Type::Ref { .. } => None,
-        Type::Named(name) => {
+        // шаг 4: обобщений фаззер не строит
+        Type::Param(_) | Type::SelfType => None,
+        Type::Named(name, _) => {
             for d in &m.decls {
                 match d {
                     Decl::Struct(s) if &s.name == name => {
