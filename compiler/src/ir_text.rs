@@ -254,7 +254,7 @@ fn and_list(items: &[IfaceRef]) -> String {
         .join(" and ")
 }
 
-fn iface_ref(r: &IfaceRef) -> String {
+pub(crate) fn iface_ref(r: &IfaceRef) -> String {
     format!("{}{}", type_name(&r.name), gen_args(&r.args))
 }
 

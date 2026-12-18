@@ -1113,6 +1113,207 @@ fn tests_run_one_by_one_within_limits() {
     );
 }
 
+// ───────── шаг 4: обобщения, интерфейсы, реализации ─────────
+
+/// Программы шага 4 на IR, написанном вручную (`spec/core-interfaces.md`, раздел 8, часть 2):
+/// обобщённые функции и типы, реализации и тела по умолчанию, собственные методы, простота по
+/// реализации `Copy`, полиморфная рекурсия, сведённые `try` и `catch`, переменные требований.
+const GENERICS: &str = include_str!("ir/generics.ir");
+
+#[test]
+fn generic_programs_run() {
+    let m = module(GENERICS);
+    let results = interp::run_tests(&m, Limits::default()).expect("модуль исполняется");
+    assert_eq!(results.len(), 16);
+    for r in &results {
+        assert_eq!(r.stop, None, "тест «{}»", r.name);
+    }
+    // текст записан канонически
+    assert_eq!(nulixc::ir_text::print(&m), GENERICS);
+}
+
+/// Отмена в `await` внутри обобщённой функции: значение типа параметра уничтожается по его
+/// подставленному типу, как любое другое.
+#[test]
+fn cancellation_destroys_generic_values() {
+    let m = module(
+        "ir 1
+
+struct Pair[T] { a: T, b: T }
+
+struct Tok { id: i64 }
+
+func tick() uses (suspend) { }
+
+func hold[T](x: T take) uses (suspend) {
+  await call tick()
+  drop x
+}
+
+func entry() uses (suspend) {
+  t: Tok = make Tok(id: const 1)
+  u: Tok = make Tok(id: const 2)
+  p: Pair[Tok] = make Pair[Tok](a: move t, b: move u)
+  await call hold[Pair[Tok]](move p)
+}
+",
+    );
+    for at in [1, 2] {
+        assert_eq!(
+            cancelled(&m, "entry", vec![], at),
+            Err(Stop::Cancelled(vec!["hold: drop x".to_string()])),
+            "отмена на await №{}",
+            at
+        );
+    }
+    assert_eq!(call(&m, "entry", vec![]), Ok(Value::Unit));
+}
+
+/// Неверный IR шага 4: интерпретатор останавливается с понятным сообщением, а не гадает.
+#[test]
+fn generic_errors_are_invalid_ir() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "test \"t\" {\n  t0: bool = call (f64 as std.Eq).eq(const 1.0, const 1.0)\n}",
+            "нет реализации std.Eq для f64",
+        ),
+        (
+            "test \"t\" {\n  t0: std.Order = call (bool as std.Ord).cmp(const true, const false)\n}",
+            "нет реализации std.Ord для bool",
+        ),
+        (
+            "struct Pair[T] { a: T, b: T }\n\nimpl[T: std.Eq] std.Eq for Pair[T] {\n  func eq(self: Pair[T], other: Pair[T]) -> bool {\n    return const true\n  }\n}\n\ntest \"t\" {\n  p: Pair[f64] = make Pair[f64](a: const 1.0, b: const 2.0)\n  t0: bool = call (Pair[f64] as std.Eq).eq(borrow p, borrow p)\n  drop p\n}",
+            "нет реализации std.Eq для Pair[f64]: ограничение T: std.Eq не выполнено для f64",
+        ),
+        (
+            "func id[T: std.Ord](a: T take) -> T {\n  return move a\n}\n\ntest \"t\" {\n  x: f64 = call id[f64](const 1.0)\n}",
+            "функция id[f64]: ограничение T: std.Ord не выполнено для f64",
+        ),
+        (
+            "func id[T](a: T take) -> T {\n  return move a\n}\n\ntest \"t\" {\n  x: i64 = call id(const 1)\n}",
+            "вызов id: аргументов обобщения 0, а параметров 1",
+        ),
+        (
+            "func wait[uses E]() { }\n\ntest \"t\" {\n  call wait[i64]()\n}",
+            "вызов wait: E — переменная требований, а аргумент — тип",
+        ),
+        (
+            "struct P { x: i64 }\n\nfunc dup[T: std.Copy](x: T) -> (T, T) {\n  t0: (T, T) = tuple(copy x, copy x)\n  return move t0\n}\n\ntest \"t\" {\n  p: P = make P(x: const 1)\n  t0: (P, P) = call dup[P](borrow p)\n  drop p\n}",
+            "функция dup[P]: ограничение T: std.Copy не выполнено для P",
+        ),
+        (
+            "struct P { x: i64 }\n\ntest \"t\" {\n  p: P = make P(x: const 1)\n  o: std.Option[P] = make std.Option[P].Some(move p)\n  o2: std.Option[P] = copy o\n}",
+            "copy o: тип std.Option[P] не простой",
+        ),
+        (
+            "struct P { x: i64 }\n\ninterface I {\n  func m(self: Self) -> i64\n}\n\nimpl I for P {\n  func m(self: P) -> i64 {\n    return const 1\n  }\n}\n\nimpl I for P {\n  func m(self: P) -> i64 {\n    return const 2\n  }\n}\n\ntest \"t\" {\n  p: P = make P(x: const 1)\n  r: i64 = call (P as I).m(borrow p)\n  drop p\n}",
+            "к P подходят две реализации I",
+        ),
+        (
+            "struct P { x: i64 }\n\ninterface I {\n  func m(self: Self) -> i64\n}\n\ntest \"t\" {\n  p: P = make P(x: const 1)\n  r: i64 = call (P as I).n(borrow p)\n  drop p\n}",
+            "у интерфейса I нет метода n",
+        ),
+        (
+            "test \"t\" {\n  call (i64 as Nope).m()\n}",
+            "нет интерфейса Nope",
+        ),
+        (
+            "test \"t\" {\n  x: i64 = call (i64 as std.From).from(const 1)\n}",
+            "метод (i64 as std.From).from: аргументов обобщения 0, а параметров 1",
+        ),
+        (
+            "interface I[U: std.Copy] {\n  func m(self: Self)\n}\n\nstruct P { }\n\nimpl I[P] for i64 {\n  func m(self: i64) { }\n}\n\ntest \"t\" {\n  call (i64 as I[P]).m(const 1)\n}",
+            "метод (i64 as I[P]).m: ограничение U: std.Copy не выполнено для P",
+        ),
+        (
+            "struct P { }\n\ninterface I {\n  func m(self: Self)\n}\n\nimpl I for P { }\n\ntest \"t\" {\n  p: P = make P()\n  call (P as I).m(borrow p)\n  drop p\n}",
+            "в реализации нет метода m, а у интерфейса нет тела по умолчанию",
+        ),
+        (
+            "struct P { x: i64 }\n\ntest \"t\" {\n  p: P = make P(x: const 1)\n  call (P).m(borrow p)\n  drop p\n}",
+            "у P нет собственного метода m",
+        ),
+        (
+            "struct W[T] { x: T }\n\nimpl[T] W[T] {\n  func m(self: W[T]) { }\n}\n\nimpl W[i64] {\n  func m(self: W[i64]) { }\n}\n\ntest \"t\" {\n  w: W[i64] = make W[i64](x: const 1)\n  call (W[i64]).m(borrow w)\n  drop w\n}",
+            "к W[i64] подходят два собственных метода m",
+        ),
+        (
+            "interface I { }\n\nimpl[T: I] I for T { }\n\nfunc f[T: I]() { }\n\ntest \"t\" {\n  call f[i64]()\n}",
+            "поиск реализации I для i64 требует сам себя",
+        ),
+        (
+            "struct W[T] { x: T }\n\ninterface I {\n  func m(self: Self)\n}\n\nimpl[T, U] I for W[T] {\n  func m(self: W[T]) { }\n}\n\ntest \"t\" {\n  w: W[i64] = make W[i64](x: const 1)\n  call (W[i64] as I).m(borrow w)\n  drop w\n}",
+            "реализация I для W[i64]: параметр U не встречается ни в интерфейсе, ни в типе",
+        ),
+        (
+            "struct W[T] { x: T }\n\ntest \"t\" {\n  w: W[i64, i64] = make W[i64, i64](x: const 1)\n}",
+            "тип W[i64, i64]: аргументов обобщения 2, а параметров 1",
+        ),
+        (
+            "struct W[T] { x: T }\n\ntest \"t\" {\n  local w: W\n}",
+            "тип W: аргументов обобщения 0, а параметров 1",
+        ),
+        (
+            "struct P { }\n\nimpl std.Drop for P {\n  func `drop`(self: P mut) { }\n}",
+            "реализация std.Drop для P — шаг 4, часть 6 (spec/core-interfaces.md): интерпретатор пока не исполняет",
+        ),
+        ("struct std.X { }", "std.X: имя прелюдии объявляет только прелюдия"),
+        ("enum std.Order { Less }", "std.Order: имя прелюдии объявляет только прелюдия"),
+    ];
+    for (text, fragment) in cases {
+        let m = module(&format!("ir 1\n\n{}\n", text));
+        let stop = match interp::run_tests(&m, Limits::default()) {
+            Ok(results) => results.into_iter().next().and_then(|r| r.stop),
+            Err(stop) => Some(stop),
+        };
+        match stop {
+            Some(Stop::InvalidIr(msg)) if msg.contains(fragment) => {}
+            other => panic!(
+                "{}\nожидался неверный IR «{}», а вышло {:?}",
+                text, fragment, other
+            ),
+        }
+    }
+    // обобщённую функцию снаружи вызвать нельзя: аргументов обобщения не передать
+    let m = module("ir 1\n\nfunc id[T](a: T take) -> T {\n  return move a\n}\n");
+    invalid_with(
+        call(&m, "id", vec![i64v(1)]),
+        "функция id с параметрами обобщения",
+    );
+    // параметр типа без обобщения бывает только в построенном модуле
+    let mut m = module("ir 1\n\nfunc f(a: i64) { }\n");
+    if let Decl::Func(f) = &mut m.decls[0] {
+        f.params[0].ty = Type::Param("T".to_string());
+    }
+    let stop = interp::run_tests(
+        &Module {
+            version: VERSION,
+            decls: vec![
+                m.decls[0].clone(),
+                Decl::Test(Test {
+                    name: "t".to_string(),
+                    body: Block {
+                        stmts: vec![Stmt::Call {
+                            callee: Callee::func("f"),
+                            args: vec![Operand::Const(Const::Int(1))],
+                            awaited: false,
+                        }],
+                    },
+                }),
+            ],
+        },
+        Limits::default(),
+    )
+    .expect("модуль исполняется")
+    .remove(0)
+    .stop;
+    assert!(
+        matches!(&stop, Some(Stop::InvalidIr(m)) if m.contains("параметр типа T вне своего обобщения")),
+        "{:?}",
+        stop
+    );
+}
+
 const INVALID: &str = include_str!("ir/invalid.ir");
 
 /// Вызовы функций с параметром `mut`: снаружи их не вызвать. В `invalid.ir` таких вызовов нет:
@@ -2229,8 +2430,7 @@ fn reference_misuse_is_invalid_ir() {
 }
 
 /// Ссылки бывают только у переменных функции и в её результате: модуль со ссылкой в поле
-/// записи или в варианте не исполняется. Не исполняется и модуль с требованием, кроме `suspend`:
-/// службы в требованиях — шаг 4, а его исполнения пока нет.
+/// записи или в варианте не исполняется.
 #[test]
 fn references_stay_out_of_data_types() {
     let cases = [
@@ -2241,10 +2441,6 @@ fn references_stay_out_of_data_types() {
         (
             "enum E { A(mut ref i64), B }",
             "вариант E.A: тип mut ref i64",
-        ),
-        (
-            "func f() uses (alloc) { }",
-            "функция f: служба alloc в требованиях — шаг 4 (spec/core-interfaces.md)",
         ),
     ];
     for (decl, fragment) in cases {

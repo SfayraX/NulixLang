@@ -127,21 +127,21 @@ pub enum Generic {
 
 /// Шаг 4: интерфейс с аргументами — ограничение, требуемый интерфейс или интерфейс реализации:
 /// `From[i64]`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IfaceRef {
     pub name: String,
     pub args: Vec<GenArg>,
 }
 
 /// Шаг 4: аргумент обобщения — тип или набор требований `uses (…)`, по порядку параметров.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GenArg {
     Type(Type),
     Reqs(Vec<Req>),
 }
 
 /// Пункт требований или запретов (`spec/core-interfaces.md`, раздел 5).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Req {
     /// Служба или свойство по имени: `fs`, `suspend` из опыта шага 3.
     Name(String),
@@ -209,7 +209,7 @@ pub struct Test {
 }
 
 /// Встроенные типы-скаляры.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scalar {
     I8,
     I16,
@@ -283,7 +283,7 @@ impl Scalar {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {
     Scalar(Scalar),
     /// Единичный тип `()`.
