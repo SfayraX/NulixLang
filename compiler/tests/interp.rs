@@ -2229,7 +2229,8 @@ fn reference_misuse_is_invalid_ir() {
 }
 
 /// Ссылки бывают только у переменных функции и в её результате: модуль со ссылкой в поле
-/// записи или в варианте и с требованием, кроме `suspend`, не исполняется.
+/// записи или в варианте не исполняется. Не исполняется и модуль с требованием, кроме `suspend`:
+/// службы в требованиях — шаг 4, а его исполнения пока нет.
 #[test]
 fn references_stay_out_of_data_types() {
     let cases = [
@@ -2243,7 +2244,7 @@ fn references_stay_out_of_data_types() {
         ),
         (
             "func f() uses (alloc) { }",
-            "требования uses (alloc) нет; в опыте шага 3 есть только suspend",
+            "функция f: служба alloc в требованиях — шаг 4 (spec/core-interfaces.md)",
         ),
     ];
     for (decl, fragment) in cases {

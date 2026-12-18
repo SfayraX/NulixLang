@@ -561,7 +561,7 @@ fn declarations_are_checked() {
         ),
         (
             "func f() uses (fs) { }",
-            "требования uses (fs) нет; в опыте шага 3 есть только suspend",
+            "функция f: служба fs в требованиях — шаг 4 (spec/core-interfaces.md)",
         ),
         ("struct A { }\n\nenum A { }", "тип A объявлен дважды"),
         // повтор имени записи; найдено внешней оценкой проверщика 20 ноября 2026
@@ -751,6 +751,129 @@ fn names_must_have_a_text_form() {
     func(&mut m).params[0].name = "copy".to_string();
     assert_eq!(verify(&m), Ok(()));
     assert_eq!(parse(&ir_text::print(&m)), Ok(m));
+}
+
+// ───────── шаг 4 ─────────
+
+/// Шаг 4 (`spec/core-interfaces.md`): пока проверки и исполнения записей шага нет, проверщик
+/// и интерпретатор отвергают модуль с любой из них — понятным сообщением, а не молча и не
+/// ошибкой о чём-то другом. Проверка придёт в части 3 шага, исполнение — в части 2.
+#[test]
+fn step4_records_are_rejected_until_their_parts() {
+    let cases: &[(&str, &str)] = &[
+        ("interface I { }", "интерфейс I"),
+        ("struct P { }\n\nimpl P { }", "реализация impl"),
+        ("struct P[T] { a: T }", "запись P: параметры обобщения"),
+        ("enum E[T] { A(T) }", "перечисление E: параметры обобщения"),
+        (
+            "struct Q { a: P[i64] }",
+            "запись Q: аргументы обобщения у типа",
+        ),
+        ("enum E { A(Self) }", "перечисление E: Self"),
+        ("func f[T](a: T) { }", "функция f: параметры обобщения"),
+        ("func f() without (fs) { }", "функция f: запреты without"),
+        (
+            "func f() uses (crash) { }",
+            "функция f: crash в требованиях",
+        ),
+        (
+            "func f() uses (suspend, fs) { }",
+            "функция f: служба fs в требованиях",
+        ),
+        (
+            "func f() uses ((i64 as std.Eq).eq) { }",
+            "функция f: требования метода интерфейса",
+        ),
+        ("func f(a: Self) { }", "функция f: Self"),
+        (
+            "struct P { }\n\nfunc f() -> P[i64] {\n  crash \"нет\"\n}",
+            "функция f: аргументы обобщения у типа",
+        ),
+        (
+            "struct P { }\n\nfunc f() {\n  local x: P[i64]\n}",
+            "функция f: аргументы обобщения у типа",
+        ),
+        (
+            "func g() { }\n\nfunc f() {\n  call g[i64]()\n}",
+            "функция f: аргументы обобщения у вызова",
+        ),
+        (
+            "func g() -> i64 {\n  return const 1\n}\n\nfunc f() {\n  x: i64 = call g[i64]()\n}",
+            "функция f: аргументы обобщения у вызова",
+        ),
+        (
+            "func f() {\n  call (i64).m()\n}",
+            "функция f: вызов собственного метода",
+        ),
+        (
+            "func f() {\n  x: bool = call (i64 as std.Eq).eq(const 1, const 2)\n}",
+            "функция f: вызов метода интерфейса",
+        ),
+        (
+            "struct P { }\n\nfunc f() {\n  x: P = make P[i64]()\n  drop x\n}",
+            "функция f: аргументы обобщения у make",
+        ),
+        (
+            "func f(c: bool) {\n  if c {\n    local x: Self\n  } else { } [held:]\n}",
+            "функция f: Self",
+        ),
+        ("test \"t\" {\n  local x: Self\n}", "тест «t»: Self"),
+    ];
+    let mut modules: Vec<(String, Module)> = cases
+        .iter()
+        .map(|(text, what)| (what.to_string(), module(&format!("ir 1\n\n{}\n", text))))
+        .collect();
+    // переменная требований и параметр типа без параметров обобщения в тексте не читаются —
+    // только в построенном модуле
+    let mut f = Func {
+        name: "f".to_string(),
+        generics: Vec::new(),
+        params: Vec::new(),
+        result: Type::Unit,
+        uses: vec![Req::Var("E".to_string())],
+        without: Vec::new(),
+        body: Block::default(),
+    };
+    modules.push((
+        "функция f: переменная требований".to_string(),
+        Module {
+            version: VERSION,
+            decls: vec![Decl::Func(f.clone())],
+        },
+    ));
+    f.uses.clear();
+    f.result = Type::Param("T".to_string());
+    modules.push((
+        "функция f: параметр типа".to_string(),
+        Module {
+            version: VERSION,
+            decls: vec![Decl::Func(f)],
+        },
+    ));
+    modules.push(("интерфейс std.Copy".to_string(), module(PRELUDE)));
+    for (what, m) in modules {
+        match verify(&m) {
+            Err(e)
+                if e.at == "модуль"
+                    && e.message
+                        == format!(
+                            "{} — шаг 4 (spec/core-interfaces.md): проверщик пока не принимает",
+                            what
+                        ) => {}
+            other => panic!("{}: ожидался отказ проверщика, а вышло {:?}", what, other),
+        }
+        let expected = format!(
+            "{} — шаг 4 (spec/core-interfaces.md): интерпретатор пока не исполняет",
+            what
+        );
+        match interp::run_tests(&m, Limits::default()) {
+            Err(Stop::InvalidIr(message)) if message == expected => {}
+            other => panic!(
+                "{}: ожидался отказ интерпретатора, а вышло {:?}",
+                what, other
+            ),
+        }
+    }
 }
 
 // ───────── опыт шага 3: ссылки ─────────
@@ -2269,11 +2392,13 @@ fn is_copy(m: &Module, t: &Type) -> bool {
         Type::Scalar(_) | Type::Unit => true,
         Type::Tuple(ts) => ts.iter().all(|t| is_copy(m, t)),
         Type::Array(t, _) => is_copy(m, t),
-        Type::Named(n) => struct_decl(m, n)
+        Type::Named(n, _) => struct_decl(m, n)
             .map(|s| s.copy)
             .or_else(|| enum_decl(m, n).map(|e| e.copy))
             .unwrap_or(false),
         Type::Ref { mutable, .. } => !mutable,
+        // шаг 4: в корпусе обобщений нет
+        Type::Param(_) | Type::SelfType => false,
     }
 }
 
@@ -2282,7 +2407,7 @@ fn place_type(m: &Module, sc: &Scope, p: &Place) -> Option<Type> {
     let mut i = 0;
     while i < p.path.len() {
         ty = match (&p.path[i], &ty) {
-            (Seg::Field(f), Type::Named(n)) => match struct_decl(m, n) {
+            (Seg::Field(f), Type::Named(n, _)) => match struct_decl(m, n) {
                 Some(s) => s.fields.iter().find(|x| x.name == *f)?.ty.clone(),
                 None => {
                     let v = enum_decl(m, n)?.variants.iter().find(|v| v.name == *f)?;
@@ -2484,7 +2609,7 @@ fn dead_inserted(m: &Module, a: &Addr, _: &Scope) -> Vec<Module> {
     let never = |name: &str| {
         m.decls.iter().any(|d| match d {
             Decl::Func(f) if f.name == name => match &f.result {
-                Type::Named(n) => enum_decl(m, n).is_some_and(|e| e.variants.is_empty()),
+                Type::Named(n, _) => enum_decl(m, n).is_some_and(|e| e.variants.is_empty()),
                 _ => false,
             },
             _ => false,
@@ -2492,7 +2617,7 @@ fn dead_inserted(m: &Module, a: &Addr, _: &Scope) -> Vec<Module> {
     };
     let exits = match stmt(m, a) {
         Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Crash(_) => true,
-        Stmt::Call { func, .. } => never(func),
+        Stmt::Call { callee, .. } => callee.plain().is_some_and(never),
         Stmt::If { after, .. } | Stmt::Switch { after, .. } | Stmt::Loop { after, .. } => {
             after.is_none()
         }
@@ -2654,6 +2779,8 @@ fn decl_name(d: &Decl) -> String {
         Decl::Test(t) => format!("тест «{}»", t.name),
         Decl::Struct(s) => s.name.clone(),
         Decl::Enum(e) => e.name.clone(),
+        Decl::Interface(i) => format!("интерфейс {}", i.name),
+        Decl::Impl(_) => "реализация".to_string(),
     }
 }
 

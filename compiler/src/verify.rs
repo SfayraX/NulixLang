@@ -32,6 +32,10 @@ type R<T> = Result<T, VerifyError>;
 const REF_PLACES: &str =
     "ссылки бывают только у переменных функции и в её результате (spec/ir-borrows.md, раздел 3)";
 
+/// Окончание отказа для записей шага 4, которые проверщик ещё не умеет проверять: проверка
+/// придёт в части 3 шага (`spec/core-interfaces.md`, раздел 8).
+const STEP4: &str = "шаг 4 (spec/core-interfaces.md): проверщик пока не принимает";
+
 /// Проверяет модуль целиком. Проверка рекурсивна по вложенности блоков и типов, поэтому
 /// идёт на потоке с большим стеком (`stack::run_scoped`), как разбор и интерпретатор.
 pub fn verify(m: &Module) -> R<()> {
@@ -61,7 +65,8 @@ fn verify_module(m: &Module) -> R<()> {
                 let b = Body::new(&d, format!("тест «{}»", t.name), Type::Unit);
                 b.body(St::default(), &t.body)?;
             }
-            Decl::Struct(_) | Decl::Enum(_) => {}
+            // записи шага 4 отвергнуты в `Decls::new`
+            Decl::Struct(_) | Decl::Enum(_) | Decl::Interface(_) | Decl::Impl(_) => {}
         }
     }
     Ok(())
@@ -144,6 +149,9 @@ impl<'m> Decls<'m> {
                 format!("версия IR {} не поддерживается", m.version),
             );
         }
+        if let Some(what) = step4_feature(m) {
+            return decl_err("модуль", format!("{} — {}", what, STEP4));
+        }
         let mut d = Decls {
             structs: HashMap::new(),
             enums: HashMap::new(),
@@ -186,7 +194,7 @@ impl<'m> Decls<'m> {
                         return decl_err("модуль", format!("функция {} объявлена дважды", f.name));
                     }
                 }
-                Decl::Test(_) => {}
+                Decl::Test(_) | Decl::Interface(_) | Decl::Impl(_) => {}
             }
         }
         for decl in &m.decls {
@@ -194,7 +202,7 @@ impl<'m> Decls<'m> {
                 Decl::Struct(s) => d.check_struct(s)?,
                 Decl::Enum(e) => d.check_enum(e)?,
                 Decl::Func(f) => d.check_signature(f)?,
-                Decl::Test(_) => {}
+                Decl::Test(_) | Decl::Interface(_) | Decl::Impl(_) => {}
             }
         }
         d.no_recursion()?;
@@ -224,7 +232,7 @@ impl<'m> Decls<'m> {
     fn parts_of(&self, t: &Type) -> Option<(usize, usize)> {
         match t {
             Type::Tuple(ts) => Some((ts.len(), ts.iter().filter(|t| !self.is_copy(t)).count())),
-            Type::Named(n) => {
+            Type::Named(n, _) => {
                 let s = self.structs.get(n.as_str())?;
                 let owned = self.owned_fields.get(n.as_str()).copied().unwrap_or(0);
                 Some((s.fields.len(), owned))
@@ -235,7 +243,7 @@ impl<'m> Decls<'m> {
 
     /// То же для значений варианта `vi`.
     fn payload_of(&self, t: &Type, vi: usize) -> Option<(usize, usize)> {
-        let Type::Named(n) = t else {
+        let Type::Named(n, _) = t else {
             return None;
         };
         let v = self.enums.get(n.as_str())?.variants.get(vi)?;
@@ -279,9 +287,12 @@ impl<'m> Decls<'m> {
             Type::Tuple(ts) if ts.len() < 2 => Err("в кортеже меньше двух элементов".to_string()),
             Type::Tuple(ts) => ts.iter().try_for_each(|t| self.check_type(t)),
             Type::Array(t, _) => self.check_type(t),
-            Type::Named(n) if self.is_type(n) => Ok(()),
-            Type::Named(n) => Err(format!("нет типа {}", n)),
+            Type::Named(n, args) if args.is_empty() && self.is_type(n) => Ok(()),
+            Type::Named(n, args) if args.is_empty() => Err(format!("нет типа {}", n)),
             Type::Ref { .. } => Err(format!("тип {} — {}", ir_text::ty(t), REF_PLACES)),
+            Type::Named(..) | Type::Param(_) | Type::SelfType => {
+                Err(format!("тип {} — {}", ir_text::ty(t), STEP4))
+            }
         }
     }
 
@@ -359,16 +370,6 @@ impl<'m> Decls<'m> {
                 ),
             );
         }
-        // в опыте шага 3 одно требование — приостановка
-        if let Some(u) = f.uses.iter().find(|u| u.as_str() != "suspend") {
-            return decl_err(
-                &at,
-                format!(
-                    "требования uses ({}) нет; в опыте шага 3 есть только suspend",
-                    u
-                ),
-            );
-        }
         let mut seen = HashSet::new();
         for p in &f.params {
             check_name(&at, "параметр", &p.name)?;
@@ -425,10 +426,10 @@ impl<'m> Decls<'m> {
     /// Имена типов, которые тип содержит прямо, без косвенности.
     fn contained<'t>(t: &'t Type, out: &mut Vec<&'t str>) {
         match t {
-            Type::Named(n) => out.push(n),
+            Type::Named(n, _) => out.push(n),
             Type::Tuple(ts) => ts.iter().for_each(|t| Self::contained(t, out)),
             Type::Array(t, _) => Self::contained(t, out),
-            Type::Scalar(_) | Type::Unit | Type::Ref { .. } => {}
+            Type::Scalar(_) | Type::Unit | Type::Ref { .. } | Type::Param(_) | Type::SelfType => {}
         }
     }
 
@@ -497,19 +498,21 @@ impl<'m> Decls<'m> {
             Type::Scalar(_) | Type::Unit => true,
             Type::Tuple(ts) => ts.iter().all(|t| self.is_copy(t)),
             Type::Array(t, _) => self.is_copy(t),
-            Type::Named(n) => match (self.structs.get(n.as_str()), self.enums.get(n.as_str())) {
+            Type::Named(n, _) => match (self.structs.get(n.as_str()), self.enums.get(n.as_str())) {
                 (Some(s), _) => s.copy,
                 (_, Some(e)) => e.copy,
                 _ => false,
             },
             Type::Ref { mutable, .. } => !mutable,
+            // записи шага 4 отвергнуты в `Decls::new`
+            Type::Param(_) | Type::SelfType => false,
         }
     }
 
     /// Тип без значений: перечисление без вариантов.
     fn is_never(&self, t: &Type) -> bool {
         match t {
-            Type::Named(n) => self
+            Type::Named(n, _) => self
                 .enums
                 .get(n.as_str())
                 .is_some_and(|e| e.variants.is_empty()),
@@ -525,13 +528,13 @@ impl<'m> Decls<'m> {
     {
         match (step, t) {
             (Step::Field(k) | Step::Pos(k), Type::Tuple(ts)) => ts.get(*k),
-            (Step::Field(k) | Step::Pos(k), Type::Named(n)) => self
+            (Step::Field(k) | Step::Pos(k), Type::Named(n, _)) => self
                 .structs
                 .get(n.as_str())
                 .copied()
                 .and_then(|s| s.fields.get(*k))
                 .map(|f| &f.ty),
-            (Step::Variant(vi, k), Type::Named(n)) => {
+            (Step::Variant(vi, k), Type::Named(n, _)) => {
                 let e: &'m EnumDecl = self.enums.get(n.as_str()).copied()?;
                 match &e.variants.get(*vi)?.payload {
                     Payload::None => None,
@@ -552,7 +555,7 @@ impl<'m> Decls<'m> {
                 .enumerate()
                 .map(|(k, t)| (t.clone(), format!(".{}", k)))
                 .collect(),
-            Type::Named(n) => match self.structs.get(n.as_str()) {
+            Type::Named(n, _) => match self.structs.get(n.as_str()) {
                 Some(s) => s
                     .fields
                     .iter()
@@ -567,7 +570,7 @@ impl<'m> Decls<'m> {
     /// Значения варианта: тип и то, как значение дописывается к месту.
     fn variant_types(&self, t: &Type, vi: usize) -> Vec<(Type, String)> {
         let var = match t {
-            Type::Named(n) => self.enums.get(n.as_str()).and_then(|e| e.variants.get(vi)),
+            Type::Named(n, _) => self.enums.get(n.as_str()).and_then(|e| e.variants.get(vi)),
             _ => None,
         };
         match var {
@@ -1456,7 +1459,16 @@ impl<'d, 'm> Body<'d, 'm> {
         v
     }
 
-    fn func(&self, name: &str) -> R<&'m Func> {
+    /// Функция, которую вызывают. Вызовы шага 4 — с аргументами обобщения и методы у типа —
+    /// сюда не доходят: их отвергает `Decls::new`.
+    fn func(&self, callee: &Callee) -> R<&'m Func> {
+        let Some(name) = callee.plain() else {
+            return self.fail(format!(
+                "вызов {} — {}",
+                ir_text::callee_text(callee),
+                STEP4
+            ));
+        };
         match self.d.funcs.get(name) {
             Some(f) => Ok(*f),
             None => self.fail(format!("нет функции {}", name)),
@@ -1979,7 +1991,7 @@ impl<'d, 'm> Body<'d, 'm> {
             let mut steps = Vec::new();
             for seg in &p.path {
                 let next = match (seg, &ty) {
-                    (Seg::Field(f), Type::Named(n)) => self
+                    (Seg::Field(f), Type::Named(n, _)) => self
                         .d
                         .structs
                         .get(n.as_str())
@@ -2539,8 +2551,8 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
                 Ok(name)
             }
-            Rhs::Call { func, args, .. } => {
-                let f = self.func(func)?;
+            Rhs::Call { callee, args, .. } => {
+                let f = self.func(callee)?;
                 match &f.result {
                     Type::Ref {
                         mutable: m,
@@ -2707,14 +2719,14 @@ impl<'d, 'm> Body<'d, 'm> {
         let mut i = 0;
         while i < p.path.len() {
             let (step, next): (Step, &Type) = match (&p.path[i], ty) {
-                (Seg::Field(f), Type::Named(n)) if self.d.structs.contains_key(n.as_str()) => {
+                (Seg::Field(f), Type::Named(n, _)) if self.d.structs.contains_key(n.as_str()) => {
                     let s = self.d.structs[n.as_str()];
                     match self.d.field(n, f) {
                         Some(k) => (Step::Field(k), &s.fields[k].ty),
                         None => return bad(),
                     }
                 }
-                (Seg::Field(v), Type::Named(n)) if self.d.enums.contains_key(n.as_str()) => {
+                (Seg::Field(v), Type::Named(n, _)) if self.d.enums.contains_key(n.as_str()) => {
                     let e = self.d.enums[n.as_str()];
                     let vi = match self.d.variant(n, v) {
                         Some(vi) => vi,
@@ -3005,19 +3017,21 @@ impl<'d, 'm> Body<'d, 'm> {
                 self.same_type(&Type::Scalar(*to), expected)
             }
             // await проверяется как обычный вызов (правило 11)
-            Rhs::Call { func, args, .. } => {
-                let f = self.func(func)?;
+            Rhs::Call { callee, args, .. } => {
+                let f = self.func(callee)?;
                 if self.d.is_never(&f.result) {
                     return self.fail(format!(
                         "функцию {} с результатом — перечислением без вариантов — вызывают только инструкцией call",
-                        func
+                        f.name
                     ));
                 }
                 self.call(st, f, args)?;
                 self.same_type(&f.result, expected)
             }
-            Rhs::Make { ty, variant, args } => {
-                self.same_type(&Type::Named(ty.clone()), expected)?;
+            Rhs::Make {
+                ty, variant, args, ..
+            } => {
+                self.same_type(&Type::Named(ty.clone(), Vec::new()), expected)?;
                 self.make(st, ty, variant.as_deref(), args.as_deref())
             }
             Rhs::Tuple(items) => match expected {
@@ -3469,13 +3483,13 @@ impl<'d, 'm> Body<'d, 'm> {
                 self.set(st, &place.base, &steps, Held::Empty)?;
             }
             // await проверяется как обычный вызов (правило 11)
-            Stmt::Call { func, args, .. } => {
-                let f = self.func(func)?;
+            Stmt::Call { callee, args, .. } => {
+                let f = self.func(callee)?;
                 let never = self.d.is_never(&f.result);
                 if f.result != Type::Unit && !never {
                     return self.fail(format!(
                         "результат вызова {} не используется: инструкция call — для функций с результатом () или перечислением без вариантов",
-                        func
+                        f.name
                     ));
                 }
                 self.call(st, f, args)?;
@@ -3796,7 +3810,7 @@ impl<'d, 'm> Body<'d, 'm> {
             self.access(st, on, Use::Read, &format!("switch {}", text))?;
         }
         let e: Option<&'m EnumDecl> = match &ty {
-            Type::Named(n) => self.d.enums.get(n.as_str()).copied(),
+            Type::Named(n, _) => self.d.enums.get(n.as_str()).copied(),
             _ => None,
         };
         // сколько значений у типа

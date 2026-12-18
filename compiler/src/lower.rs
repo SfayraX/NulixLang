@@ -68,6 +68,7 @@ fn lower_module(p: &Program) -> R<ir::Module> {
             0,
             ir::Decl::Enum(ir::EnumDecl {
                 name: "Never".to_string(),
+                generics: Vec::new(),
                 copy: true,
                 variants: Vec::new(),
             }),
@@ -85,10 +86,10 @@ fn ir_type(p: &Program, t: &Type, never: &mut bool) -> ir::Type {
         Type::Unit => ir::Type::Unit,
         Type::Tuple(items) => ir::Type::Tuple(items.iter().map(|i| ir_type(p, i, never)).collect()),
         Type::Array(item, n) => ir::Type::Array(Box::new(ir_type(p, item, never)), *n),
-        Type::Named(id) => ir::Type::Named(p.types[*id].name.clone()),
+        Type::Named(id) => ir::Type::Named(p.types[*id].name.clone(), Vec::new()),
         Type::Never => {
             *never = true;
-            ir::Type::Named("Never".to_string())
+            ir::Type::Named("Never".to_string(), Vec::new())
         }
     }
 }
@@ -101,11 +102,13 @@ fn type_decl(p: &Program, t: &TypeDecl, never: &mut bool) -> ir::Decl {
     match &t.kind {
         TypeKind::Struct(fields) => ir::Decl::Struct(ir::StructDecl {
             name: t.name.clone(),
+            generics: Vec::new(),
             copy: t.copy,
             fields: fields.iter().map(|f| field(f, never)).collect(),
         }),
         TypeKind::Enum(variants) => ir::Decl::Enum(ir::EnumDecl {
             name: t.name.clone(),
+            generics: Vec::new(),
             copy: t.copy,
             variants: variants
                 .iter()
@@ -542,9 +545,11 @@ impl<'a> FnLower<'a> {
         let result = self.ir_ty(&f.result);
         Ok(ir::Func {
             name: f.name.clone(),
+            generics: Vec::new(),
             params,
             result,
             uses: Vec::new(),
+            without: Vec::new(),
             body: ir::Block { stmts: body },
         })
     }
@@ -1278,12 +1283,13 @@ impl<'a> FnLower<'a> {
                 arg: self.ir_operand(arg),
             },
             Val::Call(func, args) => ir::Rhs::Call {
-                func: func.clone(),
+                callee: ir::Callee::func(func),
                 args: args.iter().map(|a| self.ir_operand(a)).collect(),
                 awaited: false,
             },
             Val::Make(ty, variant, args) => ir::Rhs::Make {
                 ty: ty.clone(),
+                targs: Vec::new(),
                 variant: variant.clone(),
                 args: args.as_ref().map(|args| {
                     args.iter()
@@ -1675,7 +1681,7 @@ impl<'a> FnLower<'a> {
                         self.consume(o);
                     }
                     self.push(ir::Stmt::Call {
-                        func: name,
+                        callee: ir::Callee::func(&name),
                         args,
                         awaited: false,
                     });

@@ -1,0 +1,37 @@
+ir 1
+
+interface std.Copy { }
+
+enum std.Option[T] { None, Some(T) }
+
+impl[T: std.Copy] std.Copy for std.Option[T] { }
+
+enum std.Result[T, E] { Ok(T), Err(E) }
+
+impl[T: std.Copy, E: std.Copy] std.Copy for std.Result[T, E] { }
+
+interface std.From[T] {
+  func from(value: T take) -> Self
+}
+
+impl[T] std.From[T] for T {
+  func from(value: T take) -> T {
+    return move value
+  }
+}
+
+interface std.Eq {
+  func eq(self: Self, other: Self) -> bool
+}
+
+interface std.Ord: std.Eq {
+  func cmp(self: Self, other: Self) -> std.Order
+}
+
+enum std.Order { Less, Equal, Greater }
+
+impl std.Copy for std.Order { }
+
+interface std.Drop {
+  func `drop`(self: Self mut)
+}

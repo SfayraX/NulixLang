@@ -271,28 +271,231 @@ test "ожидание" {
 }
 "##;
 
+/// Шаг 4 (`spec/core-interfaces.md`, раздел 4): параметры обобщения с ограничениями
+/// и переменными требований, интерфейсы с требуемыми интерфейсами и реализациями по умолчанию,
+/// реализации интерфейсов и собственные методы, аргументы обобщения у типов, вызовов и `make`,
+/// вызовы `(T as I).m` и `(T).m`, требования и запреты, имена прелюдии `std.…`.
+const STEP4: &str = r##"ir 1
+
+struct Pair[T] { a: T, b: T }
+
+impl[T: std.Eq] std.Eq for Pair[T] {
+  func eq(self: Pair[T], other: Pair[T]) -> bool uses ((T as std.Eq).eq) {
+    t0: bool = call (T as std.Eq).eq(borrow self.a, borrow other.a)
+    if t0 {
+      t1: bool = call (T as std.Eq).eq(borrow self.b, borrow other.b)
+      return copy t1
+    } else {
+      return const false
+    }
+  }
+}
+
+impl[T] Pair[T] {
+  func first(self: Pair[T] take) -> T {
+    t0: T = move self.a
+    drop self.b
+    return move t0
+  }
+}
+
+impl Pair[i64] {
+  func sum(self: Pair[i64]) -> i64 uses (crash) {
+    t0: i64 = add.i64(copy self.a, copy self.b)
+    return copy t0
+  }
+}
+
+impl std.Copy for (i64, bool) { }
+
+interface Bigger[U]: std.Ord and std.From[U] {
+  func big(self: Self) -> bool
+  func bigger(self: Self, other: Self) -> bool uses ((Self as std.Ord).cmp) {
+    t0: std.Order = call (Self as std.Ord).cmp(borrow self, borrow other)
+    switch t0 {
+      case Greater {
+        return const true
+      }
+      else {
+        return const false
+      }
+    }
+  }
+}
+
+func max[T: std.Ord](a: T take, b: T take) -> T uses ((T as std.Ord).cmp) {
+  t0: std.Order = call (T as std.Ord).cmp(borrow a, borrow b)
+  switch t0 {
+    case Less {
+      drop a
+      return move b
+    }
+    else {
+      drop b
+      return move a
+    }
+  }
+}
+
+func max3[T: std.Ord](a: T take, b: T take, c: T take) -> T uses ((T as std.Ord).cmp) {
+  t0: T = call max[T](move a, move b)
+  t1: T = call max[T](move t0, move c)
+  return move t1
+}
+
+func convert[T: std.From[i64] and std.Copy](x: i64) -> T uses ((T as std.From[i64]).from) {
+  t0: T = call (T as std.From[i64]).from(copy x)
+  return copy t0
+}
+
+struct Router[uses E] { hits: u64 }
+
+func wait[uses E]() uses (E) { }
+
+func quick[uses F without (suspend)]() uses (F) { }
+
+func serve[uses E, uses F without (suspend)](r: Router[uses (E)] mut) uses (E, F, fs) without (crash) {
+  await call wait[uses (E)]()
+  call quick[uses (F)]()
+  call quick[uses ()]()
+}
+
+test "обобщения" {
+  p: Pair[i64] = make Pair[i64](a: const 1, b: const 2)
+  q: Pair[i64] = make Pair[i64](a: const 1, b: const 2)
+  t0: bool = call (Pair[i64] as std.Eq).eq(borrow p, borrow q)
+  t1: i64 = call (Pair[i64]).sum(borrow p)
+  t2: i64 = call max[i64](copy t1, const 3)
+  t3: i64 = call (Pair[i64]).first(move p)
+  o: std.Option[i64] = make std.Option[i64].Some(copy t3)
+  n: std.Option[i64] = make std.Option[i64].None
+  w: std.Order = make std.Order.Less
+  x: i64 = call (i64 as std.From[i64]).from(copy t2)
+  drop q
+}
+"##;
+
+/// Шаг 4: имена в обратных кавычках там, где их читают по области видимости. Параметр типа
+/// `` `std` `` — не приставка прелюдии, `` `crash` `` в требованиях — переменная, а `crash` —
+/// свойство; у метода одно имя, хоть и с точкой; `and` — имя, а не слово формы.
+const STEP4_NAMES: &str = r##"ir 1
+
+struct `std` { x: i64 }
+
+struct `T x`[`Self`, `std`] { a: `Self`, b: `std` }
+
+interface and { }
+
+interface std.`два слова`[`uses`]: and and std.and {
+  func `a.b`(self: Self, x: `uses`) -> std.`std`
+}
+
+func `std`.new[T: and and and, uses `crash`, uses T](x: `std`, y: T take) -> `T x`[T, `std`] uses (crash, `crash`, T, fs) without (`std`) {
+  t0: `T x`[T, `std`] = make `T x`[T, `std`](a: move y, b: move x)
+  t1: bool = call (`std` as and).m(borrow t0)
+  call (std.`std`).`m n`[uses (`crash`)]()
+  return move t0
+}
+"##;
+
 #[test]
 fn golden_texts_are_canonical() {
     canonical(ALL_CONSTRUCTS);
     canonical(NAMES_AND_ESCAPES);
     canonical(STEP3_EXPERIMENT);
+    canonical(STEP4);
+    canonical(STEP4_NAMES);
     canonical("ir 1\n");
 }
 
+/// Модуль прелюдии записан в канонической форме.
+#[test]
+fn prelude_is_canonical() {
+    canonical(PRELUDE);
+}
+
+/// Шаг 4: имя читается по области видимости — параметр типа, переменная требований или
+/// объявленное имя, — и прочитанное соответствует тексту.
+#[test]
+fn step4_names_are_read_by_scope() {
+    let m = match parse(STEP4_NAMES) {
+        Ok(m) => m,
+        Err(e) => panic!("строка {}: {}", e.line, e.message),
+    };
+    let Decl::Struct(s) = &m.decls[1] else {
+        panic!("второе объявление — запись");
+    };
+    assert_eq!(s.fields[0].ty, Type::Param("Self".to_string()));
+    assert_eq!(s.fields[1].ty, Type::Param("std".to_string()));
+    let Decl::Interface(i) = &m.decls[3] else {
+        panic!("четвёртое объявление — интерфейс");
+    };
+    assert_eq!(i.name, "std.два слова");
+    let supers: Vec<&str> = i.supers.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(supers, ["and", "std.and"]);
+    assert_eq!(i.methods[0].func.name, "a.b");
+    assert!(!i.methods[0].default);
+    assert_eq!(i.methods[0].func.params[0].ty, Type::SelfType);
+    assert_eq!(
+        i.methods[0].func.params[1].ty,
+        Type::Param("uses".to_string())
+    );
+    assert_eq!(
+        i.methods[0].func.result,
+        Type::Named("std.std".to_string(), Vec::new())
+    );
+    let Decl::Func(f) = &m.decls[4] else {
+        panic!("пятое объявление — функция");
+    };
+    assert_eq!(f.name, "std.new");
+    assert_eq!(f.params[0].ty, Type::Named("std".to_string(), Vec::new()));
+    assert_eq!(f.params[1].ty, Type::Param("T".to_string()));
+    assert_eq!(
+        f.uses,
+        [
+            Req::Crash,
+            Req::Var("crash".to_string()),
+            Req::Var("T".to_string()),
+            Req::Name("fs".to_string()),
+        ]
+    );
+    assert_eq!(f.without, [Req::Name("std".to_string())]);
+    // вне объявления параметры не видны: тот же текст — объявленный тип
+    let outside = parse("ir 1\n\nfunc g(y: T) { }\n").unwrap();
+    let Decl::Func(g) = &outside.decls[0] else {
+        panic!("функция");
+    };
+    assert_eq!(g.params[0].ty, Type::Named("T".to_string(), Vec::new()));
+}
+
+/// Примеры IR в документах. Пример без заголовка `ir 1` — объявления модуля: заголовок
+/// дописывается перед чтением.
 #[test]
 fn spec_examples_are_canonical() {
-    let path = format!("{}/../spec/ir-core.md", env!("CARGO_MANIFEST_DIR"));
-    let doc = std::fs::read_to_string(&path).expect("не найден spec/ir-core.md");
-    let mut blocks = 0;
-    let mut rest = doc.as_str();
-    while let Some(start) = rest.find("```ir\n") {
-        let body = &rest[start + "```ir\n".len()..];
-        let end = body.find("```").expect("блок ```ir не закрыт");
-        canonical(&body[..end]);
-        blocks += 1;
-        rest = &body[end + 3..];
+    for (file, least) in [("ir-core.md", 2), ("core-interfaces.md", 1)] {
+        let path = format!("{}/../spec/{}", env!("CARGO_MANIFEST_DIR"), file);
+        let doc = std::fs::read_to_string(&path).expect("не найден документ");
+        let mut blocks = 0;
+        let mut rest = doc.as_str();
+        while let Some(start) = rest.find("```ir\n") {
+            let body = &rest[start + "```ir\n".len()..];
+            let end = body.find("```").expect("блок ```ir не закрыт");
+            let block = &body[..end];
+            if block.starts_with("ir ") {
+                canonical(block);
+            } else {
+                canonical(&format!("ir 1\n\n{}", block));
+            }
+            blocks += 1;
+            rest = &body[end + 3..];
+        }
+        assert!(
+            blocks >= least,
+            "в spec/{} меньше {} примеров IR",
+            file,
+            least
+        );
     }
-    assert!(blocks >= 2, "в spec/ir-core.md меньше двух примеров IR");
 }
 
 #[test]
@@ -371,6 +574,52 @@ fn errors_name_the_line() {
         ("ir 1\n\nfunc f() {\n  x: u8 = copy @\n}\n", 4, "неожиданный знак «@»"),
         ("ir 1\n\nfunc a.`b.c`() { }\n", 3, "часть имени функции не может содержать точку"),
         ("ir 1\n\nfunc f() {\n  x: u8 = copy a\n", 5, "ожидалось: «}»; стоит конец текста"),
+        // шаг 4
+        ("ir 1\n\nfunc f[]() { }\n", 3, "пустые скобки параметров обобщения"),
+        ("ir 1\n\nstruct P[] { }\n", 3, "пустые скобки параметров обобщения"),
+        (
+            "ir 1\n\nfunc f() {\n  call g[]()\n}\n",
+            4,
+            "пустые скобки аргументов обобщения",
+        ),
+        (
+            "ir 1\n\nfunc f[T](x: T[i64]) { }\n",
+            3,
+            "у параметра типа T нет аргументов обобщения",
+        ),
+        (
+            "ir 1\n\nfunc f[T, U: T]() { }\n",
+            3,
+            "T — параметр типа, а здесь нужен интерфейс",
+        ),
+        (
+            "ir 1\n\nimpl[T] T for P { }\n",
+            3,
+            "перед «for» стоит интерфейс — имя",
+        ),
+        (
+            "ir 1\n\nimpl (i64, i64) for P { }\n",
+            3,
+            "перед «for» стоит интерфейс — имя",
+        ),
+        ("ir 1\n\nimpl P {\n  func m()\n}\n", 5, "ожидалось: «{»"),
+        ("ir 1\n\nimpl P {\n  func a.b() { }\n}\n", 4, "ожидалось: «(»"),
+        ("ir 1\n\ninterface I {\n  x\n}\n", 4, "ожидалось: «}»"),
+        ("ir 1\n\ncopy interface I { }\n", 3, "«struct» или «enum» после «copy»"),
+        ("ir 1\n\nstruct std { }\n", 3, "ожидалось: «.»"),
+        ("ir 1\n\nfunc f[Self]() { }\n", 3, "«Self» — слово текстовой формы"),
+        ("ir 1\n\nfunc f(r: R[uses fs]) { }\n", 3, "ожидалось: «(»"),
+        (
+            "ir 1\n\nfunc f() {\n  call (i64 as std.Eq)(copy x)\n}\n",
+            4,
+            "ожидалось: «.»",
+        ),
+        (
+            "ir 1\n\nfunc f() uses ((i64 as std.Eq)) { }\n",
+            3,
+            "ожидалось: «.»",
+        ),
+        ("ir 1\n\nfunc f[T: Eq or Ord]() { }\n", 3, "ожидалось: «]»"),
         (
             "ir 1 ; заголовок\n; комментарий\n\nfunc f() {\n  ; ещё комментарий\n\n  return copy\n}\n",
             8,
@@ -481,6 +730,14 @@ const NAMES: &[&str] = &[
     "true",
     "false",
     "Array",
+    "interface",
+    "impl",
+    "for",
+    "as",
+    "Self",
+    "without",
+    "std",
+    "and",
     "i8",
     "i16",
     "i32",
@@ -643,18 +900,53 @@ fn constant(r: &mut Rng) -> Const {
     }
 }
 
-fn ty(r: &mut Rng, depth: u32) -> Type {
-    let k = if depth == 0 { r.below(3) } else { r.below(6) };
+/// Шаг 4: имена, видимые в этом месте, — параметры типов и переменные требований. Текст читает
+/// имя по области видимости, поэтому генератор пишет `Type::Param` и `Req::Var` только с этими
+/// именами, а именованные типы, интерфейсы и службы — только с другими.
+#[derive(Clone, Default)]
+struct Scope {
+    types: Vec<String>,
+    reqs: Vec<String>,
+}
+
+/// Имя, которого нет среди `taken`.
+fn ident_not_in(r: &mut Rng, taken: &[String]) -> String {
+    loop {
+        let s = ident(r);
+        if !taken.contains(&s) {
+            return s;
+        }
+    }
+}
+
+/// Имя записи, перечисления или интерфейса: своё или прелюдии `std.…`. Имя прелюдии параметром
+/// не читается, своё — не из параметров типов.
+fn type_ident(r: &mut Rng, sc: &Scope) -> String {
+    if r.one_in(4) {
+        format!("std.{}", ident(r))
+    } else {
+        ident_not_in(r, &sc.types)
+    }
+}
+
+fn ty(r: &mut Rng, sc: &Scope, depth: u32) -> Type {
+    let k = if depth == 0 { r.below(5) } else { r.below(8) };
     match k {
         0 => Type::Scalar(*r.pick(&SCALARS)),
         1 => Type::Unit,
-        2 => Type::Named(ident(r)),
-        3 => {
-            let n = 2 + r.below(3);
-            Type::Tuple((0..n).map(|_| ty(r, depth - 1)).collect())
+        2 => {
+            let name = type_ident(r, sc);
+            Type::Named(name, gen_args(r, sc, depth))
         }
-        4 => {
-            let elem = ty(r, depth - 1);
+        // шаг 4: видимый параметр типа и `Self`
+        3 if !sc.types.is_empty() => Type::Param(r.pick(&sc.types).clone()),
+        3 | 4 => Type::SelfType,
+        5 => {
+            let n = 2 + r.below(3);
+            Type::Tuple((0..n).map(|_| ty(r, sc, depth - 1)).collect())
+        }
+        6 => {
+            let elem = ty(r, sc, depth - 1);
             let len = if r.one_in(4) {
                 u64::MAX
             } else {
@@ -666,8 +958,110 @@ fn ty(r: &mut Rng, depth: u32) -> Type {
         _ => Type::Ref {
             mutable: r.one_in(2),
             source: if r.one_in(3) { Some(ident(r)) } else { None },
-            target: Box::new(ty(r, depth - 1)),
+            target: Box::new(ty(r, sc, depth - 1)),
         },
+    }
+}
+
+/// Шаг 4: аргументы обобщения — типы и наборы требований; на глубине 0 их нет.
+fn gen_args(r: &mut Rng, sc: &Scope, depth: u32) -> Vec<GenArg> {
+    if depth == 0 || !r.one_in(3) {
+        return Vec::new();
+    }
+    let n = 1 + r.below(2);
+    (0..n)
+        .map(|_| {
+            if r.one_in(4) {
+                GenArg::Reqs(reqs(r, sc, depth - 1))
+            } else {
+                GenArg::Type(ty(r, sc, depth - 1))
+            }
+        })
+        .collect()
+}
+
+fn iface_ref(r: &mut Rng, sc: &Scope, depth: u32) -> IfaceRef {
+    let name = type_ident(r, sc);
+    IfaceRef {
+        name,
+        args: gen_args(r, sc, depth),
+    }
+}
+
+/// Шаг 4: требования или запреты.
+fn reqs(r: &mut Rng, sc: &Scope, depth: u32) -> Vec<Req> {
+    let n = r.below(4);
+    (0..n).map(|_| req(r, sc, depth)).collect()
+}
+
+fn req(r: &mut Rng, sc: &Scope, depth: u32) -> Req {
+    match r.below(5) {
+        0 => Req::Crash,
+        1 if !sc.reqs.is_empty() => Req::Var(r.pick(&sc.reqs).clone()),
+        2 if depth > 0 => Req::Method {
+            ty: ty(r, sc, depth - 1),
+            iface: iface_ref(r, sc, depth - 1),
+            method: ident(r),
+        },
+        _ => Req::Name(ident_not_in(r, &sc.reqs)),
+    }
+}
+
+/// Шаг 4: параметры обобщения. Их имена видны во всём списке сразу, как при чтении, и дальше —
+/// до конца объявления: генератор добавляет их в `sc`.
+fn generics(r: &mut Rng, sc: &mut Scope) -> Vec<Generic> {
+    if !r.one_in(3) {
+        return Vec::new();
+    }
+    let n = 1 + r.below(3);
+    let items: Vec<(bool, String)> = (0..n).map(|_| (r.one_in(3), ident(r))).collect();
+    for (is_reqs, name) in &items {
+        if *is_reqs {
+            sc.reqs.push(name.clone());
+        } else {
+            sc.types.push(name.clone());
+        }
+    }
+    items
+        .into_iter()
+        .map(|(is_reqs, name)| {
+            if is_reqs {
+                let without = if r.one_in(2) {
+                    Vec::new()
+                } else {
+                    reqs(r, sc, 1)
+                };
+                Generic::Reqs { name, without }
+            } else {
+                let k = r.below(3);
+                let bounds = (0..k).map(|_| iface_ref(r, sc, 1)).collect();
+                Generic::Type { name, bounds }
+            }
+        })
+        .collect()
+}
+
+/// Шаг 4: кого вызывают — функцию, собственный метод типа или метод интерфейса.
+fn callee(r: &mut Rng, sc: &Scope) -> Callee {
+    match r.below(5) {
+        0 => Callee::Inherent {
+            ty: ty(r, sc, 1),
+            method: ident(r),
+            args: gen_args(r, sc, 1),
+        },
+        1 => Callee::Iface {
+            ty: ty(r, sc, 1),
+            iface: iface_ref(r, sc, 1),
+            method: ident(r),
+            args: gen_args(r, sc, 1),
+        },
+        _ => {
+            let name = func_name(r);
+            Callee::Func {
+                name,
+                args: gen_args(r, sc, 1),
+            }
+        }
     }
 }
 
@@ -722,7 +1116,7 @@ fn args(r: &mut Rng) -> Vec<Arg> {
         .collect()
 }
 
-fn rhs(r: &mut Rng) -> Rhs {
+fn rhs(r: &mut Rng, sc: &Scope) -> Rhs {
     match r.below(7) {
         0 => Rhs::Use(operand(r)),
         1 => {
@@ -741,26 +1135,33 @@ fn rhs(r: &mut Rng) -> Rhs {
             }
         }
         3 => {
-            let func = func_name(r);
+            let callee = callee(r, sc);
             let n = r.below(3);
             Rhs::Call {
-                func,
+                callee,
                 args: operands(r, n),
                 awaited: r.one_in(3),
             }
         }
         4 => {
-            let ty = ident(r);
+            let ty = type_ident(r, sc);
+            let targs = gen_args(r, sc, 1);
             if r.one_in(2) {
                 Rhs::Make {
                     ty,
+                    targs,
                     variant: None,
                     args: Some(args(r)),
                 }
             } else {
                 let variant = Some(ident(r));
                 let args = if r.one_in(2) { None } else { Some(args(r)) };
-                Rhs::Make { ty, variant, args }
+                Rhs::Make {
+                    ty,
+                    targs,
+                    variant,
+                    args,
+                }
             }
         }
         5 => {
@@ -806,34 +1207,37 @@ fn case_label(r: &mut Rng) -> CaseLabel {
     }
 }
 
-fn block(r: &mut Rng, depth: u32) -> Block {
+fn block(r: &mut Rng, sc: &Scope, depth: u32) -> Block {
     let n = r.below(5);
     Block {
-        stmts: (0..n).map(|_| stmt(r, depth)).collect(),
+        stmts: (0..n).map(|_| stmt(r, sc, depth)).collect(),
     }
 }
 
-fn stmt(r: &mut Rng, depth: u32) -> Stmt {
+fn stmt(r: &mut Rng, sc: &Scope, depth: u32) -> Stmt {
     let k = if depth == 0 { r.below(9) } else { r.below(12) };
     match k {
         0 => {
             let name = ident(r);
-            Stmt::Local { name, ty: ty(r, 2) }
+            Stmt::Local {
+                name,
+                ty: ty(r, sc, 2),
+            }
         }
         1 => {
             let name = ident(r);
-            let ty = ty(r, 2);
+            let ty = ty(r, sc, 2);
             Stmt::Define {
                 name,
                 ty,
-                value: rhs(r),
+                value: rhs(r, sc),
             }
         }
         2 => {
             let place = place(r);
             Stmt::Assign {
                 place,
-                value: rhs(r),
+                value: rhs(r, sc),
             }
         }
         3 => match r.below(3) {
@@ -843,10 +1247,10 @@ fn stmt(r: &mut Rng, depth: u32) -> Stmt {
             _ => Stmt::End(ident(r)),
         },
         4 => {
-            let func = func_name(r);
+            let callee = callee(r, sc);
             let n = r.below(3);
             Stmt::Call {
-                func,
+                callee,
                 args: operands(r, n),
                 awaited: r.one_in(3),
             }
@@ -857,8 +1261,8 @@ fn stmt(r: &mut Rng, depth: u32) -> Stmt {
         8 => Stmt::Crash(string(r)),
         9 => {
             let cond = place(r);
-            let then = block(r, depth - 1);
-            let otherwise = block(r, depth - 1);
+            let then = block(r, sc, depth - 1);
+            let otherwise = block(r, sc, depth - 1);
             Stmt::If {
                 cond,
                 then,
@@ -874,14 +1278,14 @@ fn stmt(r: &mut Rng, depth: u32) -> Stmt {
                     let label = case_label(r);
                     Case {
                         label,
-                        body: block(r, depth - 1),
+                        body: block(r, sc, depth - 1),
                     }
                 })
                 .collect();
             let otherwise = if r.one_in(2) {
                 None
             } else {
-                Some(block(r, depth - 1))
+                Some(block(r, sc, depth - 1))
             };
             Stmt::Switch {
                 on,
@@ -893,7 +1297,7 @@ fn stmt(r: &mut Rng, depth: u32) -> Stmt {
         _ => {
             let label = ident(r);
             let head = state(r);
-            let body = block(r, depth - 1);
+            let body = block(r, sc, depth - 1);
             Stmt::Loop {
                 label,
                 head,
@@ -904,29 +1308,76 @@ fn stmt(r: &mut Rng, depth: u32) -> Stmt {
     }
 }
 
-fn fields(r: &mut Rng, min: usize) -> Vec<Field> {
+fn fields(r: &mut Rng, sc: &Scope, min: usize) -> Vec<Field> {
     let n = min + r.below(4);
     (0..n)
         .map(|_| {
             let name = ident(r);
-            Field { name, ty: ty(r, 2) }
+            Field {
+                name,
+                ty: ty(r, sc, 2),
+            }
         })
         .collect()
 }
 
-fn decl(r: &mut Rng) -> Decl {
-    match r.below(4) {
-        0 => {
+/// Функция модуля или, шаг 4, метод интерфейса или реализации: у метода одно имя. Параметры
+/// обобщения функции видны вместе с параметрами объявления, в котором она стоит.
+fn func(r: &mut Rng, outer: &Scope, method: bool) -> Func {
+    let mut sc = outer.clone();
+    let name = if method { ident(r) } else { func_name(r) };
+    let generics = generics(r, &mut sc);
+    let n = r.below(4);
+    let params = (0..n)
+        .map(|_| {
             let name = ident(r);
+            let ty = ty(r, &sc, 2);
+            Param {
+                name,
+                ty,
+                mode: *r.pick(&[Mode::Read, Mode::Mut, Mode::Take]),
+            }
+        })
+        .collect();
+    let result = if r.one_in(3) {
+        Type::Unit
+    } else {
+        ty(r, &sc, 2)
+    };
+    let uses = reqs(r, &sc, 2);
+    let without = if r.one_in(3) {
+        reqs(r, &sc, 2)
+    } else {
+        Vec::new()
+    };
+    Func {
+        name,
+        generics,
+        params,
+        result,
+        uses,
+        without,
+        body: block(r, &sc, 3),
+    }
+}
+
+fn decl(r: &mut Rng) -> Decl {
+    let mut sc = Scope::default();
+    match r.below(6) {
+        0 => {
+            let name = type_ident(r, &sc);
+            let generics = generics(r, &mut sc);
             let copy = r.one_in(2);
             Decl::Struct(StructDecl {
                 name,
+                generics,
                 copy,
-                fields: fields(r, 0),
+                fields: fields(r, &sc, 0),
             })
         }
         1 => {
-            let name = ident(r);
+            let name = type_ident(r, &sc);
+            let generics = generics(r, &mut sc);
             let copy = r.one_in(2);
             let n = r.below(4);
             let variants = (0..n)
@@ -934,48 +1385,67 @@ fn decl(r: &mut Rng) -> Decl {
                     let name = ident(r);
                     let payload = match r.below(3) {
                         0 => Payload::None,
-                        1 => Payload::One(ty(r, 2)),
-                        _ => Payload::Fields(fields(r, 1)),
+                        1 => Payload::One(ty(r, &sc, 2)),
+                        _ => Payload::Fields(fields(r, &sc, 1)),
                     };
                     Variant { name, payload }
                 })
                 .collect();
             Decl::Enum(EnumDecl {
                 name,
+                generics,
                 copy,
                 variants,
             })
         }
-        2 => {
-            let name = func_name(r);
-            let n = r.below(4);
-            let params = (0..n)
-                .map(|_| {
-                    let name = ident(r);
-                    let ty = ty(r, 2);
-                    Param {
-                        name,
-                        ty,
-                        mode: *r.pick(&[Mode::Read, Mode::Mut, Mode::Take]),
-                    }
-                })
-                .collect();
-            let result = if r.one_in(3) { Type::Unit } else { ty(r, 2) };
-            let n = r.below(3);
-            let uses = (0..n).map(|_| ident(r)).collect();
-            Decl::Func(Func {
-                name,
-                params,
-                result,
-                uses,
-                body: block(r, 3),
-            })
-        }
-        _ => {
+        2 => Decl::Func(func(r, &sc, false)),
+        3 => {
             let name = string(r);
             Decl::Test(Test {
                 name,
-                body: block(r, 3),
+                body: block(r, &sc, 3),
+            })
+        }
+        // шаг 4: интерфейс — у метода без реализации по умолчанию тела нет
+        4 => {
+            let name = type_ident(r, &sc);
+            let generics = generics(r, &mut sc);
+            let k = r.below(3);
+            let supers = (0..k).map(|_| iface_ref(r, &sc, 2)).collect();
+            let n = r.below(3);
+            let methods = (0..n)
+                .map(|_| {
+                    let default = r.one_in(2);
+                    let mut func = func(r, &sc, true);
+                    if !default {
+                        func.body = Block::default();
+                    }
+                    IfaceMethod { func, default }
+                })
+                .collect();
+            Decl::Interface(InterfaceDecl {
+                name,
+                generics,
+                supers,
+                methods,
+            })
+        }
+        // шаг 4: реализация интерфейса или собственные методы
+        _ => {
+            let generics = generics(r, &mut sc);
+            let iface = if r.one_in(3) {
+                None
+            } else {
+                Some(iface_ref(r, &sc, 2))
+            };
+            let for_type = ty(r, &sc, 2);
+            let n = r.below(3);
+            let methods = (0..n).map(|_| func(r, &sc, true)).collect();
+            Decl::Impl(ImplDecl {
+                generics,
+                iface,
+                for_type,
+                methods,
             })
         }
     }
