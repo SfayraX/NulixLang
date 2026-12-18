@@ -762,6 +762,23 @@ fn names_must_have_a_text_form() {
 fn step4_records_are_rejected_until_their_parts() {
     let cases: &[(&str, &str)] = &[
         ("interface I { }", "интерфейс I"),
+        (
+            "enum std.Order { Less }",
+            "перечисление std.Order: имя прелюдии",
+        ),
+        ("struct std.P[T] { a: T }", "запись std.P: имя прелюдии"),
+        (
+            "struct P { o: std.Order }",
+            "запись P: тип прелюдии std.Order",
+        ),
+        (
+            "test \"t\" {\n  local w: std.Order\n}",
+            "тест «t»: тип прелюдии std.Order",
+        ),
+        (
+            "func f() {\n  local w: i64\n  w = make std.Order.Less\n}",
+            "функция f: make типа прелюдии std.Order",
+        ),
         ("struct P { }\n\nimpl P { }", "реализация impl"),
         ("struct P[T] { a: T }", "запись P: параметры обобщения"),
         ("enum E[T] { A(T) }", "перечисление E: параметры обобщения"),
@@ -851,6 +868,16 @@ fn step4_records_are_rejected_until_their_parts() {
         },
     ));
     modules.push(("интерфейс std.Copy".to_string(), module(PRELUDE)));
+    // `std.x` у функции — составное имя шага 2 (метод `x` типа `std`), а не имя прелюдии
+    let step2 = module(
+        "ir 1\n\nstruct `std` { }\n\nfunc `std`.x(s: `std`) { }\n\ntest \"t\" {\n  s: `std` = make `std`()\n  call `std`.x(borrow s)\n  drop s\n}\n",
+    );
+    assert_eq!(step4_feature(&step2), None);
+    assert_eq!(verify(&step2), Ok(()));
+    match interp::run_tests(&step2, Limits::default()) {
+        Ok(results) => assert!(results.iter().all(|r| r.stop.is_none()), "{:?}", results),
+        other => panic!("ожидалось исполнение, а вышло {:?}", other),
+    }
     for (what, m) in modules {
         match verify(&m) {
             Err(e)

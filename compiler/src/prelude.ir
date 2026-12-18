@@ -32,6 +32,247 @@ enum std.Order { Less, Equal, Greater }
 
 impl std.Copy for std.Order { }
 
+impl std.Eq for i8 {
+  func eq(self: i8, other: i8) -> bool {
+    t0: bool = eq.i8(copy self, copy other)
+    return copy t0
+  }
+}
+
+impl std.Ord for i8 {
+  func cmp(self: i8, other: i8) -> std.Order {
+    t0: bool = lt.i8(copy self, copy other)
+    if t0 {
+      t1: std.Order = make std.Order.Less
+      return copy t1
+    } else {
+      t2: bool = eq.i8(copy self, copy other)
+      if t2 {
+        t3: std.Order = make std.Order.Equal
+        return copy t3
+      } else {
+        t4: std.Order = make std.Order.Greater
+        return copy t4
+      }
+    }
+  }
+}
+
+impl std.Eq for i16 {
+  func eq(self: i16, other: i16) -> bool {
+    t0: bool = eq.i16(copy self, copy other)
+    return copy t0
+  }
+}
+
+impl std.Ord for i16 {
+  func cmp(self: i16, other: i16) -> std.Order {
+    t0: bool = lt.i16(copy self, copy other)
+    if t0 {
+      t1: std.Order = make std.Order.Less
+      return copy t1
+    } else {
+      t2: bool = eq.i16(copy self, copy other)
+      if t2 {
+        t3: std.Order = make std.Order.Equal
+        return copy t3
+      } else {
+        t4: std.Order = make std.Order.Greater
+        return copy t4
+      }
+    }
+  }
+}
+
+impl std.Eq for i32 {
+  func eq(self: i32, other: i32) -> bool {
+    t0: bool = eq.i32(copy self, copy other)
+    return copy t0
+  }
+}
+
+impl std.Ord for i32 {
+  func cmp(self: i32, other: i32) -> std.Order {
+    t0: bool = lt.i32(copy self, copy other)
+    if t0 {
+      t1: std.Order = make std.Order.Less
+      return copy t1
+    } else {
+      t2: bool = eq.i32(copy self, copy other)
+      if t2 {
+        t3: std.Order = make std.Order.Equal
+        return copy t3
+      } else {
+        t4: std.Order = make std.Order.Greater
+        return copy t4
+      }
+    }
+  }
+}
+
+impl std.Eq for i64 {
+  func eq(self: i64, other: i64) -> bool {
+    t0: bool = eq.i64(copy self, copy other)
+    return copy t0
+  }
+}
+
+impl std.Ord for i64 {
+  func cmp(self: i64, other: i64) -> std.Order {
+    t0: bool = lt.i64(copy self, copy other)
+    if t0 {
+      t1: std.Order = make std.Order.Less
+      return copy t1
+    } else {
+      t2: bool = eq.i64(copy self, copy other)
+      if t2 {
+        t3: std.Order = make std.Order.Equal
+        return copy t3
+      } else {
+        t4: std.Order = make std.Order.Greater
+        return copy t4
+      }
+    }
+  }
+}
+
+impl std.Eq for u8 {
+  func eq(self: u8, other: u8) -> bool {
+    t0: bool = eq.u8(copy self, copy other)
+    return copy t0
+  }
+}
+
+impl std.Ord for u8 {
+  func cmp(self: u8, other: u8) -> std.Order {
+    t0: bool = lt.u8(copy self, copy other)
+    if t0 {
+      t1: std.Order = make std.Order.Less
+      return copy t1
+    } else {
+      t2: bool = eq.u8(copy self, copy other)
+      if t2 {
+        t3: std.Order = make std.Order.Equal
+        return copy t3
+      } else {
+        t4: std.Order = make std.Order.Greater
+        return copy t4
+      }
+    }
+  }
+}
+
+impl std.Eq for u16 {
+  func eq(self: u16, other: u16) -> bool {
+    t0: bool = eq.u16(copy self, copy other)
+    return copy t0
+  }
+}
+
+impl std.Ord for u16 {
+  func cmp(self: u16, other: u16) -> std.Order {
+    t0: bool = lt.u16(copy self, copy other)
+    if t0 {
+      t1: std.Order = make std.Order.Less
+      return copy t1
+    } else {
+      t2: bool = eq.u16(copy self, copy other)
+      if t2 {
+        t3: std.Order = make std.Order.Equal
+        return copy t3
+      } else {
+        t4: std.Order = make std.Order.Greater
+        return copy t4
+      }
+    }
+  }
+}
+
+impl std.Eq for u32 {
+  func eq(self: u32, other: u32) -> bool {
+    t0: bool = eq.u32(copy self, copy other)
+    return copy t0
+  }
+}
+
+impl std.Ord for u32 {
+  func cmp(self: u32, other: u32) -> std.Order {
+    t0: bool = lt.u32(copy self, copy other)
+    if t0 {
+      t1: std.Order = make std.Order.Less
+      return copy t1
+    } else {
+      t2: bool = eq.u32(copy self, copy other)
+      if t2 {
+        t3: std.Order = make std.Order.Equal
+        return copy t3
+      } else {
+        t4: std.Order = make std.Order.Greater
+        return copy t4
+      }
+    }
+  }
+}
+
+impl std.Eq for u64 {
+  func eq(self: u64, other: u64) -> bool {
+    t0: bool = eq.u64(copy self, copy other)
+    return copy t0
+  }
+}
+
+impl std.Ord for u64 {
+  func cmp(self: u64, other: u64) -> std.Order {
+    t0: bool = lt.u64(copy self, copy other)
+    if t0 {
+      t1: std.Order = make std.Order.Less
+      return copy t1
+    } else {
+      t2: bool = eq.u64(copy self, copy other)
+      if t2 {
+        t3: std.Order = make std.Order.Equal
+        return copy t3
+      } else {
+        t4: std.Order = make std.Order.Greater
+        return copy t4
+      }
+    }
+  }
+}
+
+impl std.Eq for char {
+  func eq(self: char, other: char) -> bool {
+    t0: bool = eq.char(copy self, copy other)
+    return copy t0
+  }
+}
+
+impl std.Ord for char {
+  func cmp(self: char, other: char) -> std.Order {
+    t0: bool = lt.char(copy self, copy other)
+    if t0 {
+      t1: std.Order = make std.Order.Less
+      return copy t1
+    } else {
+      t2: bool = eq.char(copy self, copy other)
+      if t2 {
+        t3: std.Order = make std.Order.Equal
+        return copy t3
+      } else {
+        t4: std.Order = make std.Order.Greater
+        return copy t4
+      }
+    }
+  }
+}
+
+impl std.Eq for bool {
+  func eq(self: bool, other: bool) -> bool {
+    t0: bool = eq.bool(copy self, copy other)
+    return copy t0
+  }
+}
+
 interface std.Drop {
   func `drop`(self: Self mut)
 }

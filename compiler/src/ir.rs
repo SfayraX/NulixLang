@@ -24,11 +24,23 @@ pub const VERSION: u32 = 1;
 /// Модуль прелюдии шага 4 в текстовой форме IR — отдельный модуль пакета `std`
 /// (`spec/core-interfaces.md`, разделы 3, 4 и 6): языковые интерфейсы `std.Copy`, `std.From`,
 /// `std.Eq`, `std.Ord` и `std.Drop`, перечисления `std.Option`, `std.Result` и `std.Order` и
-/// реализации, которые называет план: `Copy` у `Option[T]` и `Result[T, E]` при простых
-/// аргументах и у `Order`, а также `From`, приводящий тип к самому себе. Пока модуль написан
-/// вручную; в части 5 шага его даст перевод прелюдии на Nulix. Реализации `Eq` и `Ord` у
-/// скаляров придут в части 2, вместе с исполнением.
+/// реализации из плана. Это `Copy` у `Option[T]` и `Result[T, E]` при простых аргументах,
+/// `From`, приводящий тип к самому себе, `Eq` у целых, `char` и `bool` и `Ord` у целых и
+/// `char`, а также `Copy` у `Order`: её требует пример `max` из раздела 4 плана, где значение
+/// `Order` не уничтожается. Пока модуль написан вручную; в части 5 шага его даст перевод
+/// прелюдии на Nulix.
 pub const PRELUDE: &str = include_str!("prelude.ir");
+
+/// Приставка имён прелюдии: программа называет её объявления `std.Option`, `std.Ord`
+/// (`spec/core-interfaces.md`, раздел 4).
+pub const STD_PREFIX: &str = "std.";
+
+/// Имя записи, перечисления или интерфейса прелюдии — `std.Option`. Имя функции `std.x` — не
+/// имя прелюдии, а составное имя функции шага 2: метод `x` типа `std`.
+pub fn is_prelude_name(name: &str) -> bool {
+    name.strip_prefix(STD_PREFIX)
+        .is_some_and(|rest| !rest.is_empty())
+}
 
 /// Модуль: версия IR и объявления по порядку.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,14 +125,6 @@ pub enum Generic {
     Reqs { name: String, without: Vec<Req> },
 }
 
-impl Generic {
-    pub fn name(&self) -> &str {
-        match self {
-            Generic::Type { name, .. } | Generic::Reqs { name, .. } => name,
-        }
-    }
-}
-
 /// Шаг 4: интерфейс с аргументами — ограничение, требуемый интерфейс или интерфейс реализации:
 /// `From[i64]`.
 #[derive(Debug, Clone, PartialEq)]
@@ -163,8 +167,9 @@ pub struct InterfaceDecl {
     pub methods: Vec<IfaceMethod>,
 }
 
-/// Метод интерфейса. Без реализации по умолчанию (`default == false`) тела нет: `func.body`
-/// пусто и ничего не значит.
+/// Метод интерфейса. С реализацией по умолчанию (`default`) её тело — `func.body`; без неё у
+/// метода только заголовок, а `func.body` пусто. Текстовая форма тела у такого метода не пишет,
+/// поэтому метод без реализации по умолчанию, но с телом, текстом не записать.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IfaceMethod {
     pub func: Func,
@@ -622,18 +627,21 @@ pub fn step4_feature(m: &Module) -> Option<String> {
             Decl::Impl(_) => return Some("реализация impl".to_string()),
             Decl::Struct(s) => (
                 format!("запись {}", s.name),
-                generics_feature(&s.generics)
+                name_feature(&s.name)
+                    .or_else(|| generics_feature(&s.generics))
                     .or_else(|| s.fields.iter().find_map(|f| type_feature(&f.ty))),
             ),
             Decl::Enum(e) => (
                 format!("перечисление {}", e.name),
-                generics_feature(&e.generics).or_else(|| {
-                    e.variants.iter().find_map(|v| match &v.payload {
-                        Payload::None => None,
-                        Payload::One(t) => type_feature(t),
-                        Payload::Fields(fs) => fs.iter().find_map(|f| type_feature(&f.ty)),
-                    })
-                }),
+                name_feature(&e.name)
+                    .or_else(|| generics_feature(&e.generics))
+                    .or_else(|| {
+                        e.variants.iter().find_map(|v| match &v.payload {
+                            Payload::None => None,
+                            Payload::One(t) => type_feature(t),
+                            Payload::Fields(fs) => fs.iter().find_map(|f| type_feature(&f.ty)),
+                        })
+                    }),
             ),
             Decl::Func(f) => (format!("функция {}", f.name), func_feature(f)),
             Decl::Test(t) => (format!("тест «{}»", t.name), block_feature(&t.body)),
@@ -643,6 +651,15 @@ pub fn step4_feature(m: &Module) -> Option<String> {
         }
     }
     None
+}
+
+/// Объявление с именем прелюдии: в шаге 4 его объявляет только модуль прелюдии.
+fn name_feature(name: &str) -> Option<String> {
+    if is_prelude_name(name) {
+        Some("имя прелюдии".to_string())
+    } else {
+        None
+    }
 }
 
 fn generics_feature(g: &[Generic]) -> Option<String> {
@@ -655,6 +672,7 @@ fn generics_feature(g: &[Generic]) -> Option<String> {
 
 fn type_feature(t: &Type) -> Option<String> {
     match t {
+        Type::Named(n, _) if is_prelude_name(n) => Some(format!("тип прелюдии {}", n)),
         Type::Named(_, args) if !args.is_empty() => Some("аргументы обобщения у типа".to_string()),
         Type::Param(_) => Some("параметр типа".to_string()),
         Type::SelfType => Some("Self".to_string()),
@@ -703,6 +721,7 @@ fn callee_feature(c: &Callee) -> Option<String> {
 fn rhs_feature(r: &Rhs) -> Option<String> {
     match r {
         Rhs::Call { callee, .. } => callee_feature(callee),
+        Rhs::Make { ty, .. } if is_prelude_name(ty) => Some(format!("make типа прелюдии {}", ty)),
         Rhs::Make { targs, .. } if !targs.is_empty() => {
             Some("аргументы обобщения у make".to_string())
         }

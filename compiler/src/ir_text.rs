@@ -5,7 +5,7 @@
 //! Шаг 4: параметры обобщения читаются по области видимости — имя параметра типа в месте типа
 //! и имя переменной требований в требованиях. Поэтому без потерь записывается модуль, где
 //! параметр назван только в своей области и не делит имя с типом, интерфейсом или службой,
-//! которые названы в ней.
+//! которые названы в ней, а у метода интерфейса без реализации по умолчанию нет тела.
 //! Чтение допускает любые пробелы и переводы строк и комментарии от `;` до конца строки.
 //! Имя пишется в обратных кавычках, если оно не из букв, цифр и `_`, начинается с цифры или
 //! совпадает со словом формы или с именем скаляра: `` `copy` ``. Описание формы —
@@ -13,6 +13,7 @@
 
 use crate::ir::*;
 use crate::lexer::{ident_cont, ident_start};
+use std::collections::HashMap;
 
 /// Слова текстовой формы. Имена с таким написанием пишутся в обратных кавычках.
 const WORDS: &[&str] = &[
@@ -64,12 +65,6 @@ const WORDS: &[&str] = &[
     "std",
 ];
 
-/// Приставка имён прелюдии: её объявления — модуль IR пакета `std`, и программа называет их
-/// `std.Option`, `std.Ord` (`spec/core-interfaces.md`, раздел 4). `std` — слово формы, поэтому
-/// после `std.` стоит ровно одно имя, и `make std.Order.Less` читается однозначно: тип
-/// `std.Order`, вариант `Less`.
-const STD: &str = "std.";
-
 fn reserved(s: &str) -> bool {
     WORDS.contains(&s) || Scalar::from_name(s).is_some()
 }
@@ -109,10 +104,12 @@ fn func_name(s: &str) -> String {
     s.split('.').map(name).collect::<Vec<_>>().join(".")
 }
 
-/// Имя записи, перечисления или интерфейса: своё или прелюдии — `std.Option`.
+/// Имя записи, перечисления или интерфейса: своё или прелюдии — `std.Option`. `std` — слово
+/// формы, поэтому после `std.` стоит ровно одно имя, и `make std.Order.Less` читается однозначно:
+/// тип `std.Order`, вариант `Less`.
 fn type_name(s: &str) -> String {
-    match s.strip_prefix(STD) {
-        Some(rest) if !rest.is_empty() => format!("{}{}", STD, name(rest)),
+    match s.strip_prefix(STD_PREFIX) {
+        Some(rest) if is_prelude_name(s) => format!("{}{}", STD_PREFIX, name(rest)),
         _ => name(s),
     }
 }
@@ -861,8 +858,8 @@ pub fn parse(text: &str) -> Res<Module> {
     let mut p = Parser {
         toks: lex(text)?,
         pos: 0,
-        types: Vec::new(),
-        reqs: Vec::new(),
+        types: Scope::default(),
+        reqs: Scope::default(),
     };
     p.module()
 }
@@ -872,10 +869,48 @@ struct Parser {
     pos: usize,
     /// Шаг 4: параметры типов, видимые в этом месте, — имя среди них читается как параметр,
     /// а не как объявленный тип. Параметр виден во всём объявлении, где объявлен.
-    types: Vec<String>,
+    types: Scope,
     /// Шаг 4: видимые переменные требований — имя среди них в требованиях читается как
     /// переменная, а не как служба.
-    reqs: Vec<String>,
+    reqs: Scope,
+}
+
+/// Шаг 4: имена, видимые в этом месте, в порядке объявления. Имя ищется по таблице, а не
+/// перебором: иначе объявление с N параметрами и N обращениями к ним читалось бы за квадрат
+/// от N. Одно имя может быть объявлено дважды — таблица считает повторы.
+#[derive(Default)]
+struct Scope {
+    names: Vec<String>,
+    count: HashMap<String, usize>,
+}
+
+impl Scope {
+    fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    fn push(&mut self, name: String) {
+        *self.count.entry(name.clone()).or_insert(0) += 1;
+        self.names.push(name);
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.count.contains_key(name)
+    }
+
+    /// Снимает имена, объявленные после первых `len`.
+    fn truncate(&mut self, len: usize) {
+        while self.names.len() > len {
+            if let Some(name) = self.names.pop() {
+                match self.count.get_mut(&name) {
+                    Some(n) if *n > 1 => *n -= 1,
+                    _ => {
+                        self.count.remove(&name);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Где стоит функция: в модуле, в интерфейсе — там у метода может не быть тела — или
@@ -1008,7 +1043,7 @@ impl Parser {
     fn type_name(&mut self) -> Res<String> {
         if self.eat_word("std") {
             self.expect_punct(".")?;
-            return Ok(format!("{}{}", STD, self.name()?));
+            return Ok(format!("{}{}", STD_PREFIX, self.name()?));
         }
         self.name()
     }

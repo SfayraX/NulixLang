@@ -1,9 +1,10 @@
 //! Текстовая форма IR: запись и обратное чтение без потерь.
 //!
-//! Проверяется: канонические тексты читаются и записываются обратно буква в букву; примеры IR
-//! из `spec/ir-core.md` записаны в канонической форме; случайные модули переживают запись и
-//! чтение без изменений; раскладка и комментарии на прочитанное не влияют; неверный текст
-//! отвергается с номером строки.
+//! Проверяется: канонические тексты и модуль прелюдии читаются и записываются обратно буква в
+//! букву; примеры IR из `spec/ir-core.md` и `spec/core-interfaces.md` записаны в канонической
+//! форме; имена шага 4 читаются по области видимости; случайные модули, в том числе с записями
+//! шага 4, переживают запись и чтение без изменений; раскладка и комментарии на прочитанное не
+//! влияют; неверный текст отвергается с номером строки.
 
 use nulixc::ir::*;
 use nulixc::ir_text::{parse, print};
@@ -377,7 +378,8 @@ test "обобщения" {
 
 /// Шаг 4: имена в обратных кавычках там, где их читают по области видимости. Параметр типа
 /// `` `std` `` — не приставка прелюдии, `` `crash` `` в требованиях — переменная, а `crash` —
-/// свойство; у метода одно имя, хоть и с точкой; `and` — имя, а не слово формы.
+/// свойство; у метода одно имя, хоть и с точкой; `and` — имя, а не слово формы; `std.Order` без
+/// кавычек — тип прелюдии, даже рядом с параметром `` `std.Order` ``.
 const STEP4_NAMES: &str = r##"ir 1
 
 struct `std` { x: i64 }
@@ -396,6 +398,10 @@ func `std`.new[T: and and and, uses `crash`, uses T](x: `std`, y: T take) -> `T 
   call (std.`std`).`m n`[uses (`crash`)]()
   return move t0
 }
+
+struct `T y`[`std.Order`] { a: std.Order, b: `std.Order` }
+
+func g[`std.Eq`, T: std.Eq](x: `std.Eq`) { }
 "##;
 
 #[test]
@@ -460,12 +466,29 @@ fn step4_names_are_read_by_scope() {
         ]
     );
     assert_eq!(f.without, [Req::Name("std".to_string())]);
+    // имя прелюдии параметром не бывает, даже если параметр назван так же
+    let Decl::Struct(s) = &m.decls[5] else {
+        panic!("шестое объявление — запись");
+    };
+    assert_eq!(
+        s.fields[0].ty,
+        Type::Named("std.Order".to_string(), Vec::new())
+    );
+    assert_eq!(s.fields[1].ty, Type::Param("std.Order".to_string()));
+    let Decl::Func(g) = &m.decls[6] else {
+        panic!("седьмое объявление — функция");
+    };
+    let Generic::Type { bounds, .. } = &g.generics[1] else {
+        panic!("второй параметр — параметр типа");
+    };
+    assert_eq!(bounds[0].name, "std.Eq");
+    assert_eq!(g.params[0].ty, Type::Param("std.Eq".to_string()));
     // вне объявления параметры не видны: тот же текст — объявленный тип
-    let outside = parse("ir 1\n\nfunc g(y: T) { }\n").unwrap();
-    let Decl::Func(g) = &outside.decls[0] else {
+    let outside = parse("ir 1\n\nfunc h(y: T) { }\n").unwrap();
+    let Decl::Func(h) = &outside.decls[0] else {
         panic!("функция");
     };
-    assert_eq!(g.params[0].ty, Type::Named("T".to_string(), Vec::new()));
+    assert_eq!(h.params[0].ty, Type::Named("T".to_string(), Vec::new()));
 }
 
 /// Примеры IR в документах. Пример без заголовка `ir 1` — объявления модуля: заголовок
