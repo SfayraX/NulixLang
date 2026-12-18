@@ -379,7 +379,8 @@ test "обобщения" {
 /// Шаг 4: имена в обратных кавычках там, где их читают по области видимости. Параметр типа
 /// `` `std` `` — не приставка прелюдии, `` `crash` `` в требованиях — переменная, а `crash` —
 /// свойство; у метода одно имя, хоть и с точкой; `and` — имя, а не слово формы; `std.Order` без
-/// кавычек — тип прелюдии, даже рядом с параметром `` `std.Order` ``.
+/// кавычек — тип прелюдии, даже рядом с параметром `` `std.Order` ``; параметр реализации виден
+/// и после метода, который объявил параметр с тем же именем.
 const STEP4_NAMES: &str = r##"ir 1
 
 struct `std` { x: i64 }
@@ -402,6 +403,11 @@ func `std`.new[T: and and and, uses `crash`, uses T](x: `std`, y: T take) -> `T 
 struct `T y`[`std.Order`] { a: std.Order, b: `std.Order` }
 
 func g[`std.Eq`, T: std.Eq](x: `std.Eq`) { }
+
+impl[T] X {
+  func a[T]() { }
+  func b(x: T) { }
+}
 "##;
 
 #[test]
@@ -483,6 +489,12 @@ fn step4_names_are_read_by_scope() {
     };
     assert_eq!(bounds[0].name, "std.Eq");
     assert_eq!(g.params[0].ty, Type::Param("std.Eq".to_string()));
+    // параметр метода с тем же именем, что у параметра реализации, снимается с концом метода,
+    // а параметр реализации остаётся виден
+    let Decl::Impl(im) = &m.decls[7] else {
+        panic!("восьмое объявление — реализация");
+    };
+    assert_eq!(im.methods[1].params[0].ty, Type::Param("T".to_string()));
     // вне объявления параметры не видны: тот же текст — объявленный тип
     let outside = parse("ir 1\n\nfunc h(y: T) { }\n").unwrap();
     let Decl::Func(h) = &outside.decls[0] else {
