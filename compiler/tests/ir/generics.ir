@@ -349,6 +349,29 @@ impl std.Copy for Foo[uses (fs)] { }
 
 struct Holder[uses E] { f: Foo[uses (E)], t: Tok }
 
+enum Both[A, B] { Two(a: A, b: B), Zero }
+
+interface Same {
+  func same(self: Self) -> i64
+}
+
+impl[T] Same for Mix[T, T] {
+  func same(self: Mix[T, T]) -> i64 {
+    return const 1
+  }
+}
+
+interface Near[X] {
+  func near(self: Self, other: X) -> i64 uses (crash)
+}
+
+impl Near[Self] for Point {
+  func near(self: Point, other: Point) -> i64 uses (crash) {
+    t0: i64 = sub.i64(copy self.x, copy other.x)
+    return copy t0
+  }
+}
+
 func id[T](x: T take) -> T {
   return move x
 }
@@ -381,6 +404,12 @@ interface Tag {
 impl[T: Holds[Self]] Tag for Wrap[T] {
   func tag(self: Wrap[T]) -> i64 {
     return const 1
+  }
+}
+
+impl[T: Holds[Self]] Wrap[T] {
+  func own_tag(self: Wrap[T]) -> i64 {
+    return const 2
   }
 }
 
@@ -789,4 +818,44 @@ test "простота Result" {
   w: std.Order = make std.Order.Less
   o: std.Result[Flag, std.Order] = make std.Result[Flag, std.Order].Err(copy w)
   o2: std.Result[Flag, std.Order] = copy o
+}
+
+test "частично перемещённый вариант с параметрами" {
+  t: Tok = make Tok(id: const 1)
+  b: Both[Tok, i64] = make Both[Tok, i64].Two(a: move t, b: const 2)
+  switch b {
+    case Two {
+      u: Tok = move b.Two.a
+      drop u
+    }
+    case Zero {
+      drop b
+    }
+  }
+}
+
+test "параметр реализации встречается дважды" {
+  a: Router[uses (net, fs)] = make Router[uses (net, fs)](hits: const 1)
+  b: Router[uses (fs, net)] = make Router[uses (fs, net)](hits: const 2)
+  m: Mix[Router[uses (net, fs)], Router[uses (fs, net)]] = make Mix[Router[uses (net, fs)], Router[uses (fs, net)]](a: move a, b: move b)
+  t0: i64 = call (Mix[Router[uses (net, fs)], Router[uses (fs, net)]] as Same).same(borrow m)
+  t1: bool = eq.i64(copy t0, const 1)
+  call check(copy t1)
+  drop m
+}
+
+test "Self в ограничении собственной реализации" {
+  w: Wrap[i64] = make Wrap[i64](inner: const 1)
+  t0: i64 = call (Wrap[i64]).own_tag(borrow w)
+  t1: bool = eq.i64(copy t0, const 2)
+  call check(copy t1)
+  drop w
+}
+
+test "Self в аргументе интерфейса" {
+  p: Point = make Point(x: const 5, y: const 0)
+  q: Point = make Point(x: const 2, y: const 0)
+  t0: i64 = call (Point as Near[Point]).near(borrow p, borrow q)
+  t1: bool = eq.i64(copy t0, const 3)
+  call check(copy t1)
 }

@@ -83,7 +83,7 @@ pub enum Stop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Сколько шагов можно сделать. Шаг — одна выполненная инструкция; каждый следующий проход
-    /// цикла — тоже шаг.
+    /// цикла — тоже шаг, как и каждый узел типа, построенного подстановкой (шаг 4).
     pub steps: u64,
     /// Наибольшая глубина вызовов; глубже — авария «переполнение стека».
     pub depth: usize,
@@ -185,7 +185,7 @@ fn block_depth(m: &Module) -> usize {
 pub fn run_tests(m: &Module, limits: Limits) -> Result<Vec<TestResult>, Stop> {
     let m = m.clone();
     crate::stack::run_with(stack_for(&m, &limits), move || {
-        let prog = Program::new(prelude()?, &m)?;
+        let prog = Program::new(prelude()?, &m, limits.steps)?;
         let mut results = Vec::new();
         for d in &m.decls {
             if let Decl::Test(t) = d {
@@ -207,7 +207,7 @@ pub fn call(m: &Module, func: &str, args: Vec<Value>, limits: Limits) -> Result<
     let m = m.clone();
     let func = func.to_string();
     crate::stack::run_with(stack_for(&m, &limits), move || {
-        let prog = Program::new(prelude()?, &m)?;
+        let prog = Program::new(prelude()?, &m, limits.steps)?;
         let mut machine = Machine::new(&prog, limits);
         machine.call_with_values(&func, args)
     })
@@ -228,7 +228,7 @@ pub fn call_cancelled_at(
     let m = m.clone();
     let func = func.to_string();
     crate::stack::run_with(stack_for(&m, &limits), move || {
-        let prog = Program::new(prelude()?, &m)?;
+        let prog = Program::new(prelude()?, &m, limits.steps)?;
         let mut machine = Machine::new(&prog, limits);
         machine.cancel_at = Some(at);
         machine.call_with_values(&func, args)
@@ -742,6 +742,7 @@ fn unify<'a>(pat: &'a Type, ty: &'a Type, s: &mut Subst, later: &mut Later<'a>) 
                 true
             }
         },
+        (Type::SelfType, _) => s.self_ty.as_ref().is_some_and(|t| same_type(t, ty)),
         (Type::Named(a, xs), Type::Named(b, ys)) => {
             a == b
                 && xs.len() == ys.len()
@@ -866,6 +867,33 @@ fn same_set(a: &[Req], b: &[Req]) -> bool {
         && b.iter().all(|y| a.iter().any(|x| same_req(x, y)))
 }
 
+/// Есть ли в типе `Self`.
+fn has_self(t: &Type) -> bool {
+    let in_args = |args: &[GenArg]| {
+        args.iter().any(|a| match a {
+            GenArg::Type(t) => has_self(t),
+            GenArg::Reqs(r) => r.iter().any(|q| match q {
+                Req::Method { ty, iface, .. } => {
+                    has_self(ty)
+                        || iface
+                            .args
+                            .iter()
+                            .any(|a| matches!(a, GenArg::Type(t) if has_self(t)))
+                }
+                Req::Name(_) | Req::Crash | Req::Var(_) => false,
+            }),
+        })
+    };
+    match t {
+        Type::SelfType => true,
+        Type::Scalar(_) | Type::Unit | Type::Param(_) => false,
+        Type::Tuple(ts) => ts.iter().any(has_self),
+        Type::Array(t, _) => has_self(t),
+        Type::Ref { target, .. } => has_self(target),
+        Type::Named(_, args) => in_args(args),
+    }
+}
+
 /// Есть ли в типе что подставлять: параметр типа, `Self` или переменная требований.
 fn has_params(t: &Type) -> bool {
     match t {
@@ -962,14 +990,21 @@ struct Program<'m> {
     /// Собственные методы типов.
     inherent: Vec<&'m ImplDecl>,
     /// Найденные реализации: интерфейс с аргументами и тип — что найдено («найденное
-    /// запоминает», план, раздел 4).
-    found: RefCell<HashMap<(IfaceRef, Type), Lookup<'m>>>,
+    /// запоминает», план, раздел 4) и сколько уровней поиска на это нужно: предел глубины не
+    /// зависит от того, что запомнено раньше.
+    found: RefCell<HashMap<(IfaceRef, Type), (Lookup<'m>, usize)>>,
     /// Реализации, которые ищутся сейчас: поиск, который требует сам себя, — неверный IR, как
     /// и поиск глубже `IMPL_DEPTH`. Сюда же встаёт проверка полей обобщённого типа со словом
     /// `copy`.
     searching: RefCell<Vec<(IfaceRef, Type)>>,
-    /// Обобщённые типы со словом `copy`, чьи поля при этих аргументах проверены: простые.
-    copy_checked: RefCell<HashSet<Type>>,
+    /// Самый глубокий уровень, до которого дошёл поиск, идущий сейчас.
+    reach: Cell<usize>,
+    /// Сколько шагов осталось — у загрузки программы, а потом у каждого теста или вызова свой
+    /// бюджет. Он здесь, а не в `Machine`, потому что типы строит и поиск реализаций.
+    steps: Cell<u64>,
+    /// Обобщённые типы со словом `copy`, чьи поля при этих аргументах проверены: простые. И
+    /// сколько уровней поиска на это нужно.
+    copy_checked: RefCell<HashMap<Type, usize>>,
     /// `std.Copy` без аргументов — ключ поиска простоты.
     copy_iface: IfaceRef,
 }
@@ -977,6 +1012,10 @@ struct Program<'m> {
 /// Предел глубины поиска реализаций: превышение — неверный IR, как E0275 в Rust (план,
 /// раздел 3). 128 — как `recursion_limit` у rustc по умолчанию.
 const IMPL_DEPTH: usize = 128;
+
+/// Предел узлов одного типа, построенного подстановкой: превышение — неверный IR, как у rustc
+/// с пределом длины типа. Действует и там, где бюджета шагов нет, — в `nulixc run`.
+const TYPE_NODES: u64 = 1 << 20;
 
 fn payload_types(p: &Payload) -> Vec<&Type> {
     match p {
@@ -1028,7 +1067,8 @@ fn no_ref(t: &Type, what: &str) -> Result<(), Stop> {
 const COPY: &str = "std.Copy";
 
 impl<'m> Program<'m> {
-    fn new(prelude: &'m Module, m: &'m Module) -> Result<Program<'m>, Stop> {
+    /// `steps` — бюджет самой загрузки: проверка простоты строит типы подстановкой.
+    fn new(prelude: &'m Module, m: &'m Module, steps: u64) -> Result<Program<'m>, Stop> {
         for module in [prelude, m] {
             if module.version != VERSION {
                 return invalid(format!("версия IR {} не поддерживается", module.version));
@@ -1043,7 +1083,9 @@ impl<'m> Program<'m> {
             inherent: Vec::new(),
             found: RefCell::new(HashMap::new()),
             searching: RefCell::new(Vec::new()),
-            copy_checked: RefCell::new(HashSet::new()),
+            reach: Cell::new(0),
+            steps: Cell::new(steps),
+            copy_checked: RefCell::new(HashMap::new()),
             copy_iface: IfaceRef {
                 name: COPY.to_string(),
                 args: Vec::new(),
@@ -1182,11 +1224,78 @@ impl<'m> Program<'m> {
             }
             Decl::Impl(im) => {
                 let what = ImplWhat(im);
+                if has_self(&im.for_type) {
+                    return invalid(format!("{}: Self в типе, для которого она написана", what));
+                }
                 distinct(&im.generics, &[], &what)?;
                 distinct_methods(im.methods.iter(), &im.generics, &what)
             }
             Decl::Test(_) => Ok(()),
         }
+    }
+
+    /// Начало теста или вызова: свой бюджет и ничего запомненного. Шаги, потраченные на поиск
+    /// реализаций, не зависят от того, что исполнялось раньше.
+    fn start(&self, steps: u64) {
+        self.steps.set(steps);
+        self.found.borrow_mut().clear();
+        self.copy_checked.borrow_mut().clear();
+    }
+
+    /// Строит подстановкой то, чьи узлы списываются с бюджета по ходу: если шагов не хватит или
+    /// узлов больше `TYPE_NODES`, строить дальше не нужно, и память не растёт.
+    fn within<T>(&self, build: impl FnOnce(&mut u64) -> Option<T>) -> Result<T, Stop> {
+        let steps = self.steps.get();
+        let limit = steps.min(TYPE_NODES);
+        let mut left = limit;
+        match build(&mut left) {
+            Some(built) => {
+                self.steps.set(steps - (limit - left));
+                Ok(built)
+            }
+            None if steps <= TYPE_NODES => {
+                self.steps.set(0);
+                Err(Stop::OutOfSteps)
+            }
+            None => match self.searching.borrow().first() {
+                Some((i, t)) => invalid(format!(
+                    "поиск реализации {} для {} строит тип больше {} узлов",
+                    ir_text::iface_ref(i),
+                    ir_text::ty(t),
+                    TYPE_NODES
+                )),
+                None => invalid(format!(
+                    "подстановка строит тип больше {} узлов",
+                    TYPE_NODES
+                )),
+            },
+        }
+    }
+
+    /// Тип после подстановки; построенное — шаги бюджета.
+    fn subst_ty<'t>(&self, sub: &Subst, t: &'t Type) -> Result<Cow<'t, Type>, Stop> {
+        if sub.is_empty() || !has_params(t) {
+            return Ok(Cow::Borrowed(t));
+        }
+        self.within(|left| sub.apply_in(t, left)).map(Cow::Owned)
+    }
+
+    /// Аргументы обобщения после подстановки; построенное — шаги бюджета.
+    fn subst_args<'a>(&self, sub: &Subst, args: &'a [GenArg]) -> Result<Cow<'a, [GenArg]>, Stop> {
+        if sub.is_empty() || !args_have_params(args) {
+            return Ok(Cow::Borrowed(args));
+        }
+        self.within(|left| sub.args_in(args, left)).map(Cow::Owned)
+    }
+
+    fn subst_iface<'a>(&self, sub: &Subst, i: &'a IfaceRef) -> Result<Cow<'a, IfaceRef>, Stop> {
+        Ok(match self.subst_args(sub, &i.args)? {
+            Cow::Borrowed(_) => Cow::Borrowed(i),
+            Cow::Owned(args) => Cow::Owned(IfaceRef {
+                name: i.name.clone(),
+                args,
+            }),
+        })
     }
 
     fn is_type(&self, name: &str) -> bool {
@@ -1202,7 +1311,8 @@ impl<'m> Program<'m> {
     }
 
     /// Тип записан правильно: все имена типов объявлены, аргументов обобщения столько, сколько
-    /// параметров, параметров типов и `Self` после подстановки не осталось, ссылок нет.
+    /// параметров, ограничения параметров выполнены, параметров типов и `Self` после
+    /// подстановки не осталось, ссылок нет.
     fn check_type(&self, t: &Type) -> Result<(), Stop> {
         match t {
             Type::Scalar(_) | Type::Unit => Ok(()),
@@ -1213,10 +1323,17 @@ impl<'m> Program<'m> {
                     if let Err(e) = check_args(g, args) {
                         return invalid(format!("тип {}: {}", ir_text::ty(t), e));
                     }
-                    args.iter().try_for_each(|a| match a {
-                        GenArg::Type(t) => self.check_type(t),
-                        GenArg::Reqs(_) => Ok(()),
-                    })
+                    for a in args {
+                        if let GenArg::Type(t) = a {
+                            self.check_type(t)?;
+                        }
+                    }
+                    let bounded = |g: &Generic| matches!(g, Generic::Type { bounds, .. } if !bounds.is_empty());
+                    if g.iter().any(bounded) {
+                        let s = bind(g, args, &TypeWhat(t))?;
+                        self.check_bounds(g, &s, &TypeWhat(t))?;
+                    }
+                    Ok(())
                 }
                 None => invalid(format!("нет типа {}", n)),
             },
@@ -1305,16 +1422,20 @@ impl<'m> Program<'m> {
                         Lookup::Found(_)
                     ));
                 }
-                if !args.is_empty() && !self.copy_checked.borrow().contains(t) {
-                    let key = (self.copy_iface.clone(), t.clone());
-                    self.enter_search(&key)?;
-                    let why = self.copy_fields(t);
-                    self.searching.borrow_mut().pop();
-                    if let Some(why) = why? {
-                        return invalid(format!("{} со словом copy: {}", ir_text::ty(t), why));
-                    }
-                    self.copy_checked.borrow_mut().insert(t.clone());
+                if args.is_empty() {
+                    return Ok(true);
                 }
+                let known = self.copy_checked.borrow().get(t).copied();
+                if let Some(levels) = known {
+                    self.known_search(levels)?;
+                    return Ok(true);
+                }
+                let key = (self.copy_iface.clone(), t.clone());
+                let (why, levels) = self.in_search(&key, || self.copy_fields(t))?;
+                if let Some(why) = why {
+                    return invalid(format!("{} со словом copy: {}", ir_text::ty(t), why));
+                }
+                self.copy_checked.borrow_mut().insert(t.clone(), levels);
                 true
             }
             Type::Ref { mutable, .. } => !mutable,
@@ -1332,9 +1453,9 @@ impl<'m> Program<'m> {
             _ => return Ok(None),
         };
         if let Some(s) = self.structs.get(n.as_str()) {
-            let sub = bind(&s.generics, args, &format_args!("тип {}", ir_text::ty(t)))?;
+            let sub = bind(&s.generics, args, &TypeWhat(t))?;
             for f in &s.fields {
-                let ft = sub.ty(&f.ty);
+                let ft = self.subst_ty(&sub, &f.ty)?;
                 if !self.is_copy(&ft)? {
                     return Ok(Some(format!(
                         "поле {} типа {} не простое",
@@ -1344,10 +1465,10 @@ impl<'m> Program<'m> {
                 }
             }
         } else if let Some(e) = self.enums.get(n.as_str()) {
-            let sub = bind(&e.generics, args, &format_args!("тип {}", ir_text::ty(t)))?;
+            let sub = bind(&e.generics, args, &TypeWhat(t))?;
             for v in &e.variants {
                 for pt in payload_types(&v.payload) {
-                    let pt = sub.ty(pt);
+                    let pt = self.subst_ty(&sub, pt)?;
                     if !self.is_copy(&pt)? {
                         return Ok(Some(format!(
                             "значение варианта {} типа {} не простое",
@@ -1382,7 +1503,7 @@ impl<'m> Program<'m> {
                 None => return Ok(Some(format!("у параметра {} нет аргумента", name))),
             };
             for b in bounds {
-                let b = s.iface(b);
+                let b = self.subst_iface(s, b)?;
                 if !self.satisfies(t, &b)? {
                     return Ok(Some(format!(
                         "ограничение {}: {} не выполнено для {}",
@@ -1409,29 +1530,53 @@ impl<'m> Program<'m> {
         }
     }
 
-    /// Встаёт в стек поиска реализаций. Поиск, который требует сам себя, и поиск глубже
+    /// Ищет `key` на следующем уровне поиска реализаций и возвращает итог с числом уровней,
+    /// которые понадобились, считая этот. Поиск, который требует сам себя, и поиск глубже
     /// `IMPL_DEPTH` — неверный IR.
-    fn enter_search(&self, key: &(IfaceRef, Type)) -> Result<(), Stop> {
-        let mut stack = self.searching.borrow_mut();
-        if stack.contains(key) {
+    fn in_search<T>(
+        &self,
+        key: &(IfaceRef, Type),
+        find: impl FnOnce() -> Result<T, Stop>,
+    ) -> Result<(T, usize), Stop> {
+        if self.searching.borrow().contains(key) {
             return invalid(format!(
                 "поиск реализации {} для {} требует сам себя",
                 ir_text::iface_ref(&key.0),
                 ir_text::ty(&key.1)
             ));
         }
-        if stack.len() >= IMPL_DEPTH {
-            // называется поиск, с которого всё началось: его ограничение записано в программе
-            let (i, t) = &stack[0];
-            return invalid(format!(
+        let above = self.searching.borrow().len();
+        self.check_depth(above + 1)?;
+        self.searching.borrow_mut().push(key.clone());
+        let outer = self.reach.replace(above + 1);
+        let out = find();
+        self.searching.borrow_mut().pop();
+        let reach = self.reach.get();
+        self.reach.set(reach.max(outer));
+        Ok((out?, reach - above))
+    }
+
+    /// Запомненный итог поиска, которому понадобилось `levels` уровней: глубина та же, как если
+    /// бы он шёл заново.
+    fn known_search(&self, levels: usize) -> Result<(), Stop> {
+        let depth = self.searching.borrow().len() + levels;
+        self.check_depth(depth)?;
+        self.reach.set(self.reach.get().max(depth));
+        Ok(())
+    }
+
+    fn check_depth(&self, depth: usize) -> Result<(), Stop> {
+        // называется поиск, с которого всё началось: его ограничение записано в программе; один
+        // уровень предела не превышает, поэтому он есть
+        match self.searching.borrow().first() {
+            Some((i, t)) if depth > IMPL_DEPTH => invalid(format!(
                 "поиск реализации {} для {} глубже {} уровней, как E0275 в Rust",
                 ir_text::iface_ref(i),
                 ir_text::ty(t),
                 IMPL_DEPTH
-            ));
+            )),
+            _ => Ok(()),
         }
-        stack.push(key.clone());
-        Ok(())
     }
 
     /// Реализация интерфейса `iface` для типа `t` — оба без параметров. Подходит та, чей
@@ -1450,14 +1595,15 @@ impl<'m> Program<'m> {
             return Ok(Lookup::Missing);
         }
         let key = (iface.clone(), t.clone());
-        if let Some(hit) = self.found.borrow().get(&key) {
-            return Ok(hit.clone());
+        let known = self.found.borrow().get(&key).cloned();
+        if let Some((lookup, levels)) = known {
+            self.known_search(levels)?;
+            return Ok(lookup);
         }
-        self.enter_search(&key)?;
-        let lookup = self.search(iface, t, candidates);
-        self.searching.borrow_mut().pop();
-        let lookup = lookup?;
-        self.found.borrow_mut().insert(key, lookup.clone());
+        let (lookup, levels) = self.in_search(&key, || self.search(iface, t, candidates))?;
+        self.found
+            .borrow_mut()
+            .insert(key, (lookup.clone(), levels));
         Ok(lookup)
     }
 
@@ -1476,7 +1622,11 @@ impl<'m> Program<'m> {
             };
             let mut s = Subst::default();
             let mut later = Vec::new();
-            let fits = unify(&d.for_type, t, &mut s, &mut later)
+            let mut fits = unify(&d.for_type, t, &mut s, &mut later);
+            // в аргументах интерфейса и в ограничениях реализации Self — это тип, для которого
+            // она написана
+            s.self_ty = Some(t.clone());
+            fits = fits
                 && head
                     .args
                     .iter()
@@ -1494,7 +1644,7 @@ impl<'m> Program<'m> {
             }
             hit = Some(Found { decl: d, subst: s });
         }
-        let mut h = match hit {
+        let h = match hit {
             Some(h) => h,
             None => return Ok(Lookup::Missing),
         };
@@ -1511,8 +1661,6 @@ impl<'m> Program<'m> {
                 ));
             }
         }
-        // ограничения реализации могут называть Self
-        h.subst.self_ty = Some(t.clone());
         if let Some(why) = self.unmet(&h.decl.generics, &h.subst)? {
             return Ok(Lookup::Unmet(why));
         }
@@ -1539,7 +1687,7 @@ impl<'m> Program<'m> {
         let mut s = bind(&decl.generics, &iface.args, &what)?;
         s.self_ty = Some(t.clone());
         for sup in &decl.supers {
-            let sup = s.iface(sup);
+            let sup = self.subst_iface(&s, sup)?;
             if !self.satisfies(t, &sup)? {
                 return invalid(format!(
                     "{}: {} не реализует {}, а его требует {} (E0277)",
@@ -1918,6 +2066,15 @@ fn distinct_methods<'a>(
         )?;
     }
     Ok(())
+}
+
+/// Тип — для сообщений.
+struct TypeWhat<'a>(&'a Type);
+
+impl fmt::Display for TypeWhat<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "тип {}", ir_text::ty(self.0))
+    }
 }
 
 /// Реализация интерфейса для типа без параметров — для сообщений.
@@ -2338,8 +2495,6 @@ struct Target<'m> {
 
 struct Machine<'p, 'm> {
     prog: &'p Program<'m>,
-    /// Сколько шагов осталось.
-    steps: Cell<u64>,
     depth: usize,
     max_depth: usize,
     /// Сколько исполнено `await`.
@@ -2352,9 +2507,9 @@ struct Machine<'p, 'm> {
 
 impl<'p, 'm> Machine<'p, 'm> {
     fn new(prog: &'p Program<'m>, limits: Limits) -> Self {
+        prog.start(limits.steps);
         Machine {
             prog,
-            steps: Cell::new(limits.steps),
             depth: 0,
             max_depth: limits.depth,
             awaits: 0,
@@ -2364,11 +2519,11 @@ impl<'p, 'm> Machine<'p, 'm> {
     }
 
     fn tick(&self) -> Result<(), Stop> {
-        let left = self.steps.get();
+        let left = self.prog.steps.get();
         if left == 0 {
             return Err(Stop::OutOfSteps);
         }
-        self.steps.set(left - 1);
+        self.prog.steps.set(left - 1);
         Ok(())
     }
 
@@ -2386,26 +2541,7 @@ impl<'p, 'm> Machine<'p, 'm> {
     /// Подстановка в кадре с обобщениями — не встраивается: без обобщений до неё не доходит.
     #[inline(never)]
     fn subst_built<'t>(&self, sub: &Subst, t: &'t Type) -> Result<Cow<'t, Type>, Stop> {
-        if !has_params(t) {
-            return Ok(Cow::Borrowed(t));
-        }
-        self.within(|left| sub.apply_in(t, left)).map(Cow::Owned)
-    }
-
-    /// Строит подстановкой то, чьи узлы списываются с бюджета по ходу: если шагов не хватит,
-    /// строить дальше не нужно, и память не растёт сверх бюджета.
-    fn within<T>(&self, build: impl FnOnce(&mut u64) -> Option<T>) -> Result<T, Stop> {
-        let mut left = self.steps.get();
-        match build(&mut left) {
-            Some(built) => {
-                self.steps.set(left);
-                Ok(built)
-            }
-            None => {
-                self.steps.set(0);
-                Err(Stop::OutOfSteps)
-            }
-        }
+        self.prog.subst_ty(sub, t)
     }
 
     /// Аргументы обобщения после подстановки кадра; построенное подстановкой — тоже шаги.
@@ -2419,20 +2555,7 @@ impl<'p, 'm> Machine<'p, 'm> {
 
     #[inline(never)]
     fn args_built<'a>(&self, sub: &Subst, args: &'a [GenArg]) -> Result<Cow<'a, [GenArg]>, Stop> {
-        if !args_have_params(args) {
-            return Ok(Cow::Borrowed(args));
-        }
-        self.within(|left| sub.args_in(args, left)).map(Cow::Owned)
-    }
-
-    fn subst_iface<'a>(&self, sub: &Subst, i: &'a IfaceRef) -> Result<Cow<'a, IfaceRef>, Stop> {
-        Ok(match self.subst_args(sub, &i.args)? {
-            Cow::Borrowed(_) => Cow::Borrowed(i),
-            Cow::Owned(args) => Cow::Owned(IfaceRef {
-                name: i.name.clone(),
-                args,
-            }),
-        })
+        self.prog.subst_args(sub, args)
     }
 
     /// Аргументы-типы вызова или `make` записаны правильно, даже те, которых вызываемое не
@@ -2506,7 +2629,7 @@ impl<'p, 'm> Machine<'p, 'm> {
             } => {
                 let t = self.subst_ty(sub, ty)?;
                 self.prog.check_type(&t)?;
-                let i = self.subst_iface(sub, iface)?;
+                let i = self.prog.subst_iface(sub, iface)?;
                 self.check_gen_args(&i.args)?;
                 let args = self.subst_args(sub, args)?;
                 self.check_gen_args(&args)?;

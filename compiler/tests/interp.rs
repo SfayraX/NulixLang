@@ -1124,7 +1124,7 @@ const GENERICS: &str = include_str!("ir/generics.ir");
 fn generic_programs_run() {
     let m = module(GENERICS);
     let results = interp::run_tests(&m, Limits::default()).expect("модуль исполняется");
-    assert_eq!(results.len(), 28);
+    assert_eq!(results.len(), 32);
     for r in &results {
         assert_eq!(r.stop, None, "тест «{}»", r.name);
     }
@@ -1133,6 +1133,75 @@ fn generic_programs_run() {
     // catch, чей блок кончается аварией
     assert_eq!(call(&m, "must", vec![i64v(4)]), Ok(i64v(4)));
     crash_with(call(&m, "must", vec![i64v(-1)]), "не разобрано");
+}
+
+/// Предел глубины поиска реализаций и бюджет — свойства самого теста: итог не зависит от того,
+/// какие реализации нашли тесты до него и другие инструкции этого же теста.
+#[test]
+fn impl_search_limits_do_not_depend_on_order() {
+    let opt = |n: usize| (0..n).fold("i64".to_string(), |t, _| format!("std.Option[{}]", t));
+    let copies = |n: usize| {
+        format!(
+            "  x{n}: {0} = make {0}.None\n  y{n}: {0} = copy x{n}\n",
+            opt(n)
+        )
+    };
+    let stops = |tests: &[&[usize]]| {
+        let mut text = "ir 1\n".to_string();
+        for (i, t) in tests.iter().enumerate() {
+            let body: String = t.iter().map(|n| copies(*n)).collect();
+            text += &format!("\ntest \"{}\" {{\n{}}}\n", i, body);
+        }
+        interp::run_tests(&module(&text), Limits::default())
+            .expect("модуль исполняется")
+            .into_iter()
+            .map(|r| r.stop)
+            .collect::<Vec<_>>()
+    };
+    let deep = |s: &Option<Stop>| matches!(s, Some(Stop::InvalidIr(m)) if m.contains("глубже 128 уровней"));
+    let r = stops(&[&[128], &[129], &[128, 129], &[100, 200]]);
+    assert_eq!(r[0], None);
+    assert!(deep(&r[1]) && deep(&r[2]) && deep(&r[3]), "{:?}", r);
+}
+
+/// Типы, которые строит поиск реализаций, — тоже шаги, а их размер ограничен и без бюджета.
+#[test]
+fn types_built_by_impl_search_are_bounded() {
+    let chain = |k: usize| {
+        let mut text = "ir 1\n\nstruct N0[T] { o: std.Option[T] }\n\nimpl[T: std.Copy] std.Copy for N0[T] { }\n".to_string();
+        for i in 1..=k {
+            text += &format!("\nstruct N{0}[T] {{ y: N{1}[(T, T)] }}\n\nimpl[T: std.Copy] std.Copy for N{0}[T] {{ }}\n", i, i - 1);
+        }
+        text += &format!("\ntest \"t\" {{\n  a: std.Option[N{0}[i64]] = make std.Option[N{0}[i64]].None\n  b: std.Option[N{0}[i64]] = copy a\n}}\n", k);
+        module(&text)
+    };
+    // шаги поиска у каждого теста свои: второй такой же тест не дешевле первого
+    let body = ["i64", "u8"].map(|t| {
+        format!(
+            "  a_{t}: std.Option[N6[{t}]] = make std.Option[N6[{t}]].None\n  b_{t}: std.Option[N6[{t}]] = copy a_{t}\n"
+        )
+    });
+    let test = |name: &str| format!("\ntest \"{}\" {{\n{}}}\n", name, body.concat());
+    let mut decls = chain(6);
+    decls.decls.pop();
+    let text = nulixc::ir_text::print(&decls) + &test("a") + &test("b");
+    let twice = module(&text);
+    for steps in (0..3000).step_by(20) {
+        let r = interp::run_tests(&twice, Limits { steps, depth: 1000 }).expect("исполняется");
+        assert_eq!(r[0].stop, r[1].stop, "бюджет {}", steps);
+    }
+    let run = |k: usize, steps: u64| {
+        let limits = Limits { steps, depth: 1000 };
+        interp::run_tests(&chain(k), limits).expect("модуль исполняется")[0]
+            .stop
+            .clone()
+    };
+    assert_eq!(run(8, 10_000), None);
+    assert_eq!(run(20, 10_000), Some(Stop::OutOfSteps));
+    match run(30, u64::MAX) {
+        Some(Stop::InvalidIr(m)) => assert!(m.contains("больше 1048576 узлов"), "{}", m),
+        r => panic!("{:?}", r),
+    }
 }
 
 /// Подстановка строит типы, и каждый узел построенного типа — шаг бюджета: тип, который
@@ -1363,6 +1432,21 @@ fn generic_errors_are_invalid_ir() {
         ),
         ("struct std.X { }", "std.X: имя прелюдии объявляет только прелюдия"),
         ("enum std.Order { Less }", "std.Order: имя прелюдии объявляет только прелюдия"),
+        ("interface I[X] { }\n\nimpl[X, T: I[(X, X)]] I[X] for T { }\n\nfunc f[T: I[i64]]() { }\n\ntest \"t\" {\n  call f[i64]()\n}", "поиск реализации I[i64] для i64 строит тип больше 1048576 узлов"),
+        ("copy struct L[T] { n: std.Option[L[(T, T)]] }\n\ntest \"t\" {\n  a: std.Option[L[i64]] = make std.Option[L[i64]].None\n  b: std.Option[L[i64]] = copy a\n}", "поиск реализации std.Copy для std.Option[L[i64]] строит тип больше 1048576 узлов"),
+        ("struct P[T: std.Eq] { a: T }\n\ntest \"t\" {\n  x: std.Option[P[f64]] = make std.Option[P[f64]].None\n}", "тип P[f64]: ограничение T: std.Eq не выполнено для f64"),
+        ("struct P[T: std.Eq] { a: T }\n\nfunc g[T]() { }\n\ntest \"t\" {\n  call g[P[f64]]()\n}", "тип P[f64]: ограничение T: std.Eq не выполнено для f64"),
+        ("struct P[T: std.Eq] { a: T }\n\ntest \"t\" {\n  local x: P[f64]\n}", "тип P[f64]: ограничение T: std.Eq не выполнено для f64"),
+        ("struct W[T] { x: T }\n\ninterface I { }\n\nimpl I for W[Self] { }", "реализация I для W[Self]: Self в типе, для которого она написана"),
+        // аргумент make, которого поля не используют
+        (
+            "struct W[T: std.Eq] { x: i64 }\n\ntest \"t\" {\n  w: W[i64] = make W[f64](x: const 1)\n}",
+            "make W[f64]: ограничение T: std.Eq не выполнено для f64",
+        ),
+        (
+            "struct W[T] { x: i64 }\n\ntest \"t\" {\n  w: W[i64] = make W[Nope](x: const 1)\n}",
+            "нет типа Nope",
+        ),
         (
             "struct Wrap[T] { inner: T }\n\ninterface I[X] { }\n\nimpl[X, T: I[Wrap[X]]] I[X] for T { }\n\nfunc f[T: I[i64]]() { }\n\ntest \"t\" {\n  call f[i64]()\n}",
             "поиск реализации I[i64] для i64 глубже 128 уровней, как E0275 в Rust",
@@ -1377,7 +1461,7 @@ fn generic_errors_are_invalid_ir() {
         ),
         (
             "struct Sorted[T: std.Ord] { x: T }\n\ntest \"t\" {\n  s: Sorted[f64] = make Sorted[f64](x: const 1.0)\n}",
-            "make Sorted[f64]: ограничение T: std.Ord не выполнено для f64",
+            "тип Sorted[f64]: ограничение T: std.Ord не выполнено для f64",
         ),
         (
             "struct Tok { id: i64 }\n\nstruct Pair[T] { a: T, b: T }\n\nimpl[T] std.Copy for Pair[T] { }\n\ntest \"t\" {\n  t: Tok = make Tok(id: const 1)\n  u: Tok = make Tok(id: const 2)\n  p: Pair[Tok] = make Pair[Tok](a: move t, b: move u)\n  q: Pair[Tok] = copy p\n}",
