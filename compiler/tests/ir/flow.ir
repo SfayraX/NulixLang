@@ -1,6 +1,6 @@
 ir 1
 
-func count_even(n: i64) -> i64 {
+func count_even(n: i64) -> i64 uses (crash) {
   c: i64 = const 0
   i: i64 = const 0
   loop L [held: c, i] {
@@ -20,7 +20,7 @@ func count_even(n: i64) -> i64 {
 }
 
 ; наименьшая пара i, j от 1 до limit с i * j = target; ответ — i * 100 + j, иначе -1
-func first_product(target: i64, limit: i64) -> i64 {
+func first_product(target: i64, limit: i64) -> i64 uses (crash) {
   i: i64 = const 0
   r: i64 = const -1
   loop Outer [held: i, r] {

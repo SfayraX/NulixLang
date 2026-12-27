@@ -9,13 +9,23 @@
 //! Ссылки опыта шага 3 проверяются по правилам `spec/ir-borrows.md`, раздел 4: для каждого
 //! живого займа проверщик ведёт имя, место, вид и держателей, а записанные `[loans: …]` сверяет
 //! со своими так же, как `[held: …]`.
+//!
+//! Обобщённый код шага 4 (`spec/core-interfaces.md`) проверяется один раз — для всех типов,
+//! которые допускают его ограничения. Объявления, поиск реализаций и требования — `decls.rs`,
+//! типы — `types.rs`; здесь — тела функций, методов и тестов.
+
+mod decls;
+mod types;
 
 use crate::ir::*;
 use crate::ir_text;
 use crate::pmap::PMap;
+use decls::{Contract, Decls, Form, Scope, Sig, Target};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::OnceLock;
+use types::{Node, Set, Ty, UNIT};
 
 /// Почему IR отвергнут.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,74 +42,53 @@ type R<T> = Result<T, VerifyError>;
 const REF_PLACES: &str =
     "ссылки бывают только у переменных функции и в её результате (spec/ir-borrows.md, раздел 3)";
 
-/// Окончание отказа для записей шага 4, которые проверщик ещё не умеет проверять: проверка
-/// придёт в части 3 шага (`spec/core-interfaces.md`, раздел 8).
-const STEP4: &str = "шаг 4 (spec/core-interfaces.md): проверщик пока не принимает";
-
-/// Проверяет модуль целиком. Проверка рекурсивна по вложенности блоков и типов, поэтому
-/// идёт на потоке с большим стеком (`stack::run_scoped`), как разбор и интерпретатор.
+/// Проверяет модуль программы целиком — вместе с модулем прелюдии, на объявления которого он
+/// ссылается именами `std.…`; сама прелюдия проверяется один раз на весь процесс. Проверка
+/// рекурсивна по вложенности блоков и типов, поэтому идёт на потоке с большим стеком
+/// (`stack::run_scoped`), как разбор и интерпретатор.
 pub fn verify(m: &Module) -> R<()> {
-    crate::stack::run_scoped(|| verify_module(m))
+    crate::stack::run_scoped(|| {
+        let std = match ir_text::prelude() {
+            Ok(std) => std,
+            Err(e) => return decl_err("прелюдия", e),
+        };
+        static CHECKED: OnceLock<R<()>> = OnceLock::new();
+        CHECKED
+            .get_or_init(|| verify_module(None, std))
+            .clone()
+            .or_else(|e| decl_err(&format!("прелюдия, {}", e.at), e.message))?;
+        verify_module(Some(std), m)
+    })
 }
 
-fn verify_module(m: &Module) -> R<()> {
-    let d = Decls::new(m)?;
+/// Проверяет модуль прелюдии: он сам объявляет имена `std.…`.
+pub fn verify_prelude(m: &Module) -> R<()> {
+    crate::stack::run_scoped(|| verify_module(None, m))
+}
+
+fn verify_module(std: Option<&Module>, m: &Module) -> R<()> {
+    let d = Decls::new(std, m)?;
     for decl in &m.decls {
         match decl {
             Decl::Func(f) => {
-                let mut b = Body::new(&d, format!("функция {}", f.name), f.result.clone());
-                let mut st = St::default();
-                for p in &f.params {
-                    b.types.insert(p.name.clone(), p.ty.clone());
-                    b.modes.insert(p.name.clone(), p.mode);
-                    if b.ordered(&p.ty) {
-                        st.site.insert(b.ids.name(&p.name), b.next_site());
-                    }
-                    if p.mode == Mode::Take {
-                        b.fill(&mut st, &p.name);
-                    }
+                if let Some(sig) = d.func(&f.name) {
+                    Body::of(&d, format!("функция {}", f.name), sig)?;
                 }
-                b.body(st, &f.body)?;
             }
             Decl::Test(t) => {
-                let b = Body::new(&d, format!("тест «{}»", t.name), Type::Unit);
+                let b = Body::new(&d, format!("тест «{}»", t.name));
                 b.body(St::default(), &t.body)?;
             }
-            // записи шага 4 отвергнуты в `Decls::new`
             Decl::Struct(_) | Decl::Enum(_) | Decl::Interface(_) | Decl::Impl(_) => {}
         }
+    }
+    for (what, sig) in d.bodies(std.is_none()) {
+        Body::of(&d, what, sig)?;
     }
     Ok(())
 }
 
-// ───────── объявления ─────────
-
-struct Decls<'m> {
-    structs: HashMap<&'m str, &'m StructDecl>,
-    enums: HashMap<&'m str, &'m EnumDecl>,
-    funcs: HashMap<&'m str, &'m Func>,
-    /// Номера по именам: поля каждой записи, варианты каждого перечисления и именованные поля
-    /// каждого варианта (пустая таблица у варианта без них). Имена ищутся по таблицам, а не
-    /// перебором: иначе запись или перечисление с N именами и N обращений к ним проверяются за
-    /// квадрат от N. При повторе имени — первый номер, как у перебора; повтор и так отвергается.
-    fields: HashMap<&'m str, HashMap<&'m str, usize>>,
-    variants: HashMap<&'m str, HashMap<&'m str, usize>>,
-    payload_fields: HashMap<&'m str, Vec<HashMap<&'m str, usize>>>,
-    /// Сколько полей каждой записи и значений каждого варианта непростые: столько частей держат
-    /// непростое у целого, расщеплённого на части. Считается один раз, а не при каждом
-    /// расщеплении.
-    owned_fields: HashMap<&'m str, usize>,
-    owned_payloads: HashMap<&'m str, Vec<usize>>,
-}
-
-/// Номер по имени; при повторе — первый.
-fn index_by_name<'a>(names: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
-    let mut index = HashMap::new();
-    for (i, name) in names.enumerate() {
-        index.entry(name).or_insert(i);
-    }
-    index
-}
+// ───────── имена и ошибки ─────────
 
 fn decl_err<T>(at: &str, message: String) -> R<T> {
     Err(VerifyError {
@@ -130,460 +119,6 @@ fn check_name(at: &str, what: &str, name: &str) -> R<()> {
                 what, name
             ),
         )
-    }
-}
-
-fn payload_types(p: &Payload) -> Vec<&Type> {
-    match p {
-        Payload::None => Vec::new(),
-        Payload::One(t) => vec![t],
-        Payload::Fields(fs) => fs.iter().map(|f| &f.ty).collect(),
-    }
-}
-
-impl<'m> Decls<'m> {
-    fn new(m: &'m Module) -> R<Self> {
-        if m.version != VERSION {
-            return decl_err(
-                "модуль",
-                format!("версия IR {} не поддерживается", m.version),
-            );
-        }
-        if let Some(what) = step4_feature(m) {
-            return decl_err("модуль", format!("{} — {}", what, STEP4));
-        }
-        let mut d = Decls {
-            structs: HashMap::new(),
-            enums: HashMap::new(),
-            funcs: HashMap::new(),
-            fields: HashMap::new(),
-            variants: HashMap::new(),
-            payload_fields: HashMap::new(),
-            owned_fields: HashMap::new(),
-            owned_payloads: HashMap::new(),
-        };
-        for decl in &m.decls {
-            match decl {
-                Decl::Struct(s) => {
-                    if d.is_type(&s.name) {
-                        return decl_err("модуль", format!("тип {} объявлен дважды", s.name));
-                    }
-                    d.structs.insert(&s.name, s);
-                    d.fields.insert(
-                        &s.name,
-                        index_by_name(s.fields.iter().map(|f| f.name.as_str())),
-                    );
-                }
-                Decl::Enum(e) => {
-                    if d.is_type(&e.name) {
-                        return decl_err("модуль", format!("тип {} объявлен дважды", e.name));
-                    }
-                    d.enums.insert(&e.name, e);
-                    d.variants.insert(
-                        &e.name,
-                        index_by_name(e.variants.iter().map(|v| v.name.as_str())),
-                    );
-                    let payload = e.variants.iter().map(|v| match &v.payload {
-                        Payload::Fields(fs) => index_by_name(fs.iter().map(|f| f.name.as_str())),
-                        _ => HashMap::new(),
-                    });
-                    d.payload_fields.insert(&e.name, payload.collect());
-                }
-                Decl::Func(f) => {
-                    if d.funcs.insert(&f.name, f).is_some() {
-                        return decl_err("модуль", format!("функция {} объявлена дважды", f.name));
-                    }
-                }
-                Decl::Test(_) | Decl::Interface(_) | Decl::Impl(_) => {}
-            }
-        }
-        for decl in &m.decls {
-            match decl {
-                Decl::Struct(s) => d.check_struct(s)?,
-                Decl::Enum(e) => d.check_enum(e)?,
-                Decl::Func(f) => d.check_signature(f)?,
-                Decl::Test(_) | Decl::Interface(_) | Decl::Impl(_) => {}
-            }
-        }
-        d.no_recursion()?;
-        let owned_fields = d
-            .structs
-            .iter()
-            .map(|(n, s)| (*n, s.fields.iter().filter(|f| !d.is_copy(&f.ty)).count()))
-            .collect();
-        let owned_payloads = d
-            .enums
-            .iter()
-            .map(|(n, e)| {
-                let counts = e.variants.iter().map(|v| match &v.payload {
-                    Payload::None => 0,
-                    Payload::One(t) => usize::from(!d.is_copy(t)),
-                    Payload::Fields(fs) => fs.iter().filter(|f| !d.is_copy(&f.ty)).count(),
-                });
-                (*n, counts.collect())
-            })
-            .collect();
-        d.owned_fields = owned_fields;
-        d.owned_payloads = owned_payloads;
-        Ok(d)
-    }
-
-    /// Сколько частей у записи или кортежа и сколько из них непростые; `None` — частей нет.
-    fn parts_of(&self, t: &Type) -> Option<(usize, usize)> {
-        match t {
-            Type::Tuple(ts) => Some((ts.len(), ts.iter().filter(|t| !self.is_copy(t)).count())),
-            Type::Named(n, _) => {
-                let s = self.structs.get(n.as_str())?;
-                let owned = self.owned_fields.get(n.as_str()).copied().unwrap_or(0);
-                Some((s.fields.len(), owned))
-            }
-            _ => None,
-        }
-    }
-
-    /// То же для значений варианта `vi`.
-    fn payload_of(&self, t: &Type, vi: usize) -> Option<(usize, usize)> {
-        let Type::Named(n, _) = t else {
-            return None;
-        };
-        let v = self.enums.get(n.as_str())?.variants.get(vi)?;
-        let count = match &v.payload {
-            Payload::None => 0,
-            Payload::One(_) => 1,
-            Payload::Fields(fs) => fs.len(),
-        };
-        let owned = self
-            .owned_payloads
-            .get(n.as_str())
-            .and_then(|c| c.get(vi))
-            .copied()
-            .unwrap_or(0);
-        Some((count, owned))
-    }
-
-    fn field(&self, record: &str, name: &str) -> Option<usize> {
-        self.fields.get(record)?.get(name).copied()
-    }
-
-    fn variant(&self, enumeration: &str, name: &str) -> Option<usize> {
-        self.variants.get(enumeration)?.get(name).copied()
-    }
-
-    fn payload_field(&self, enumeration: &str, variant: usize, name: &str) -> Option<usize> {
-        self.payload_fields
-            .get(enumeration)?
-            .get(variant)?
-            .get(name)
-            .copied()
-    }
-
-    fn is_type(&self, name: &str) -> bool {
-        self.structs.contains_key(name) || self.enums.contains_key(name)
-    }
-
-    fn check_type(&self, t: &Type) -> Result<(), String> {
-        match t {
-            Type::Scalar(_) | Type::Unit => Ok(()),
-            Type::Tuple(ts) if ts.len() < 2 => Err("в кортеже меньше двух элементов".to_string()),
-            Type::Tuple(ts) => ts.iter().try_for_each(|t| self.check_type(t)),
-            Type::Array(t, _) => self.check_type(t),
-            Type::Named(n, args) if args.is_empty() && self.is_type(n) => Ok(()),
-            Type::Named(n, args) if args.is_empty() => Err(format!("нет типа {}", n)),
-            Type::Ref { .. } => Err(format!("тип {} — {}", ir_text::ty(t), REF_PLACES)),
-            Type::Named(..) | Type::Param(_) | Type::SelfType => {
-                Err(format!("тип {} — {}", ir_text::ty(t), STEP4))
-            }
-        }
-    }
-
-    /// Имена полей не повторяются, типы полей объявлены.
-    fn check_fields(&self, at: &str, fields: &[Field]) -> R<()> {
-        let mut seen = HashSet::new();
-        for f in fields {
-            check_name(at, "поле", &f.name)?;
-            if !seen.insert(f.name.as_str()) {
-                return decl_err(at, format!("поле {} повторено", f.name));
-            }
-            if let Err(e) = self.check_type(&f.ty) {
-                return decl_err(at, format!("поле {}: {}", f.name, e));
-            }
-        }
-        Ok(())
-    }
-
-    fn check_struct(&self, s: &StructDecl) -> R<()> {
-        let at = format!("запись {}", s.name);
-        check_name(&at, "запись", &s.name)?;
-        self.check_fields(&at, &s.fields)?;
-        if s.copy {
-            if let Some(f) = s.fields.iter().find(|f| !self.is_copy(&f.ty)) {
-                return decl_err(&at, format!("простая запись с непростым полем {}", f.name));
-            }
-        }
-        Ok(())
-    }
-
-    fn check_enum(&self, e: &EnumDecl) -> R<()> {
-        let at = format!("перечисление {}", e.name);
-        check_name(&at, "перечисление", &e.name)?;
-        let mut seen = HashSet::new();
-        for v in &e.variants {
-            check_name(&at, "вариант", &v.name)?;
-            if !seen.insert(v.name.as_str()) {
-                return decl_err(&at, format!("вариант {} повторён", v.name));
-            }
-            match &v.payload {
-                Payload::None => {}
-                Payload::One(t) => {
-                    if let Err(e) = self.check_type(t) {
-                        return decl_err(&at, format!("вариант {}: {}", v.name, e));
-                    }
-                }
-                Payload::Fields(fs) if fs.is_empty() => {
-                    return decl_err(&at, format!("у варианта {} пустой список полей", v.name))
-                }
-                Payload::Fields(fs) => {
-                    self.check_fields(&format!("{}, вариант {}", at, v.name), fs)?
-                }
-            }
-            if e.copy && !payload_types(&v.payload).iter().all(|t| self.is_copy(t)) {
-                return decl_err(
-                    &at,
-                    format!(
-                        "простое перечисление с непростым значением в варианте {}",
-                        v.name
-                    ),
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn check_signature(&self, f: &Func) -> R<()> {
-        let at = format!("функция {}", f.name);
-        if !func_name_ok(&f.name) {
-            return decl_err(
-                &at,
-                format!(
-                    "функция {:?}: имя нельзя записать текстом IR — каждая часть между точками должна быть непустой, без обратной кавычки и управляющих символов",
-                    f.name
-                ),
-            );
-        }
-        let mut seen = HashSet::new();
-        for p in &f.params {
-            check_name(&at, "параметр", &p.name)?;
-            if !seen.insert(p.name.as_str()) {
-                return decl_err(&at, format!("параметр {} повторён", p.name));
-            }
-            if let Err(e) = self.check_type(&p.ty) {
-                return decl_err(&at, format!("параметр {}: {}", p.name, e));
-            }
-        }
-        let (mutable, source, target) = match &f.result {
-            Type::Ref {
-                mutable,
-                source,
-                target,
-            } => (*mutable, source, target),
-            _ => {
-                if let Err(e) = self.check_type(&f.result) {
-                    return decl_err(&at, format!("результат: {}", e));
-                }
-                return Ok(());
-            }
-        };
-        // результат-ссылка ведёт внутрь параметра, названного в сигнатуре: ref(a) — параметра
-        // для чтения, mut ref(a) — параметра mut (spec/ir-borrows.md, правило 9)
-        let what = format!("результат {}", ir_text::ty(&f.result));
-        let src = match source {
-            Some(s) => s,
-            None => {
-                return decl_err(
-                    &at,
-                    format!("{}: не назван параметр, внутрь которого ведёт ссылка", what),
-                )
-            }
-        };
-        let (need, kind) = if mutable {
-            (Mode::Mut, "mut")
-        } else {
-            (Mode::Read, "для чтения")
-        };
-        match f.params.iter().find(|p| p.name == *src) {
-            None => return decl_err(&at, format!("{}: нет параметра {}", what, src)),
-            Some(p) if p.mode != need => {
-                return decl_err(&at, format!("{}: параметр {} не {}", what, src, kind))
-            }
-            Some(_) => {}
-        }
-        if let Err(e) = self.check_type(target) {
-            return decl_err(&at, format!("результат: {}", e));
-        }
-        Ok(())
-    }
-
-    /// Имена типов, которые тип содержит прямо, без косвенности.
-    fn contained<'t>(t: &'t Type, out: &mut Vec<&'t str>) {
-        match t {
-            Type::Named(n, _) => out.push(n),
-            Type::Tuple(ts) => ts.iter().for_each(|t| Self::contained(t, out)),
-            Type::Array(t, _) => Self::contained(t, out),
-            Type::Scalar(_) | Type::Unit | Type::Ref { .. } | Type::Param(_) | Type::SelfType => {}
-        }
-    }
-
-    fn parts(&self, name: &str) -> Vec<&'m str> {
-        let mut out = Vec::new();
-        if let Some(s) = self.structs.get(name) {
-            s.fields
-                .iter()
-                .for_each(|f| Self::contained(&f.ty, &mut out));
-        } else if let Some(e) = self.enums.get(name) {
-            for v in &e.variants {
-                payload_types(&v.payload)
-                    .into_iter()
-                    .for_each(|t| Self::contained(t, &mut out));
-            }
-        }
-        out
-    }
-
-    /// Тип не содержит сам себя без косвенности: кучи на шаге 2 нет.
-    fn no_recursion(&self) -> R<()> {
-        // 1 — тип в обходе, 2 — проверен
-        let mut mark: HashMap<&str, u8> = HashMap::new();
-        let mut names: Vec<&str> = self
-            .structs
-            .keys()
-            .chain(self.enums.keys())
-            .copied()
-            .collect();
-        names.sort();
-        for start in names {
-            if mark.contains_key(start) {
-                continue;
-            }
-            mark.insert(start, 1);
-            let mut stack: Vec<(&str, Vec<&str>)> = vec![(start, self.parts(start))];
-            while let Some((name, rest)) = stack.last_mut() {
-                let name: &str = name;
-                match rest.pop() {
-                    Some(next) => match mark.get(next) {
-                        Some(1) => {
-                            return decl_err(
-                                &format!("тип {}", next),
-                                format!("тип {} содержит сам себя без косвенности", next),
-                            )
-                        }
-                        Some(_) => {}
-                        None => {
-                            mark.insert(next, 1);
-                            let parts = self.parts(next);
-                            stack.push((next, parts));
-                        }
-                    },
-                    None => {
-                        mark.insert(name, 2);
-                        stack.pop();
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn is_copy(&self, t: &Type) -> bool {
-        match t {
-            Type::Scalar(_) | Type::Unit => true,
-            Type::Tuple(ts) => ts.iter().all(|t| self.is_copy(t)),
-            Type::Array(t, _) => self.is_copy(t),
-            Type::Named(n, _) => match (self.structs.get(n.as_str()), self.enums.get(n.as_str())) {
-                (Some(s), _) => s.copy,
-                (_, Some(e)) => e.copy,
-                _ => false,
-            },
-            Type::Ref { mutable, .. } => !mutable,
-            // записи шага 4 отвергнуты в `Decls::new`
-            Type::Param(_) | Type::SelfType => false,
-        }
-    }
-
-    /// Тип без значений: перечисление без вариантов.
-    fn is_never(&self, t: &Type) -> bool {
-        match t {
-            Type::Named(n, _) => self
-                .enums
-                .get(n.as_str())
-                .is_some_and(|e| e.variants.is_empty()),
-            _ => false,
-        }
-    }
-
-    /// Тип части по шагу пути — без строк и копий: поле записи или элемент кортежа (`Field`,
-    /// `Pos`), значение варианта, элемент массива.
-    fn child_type<'t>(&self, t: &'t Type, step: &Step) -> Option<&'t Type>
-    where
-        'm: 't,
-    {
-        match (step, t) {
-            (Step::Field(k) | Step::Pos(k), Type::Tuple(ts)) => ts.get(*k),
-            (Step::Field(k) | Step::Pos(k), Type::Named(n, _)) => self
-                .structs
-                .get(n.as_str())
-                .copied()
-                .and_then(|s| s.fields.get(*k))
-                .map(|f| &f.ty),
-            (Step::Variant(vi, k), Type::Named(n, _)) => {
-                let e: &'m EnumDecl = self.enums.get(n.as_str()).copied()?;
-                match &e.variants.get(*vi)?.payload {
-                    Payload::None => None,
-                    Payload::One(t) => (*k == 0).then_some(t),
-                    Payload::Fields(fs) => fs.get(*k).map(|f| &f.ty),
-                }
-            }
-            (Step::Elem, Type::Array(t, _)) => Some(t),
-            _ => None,
-        }
-    }
-
-    /// Части записи или кортежа: тип и то, как часть дописывается к месту.
-    fn child_types(&self, t: &Type) -> Vec<(Type, String)> {
-        match t {
-            Type::Tuple(ts) => ts
-                .iter()
-                .enumerate()
-                .map(|(k, t)| (t.clone(), format!(".{}", k)))
-                .collect(),
-            Type::Named(n, _) => match self.structs.get(n.as_str()) {
-                Some(s) => s
-                    .fields
-                    .iter()
-                    .map(|f| (f.ty.clone(), format!(".{}", f.name)))
-                    .collect(),
-                None => Vec::new(),
-            },
-            _ => Vec::new(),
-        }
-    }
-
-    /// Значения варианта: тип и то, как значение дописывается к месту.
-    fn variant_types(&self, t: &Type, vi: usize) -> Vec<(Type, String)> {
-        let var = match t {
-            Type::Named(n, _) => self.enums.get(n.as_str()).and_then(|e| e.variants.get(vi)),
-            _ => None,
-        };
-        match var {
-            Some(v) => match &v.payload {
-                Payload::None => Vec::new(),
-                Payload::One(t) => vec![(t.clone(), format!(".{}.0", v.name))],
-                Payload::Fields(fs) => fs
-                    .iter()
-                    .map(|f| (f.ty.clone(), format!(".{}.{}", v.name, f.name)))
-                    .collect(),
-            },
-            None => Vec::new(),
-        }
     }
 }
 
@@ -831,12 +366,6 @@ struct Count {
 /// Держатели ссылок и живые заёмы одного пути в слиянии — для сообщения о забытой копии.
 type PathRefs = (PMap<Hold>, PMap<Live>);
 
-/// Тип неизвестного имени — для `ty_of`.
-static UNIT: Type = Type::Unit;
-
-/// Простой ли тип переменной и сколько у значения частей и непростых частей (`root_info`).
-type RootInfo = (bool, Option<(usize, usize)>);
-
 /// Что держат переменные функции и какие заёмы живы. Всё — постоянные деревья по номерам
 /// имён и путей (`pmap.rs`, `Ids`): ветка получает копию за одну ссылку, а слияние сверяет
 /// записанное, не обходя всего, что держится.
@@ -1067,11 +596,17 @@ impl Lent {
 struct Body<'d, 'm> {
     d: &'d Decls<'m>,
     what: String,
-    result: Type,
+    /// Параметры обобщения, видимые в теле.
+    scope: Rc<Scope<'m>>,
+    /// Требования и запреты функции; у теста их нет: он принимает любые (план, раздел 5).
+    contract: Option<&'d Contract>,
+    /// Требования и запреты вызовов, уже сверенные с требованиями функции.
+    met: HashSet<(Set, Set)>,
+    result: Ty,
+    /// Параметр, внутрь которого ведёт результат-ссылка.
+    source: Option<&'m str>,
     /// Типы параметров и переменных, объявленных выше по тексту.
-    types: HashMap<String, Type>,
-    /// `root_info` по номеру имени переменной.
-    roots: RefCell<HashMap<usize, RootInfo>>,
+    types: HashMap<String, Ty>,
     modes: HashMap<String, Mode>,
     loops: Vec<LoopFrame>,
     /// Номер цикла в `loops` по метке: метки вложенных циклов не повторяются.
@@ -1099,13 +634,17 @@ struct Body<'d, 'm> {
 }
 
 impl<'d, 'm> Body<'d, 'm> {
-    fn new(d: &'d Decls<'m>, what: String, result: Type) -> Self {
+    /// Тело без параметров, результата и своих требований — тест.
+    fn new(d: &'d Decls<'m>, what: String) -> Self {
         Body {
             d,
             what,
-            result,
+            scope: Rc::default(),
+            contract: None,
+            met: HashSet::new(),
+            result: UNIT,
+            source: None,
             types: HashMap::new(),
-            roots: RefCell::new(HashMap::new()),
             modes: HashMap::new(),
             loops: Vec::new(),
             labels: HashMap::new(),
@@ -1121,7 +660,31 @@ impl<'d, 'm> Body<'d, 'm> {
         }
     }
 
+    /// Проверяет тело функции или метода с заголовком `sig`.
+    fn of(d: &'d Decls<'m>, what: String, sig: &'d Sig<'m>) -> R<()> {
+        let mut b = Body::new(d, what);
+        b.scope = sig.scope.clone();
+        b.contract = Some(d.contract(sig));
+        b.result = sig.result;
+        b.source = sig.source;
+        let mut st = St::default();
+        for (p, ty) in sig.func.params.iter().zip(&sig.params) {
+            b.types.insert(p.name.clone(), *ty);
+            b.modes.insert(p.name.clone(), p.mode);
+            if b.ordered(*ty) {
+                st.site.insert(b.ids.name(&p.name), b.next_site());
+            }
+            if p.mode == Mode::Take {
+                b.fill(&mut st, &p.name);
+            }
+        }
+        b.body(st, &sig.func.body)
+    }
+
+    /// Отказ. Если поиск реализаций не дал ответа, причина — он: то, что следует из ответа
+    /// «не реализует», могло быть и не так.
     fn fail<T>(&self, message: String) -> R<T> {
+        let message = self.d.trouble().unwrap_or(message);
         let mut at = self.what.clone();
         for p in &self.path {
             at.push_str(" › ");
@@ -1131,18 +694,90 @@ impl<'d, 'm> Body<'d, 'm> {
     }
 
     /// Тело целиком: если конец достижим, это возврат `()`.
-    fn body(mut self, mut st: St, b: &Block) -> R<()> {
+    fn body(mut self, mut st: St, b: &'m Block) -> R<()> {
         if self.block(&mut st, b)? {
-            if self.result != Type::Unit {
+            if self.result != UNIT {
                 return self.fail(format!(
                     "конец тела достижим, а результат {}",
-                    ir_text::ty(&self.result)
+                    self.result_text()
                 ));
             }
             self.no_owned(&st)?;
             self.no_loans(&st, None, "концу тела")?;
         }
-        Ok(())
+        self.answered()
+    }
+
+    /// Поиск реализаций и подстановка, которых потребовала инструкция, кончились ответом.
+    fn answered(&self) -> R<()> {
+        match self.d.trouble() {
+            Some(why) => self.fail(why),
+            None => Ok(()),
+        }
+    }
+
+    /// Тип результата словами — как в заголовке: у ссылки назван источник.
+    fn result_text(&self) -> String {
+        match (self.d.reference(self.result), self.source) {
+            (Some((mutable, target)), Some(source)) => format!(
+                "{}ref({}) {}",
+                if mutable { "mut " } else { "" },
+                ir_text::name(source),
+                self.d.show(target)
+            ),
+            _ => self.d.show(self.result),
+        }
+    }
+
+    // ── требования ──
+
+    /// Место возможной аварии: у функции записано требование `crash` (план, раздел 5). Какие
+    /// места такие, решают операция и типы, а не значения операндов.
+    fn may_crash(&self, what: impl FnOnce() -> String) -> R<()> {
+        match self.contract {
+            Some(c) if !c.uses.contains(&self.d.crash) => self.fail(format!(
+                "{}: здесь возможна авария, а в требованиях функции нет crash",
+                what()
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Требования вызова после подстановки входят в требования функции (7.13), не встречают
+    /// запретов вызываемого (7.19), а вызов, который может приостановиться, помечен `await`
+    /// (12.72). Лишний `await` ничего не меняет.
+    fn requirements(&mut self, f: &Target<'m>, awaited: bool) -> R<()> {
+        if let Some(q) = f.suspends.filter(|_| !awaited) {
+            return self.fail(format!(
+                "вызов {} без await, а среди его требований {} (12.72)",
+                f.name,
+                self.d.show_req(q)
+            ));
+        }
+        if !self.met.insert((f.uses, f.without)) {
+            return Ok(());
+        }
+        if let Some(own) = self.contract {
+            let missing = |q: &&_| !own.uses.contains(q);
+            if let Some(q) = self.d.items(f.uses).iter().find(missing) {
+                return self.fail(format!(
+                    "вызов {} требует {}, а в требованиях функции этого нет",
+                    f.name,
+                    self.d.show_req(*q)
+                ));
+            }
+        }
+        let nothing = Contract::default();
+        let own = self.contract.unwrap_or(&nothing);
+        match self.d.conflict(f.uses, f.without, own) {
+            Some((q, p)) => self.fail(format!(
+                "вызов {}: требование {} встречает запрет {}",
+                f.name,
+                self.d.show_req(q),
+                self.d.show_req(p)
+            )),
+            None => Ok(()),
+        }
     }
 
     /// `end r`: кончает заём, который держит `r`, вместе со всеми его держателями. Заём жив, а
@@ -1222,8 +857,12 @@ impl<'d, 'm> Body<'d, 'm> {
     }
 
     /// Важен ли для отмены порядок объявления: переменная держит непростое значение или заём.
-    fn ordered(&self, ty: &Type) -> bool {
-        matches!(ty, Type::Ref { .. }) || !self.d.is_copy(ty)
+    fn ordered(&self, ty: Ty) -> bool {
+        self.is_ref(ty) || !self.d.is_copy(ty)
+    }
+
+    fn is_ref(&self, ty: Ty) -> bool {
+        self.d.reference(ty).is_some()
     }
 
     /// То же по номеру имени переменной.
@@ -1403,7 +1042,7 @@ impl<'d, 'm> Body<'d, 'm> {
 
     /// Есть ли в значении непростая часть — как `first_owned`, без строк и обхода: у частей
     /// это счётчик.
-    fn has_owned(&self, h: &Held, ty: &Type) -> bool {
+    fn has_owned(&self, h: &Held, ty: Ty) -> bool {
         match h {
             Held::Empty => false,
             Held::Full => !self.d.is_copy(ty),
@@ -1412,8 +1051,8 @@ impl<'d, 'm> Body<'d, 'm> {
     }
 
     /// Счётчики частей сходятся с самими частями — сверка отладочной сборки.
-    fn parts_consistent(&self, h: &Held, ty: &Type) -> bool {
-        let (p, kids): (&Parts, Vec<(Type, String)>) = match h {
+    fn parts_consistent(&self, h: &Held, ty: Ty) -> bool {
+        let (p, kids): (&Parts, Vec<(Ty, String)>) = match h {
             Held::Parts(p) => (p, self.d.child_types(ty)),
             Held::Variant(vi, p) => (p, self.d.variant_types(ty, *vi)),
             _ => return true,
@@ -1421,11 +1060,11 @@ impl<'d, 'm> Body<'d, 'm> {
         let (mut full, mut owned) = (0, 0);
         for (k, (t, _)) in kids.iter().enumerate().take(p.n) {
             let c = p.get(k);
-            if !self.parts_consistent(&c, t) {
+            if !self.parts_consistent(&c, *t) {
                 return false;
             }
             full += usize::from(c == Held::Full);
-            owned += usize::from(self.has_owned(&c, t));
+            owned += usize::from(self.has_owned(&c, *t));
         }
         p.n == kids.len()
             && p.full == full
@@ -1433,79 +1072,39 @@ impl<'d, 'm> Body<'d, 'm> {
             && p.odd.entries().iter().all(|(_, c)| **c != p.filler())
     }
 
-    /// Тип переменной — ссылкой, без копии: у широкого кортежа копия стоила бы обхода.
-    fn ty_of(&self, name: &str) -> &Type {
-        self.types.get(name).unwrap_or(&UNIT)
+    /// Тип переменной; у неизвестного имени — `()`.
+    fn ty_of(&self, name: &str) -> Ty {
+        self.types.get(name).copied().unwrap_or(UNIT)
     }
 
     /// То же по номеру имени — без строки имени.
-    fn ty_by_id(&self, id: usize) -> &Type {
+    fn ty_by_id(&self, id: usize) -> Ty {
         let texts = self.ids.texts.borrow();
-        match texts.get(id) {
-            Some(name) => self.types.get(name.as_str()).unwrap_or(&UNIT),
-            None => &UNIT,
-        }
+        texts.get(id).map_or(UNIT, |name| self.ty_of(name))
     }
 
-    /// Простой ли тип переменной и сколько у её значения частей и непростых частей — один раз
-    /// на переменную: у широкого кортежа это обход всех элементов, а тип переменной один на всю
-    /// функцию.
-    fn root_info(&self, id: usize, ty: &Type) -> RootInfo {
-        if let Some(&v) = self.roots.borrow().get(&id) {
-            return v;
-        }
-        let v = (self.d.is_copy(ty), self.d.parts_of(ty));
-        self.roots.borrow_mut().insert(id, v);
-        v
+    /// Ответ объявлений: ошибку называет это место.
+    fn ok<T>(&self, r: Result<T, String>) -> R<T> {
+        r.or_else(|e| self.fail(e))
     }
 
-    /// Функция, которую вызывают. Вызовы шага 4 — с аргументами обобщения и методы у типа —
-    /// сюда не доходят: их отвергает `Decls::new`.
-    fn func(&self, callee: &Callee) -> R<&'m Func> {
-        let Some(name) = callee.plain() else {
-            return self.fail(format!(
-                "вызов {} — {}",
-                ir_text::callee_text(callee),
-                STEP4
-            ));
-        };
-        match self.d.funcs.get(name) {
-            Some(f) => Ok(*f),
-            None => self.fail(format!("нет функции {}", name)),
-        }
+    /// Что вызывает `call` — с аргументами обобщения этого вызова.
+    fn target(&self, callee: &'m Callee) -> R<Rc<Target<'m>>> {
+        self.ok(self.d.target(&self.scope, callee))
     }
 
-    fn check_type(&self, t: &Type) -> R<()> {
-        match self.d.check_type(t) {
-            Ok(()) => Ok(()),
-            Err(e) => self.fail(e),
-        }
+    fn var_type(&self, t: &'m Type) -> R<Ty> {
+        self.ok(self.d.var_type(&self.scope, t))
     }
 
-    /// Тип переменной функции: ссылка бывает только сверху и без источника — источник
-    /// `ref(a)` пишется у результата функции.
-    fn check_var_type(&self, t: &Type) -> R<()> {
-        match t {
-            Type::Ref {
-                source: Some(s), ..
-            } => self.fail(format!(
-                "тип {}: источник ({}) пишется только у результата функции",
-                ir_text::ty(t),
-                s
-            )),
-            Type::Ref { target, .. } => self.check_type(target),
-            _ => self.check_type(t),
-        }
-    }
-
-    fn same_type(&self, got: &Type, expected: &Type) -> R<()> {
+    fn same_type(&self, got: Ty, expected: Ty) -> R<()> {
         if got == expected {
             Ok(())
         } else {
             self.fail(format!(
                 "значение типа {} там, где ждут {}",
-                ir_text::ty(got),
-                ir_text::ty(expected)
+                self.d.show(got),
+                self.d.show(expected)
             ))
         }
     }
@@ -1534,7 +1133,7 @@ impl<'d, 'm> Body<'d, 'm> {
 
     /// Первое место внутри, где держится непростое значение, — если оно есть: есть ли, говорит
     /// счётчик, а место ищется обходом только для сообщения.
-    fn owned_in(&self, h: &Held, ty: &Type, at: &str) -> Option<String> {
+    fn owned_in(&self, h: &Held, ty: Ty, at: &str) -> Option<String> {
         let fast = self.has_owned(h, ty);
         if !fast && !cfg!(debug_assertions) {
             return None;
@@ -1545,12 +1144,12 @@ impl<'d, 'm> Body<'d, 'm> {
     }
 
     /// Первое место внутри, где держится непростое значение.
-    fn first_owned(&self, h: &Held, ty: &Type, at: String) -> Option<String> {
-        let inner = |p: &Parts, ts: Vec<(Type, String)>| {
+    fn first_owned(&self, h: &Held, ty: Ty, at: String) -> Option<String> {
+        let inner = |p: &Parts, ts: Vec<(Ty, String)>| {
             ts.into_iter()
                 .take(p.n)
                 .enumerate()
-                .find_map(|(k, (t, s))| self.first_owned(&p.get(k), &t, format!("{}{}", at, s)))
+                .find_map(|(k, (t, s))| self.first_owned(&p.get(k), t, format!("{}{}", at, s)))
         };
         match h {
             Held::Empty => None,
@@ -1563,7 +1162,7 @@ impl<'d, 'm> Body<'d, 'm> {
 
     /// Меняет то, что держит место по пути; целое или пустое расщепляется на части. Счётчики
     /// частей правятся по изменившейся части — без обхода остальных.
-    fn set_at(&self, h: &mut Held, ty: &Type, steps: &[Step], new: Held) -> R<()> {
+    fn set_at(&self, h: &mut Held, ty: Ty, steps: &[Step], new: Held) -> R<()> {
         let (first, rest) = match steps.split_first() {
             Some(x) => x,
             None => {
@@ -1603,7 +1202,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 )
             }
         };
-        let Some(t) = self.d.child_type(ty, first) else {
+        let Some(t) = self.d.child(ty, first) else {
             return self.fail("путь не подходит к значению".to_string());
         };
         let mut c = p.get(k);
@@ -1620,7 +1219,6 @@ impl<'d, 'm> Body<'d, 'm> {
     fn set(&self, st: &mut St, base: &str, steps: &[Step], new: Held) -> R<()> {
         let ty = self.ty_of(base);
         let id = self.ids.name(base);
-        let (copy, parts) = self.root_info(id, ty);
         if st.held.get(id).is_none() {
             st.held.insert(id, Held::Empty);
         }
@@ -1628,19 +1226,9 @@ impl<'d, 'm> Body<'d, 'm> {
             Some(h) => h,
             None => return self.fail("состояние переменной потеряно".to_string()),
         };
-        // целое или пустое значение делится на части по счётчикам корня, без обхода типа
-        if let (Some(Step::Field(_) | Step::Pos(_)), Some((n, owned))) = (steps.first(), parts) {
-            if matches!(h, Held::Full | Held::Empty) {
-                *h = Held::Parts(Parts::new(n, *h == Held::Full, owned));
-            }
-        }
         self.set_at(h, ty, steps, new)?;
         debug_assert!(self.parts_consistent(h, ty), "счётчики частей {}", base);
-        // непростое ли значение — по корню: у частей это счётчик
-        let after = match h {
-            Held::Full => !copy,
-            _ => self.has_owned(h, ty),
-        };
+        let after = self.has_owned(h, ty);
         let empty = *h == Held::Empty;
         if after {
             st.owning.insert(id, ());
@@ -1698,7 +1286,7 @@ impl<'d, 'm> Body<'d, 'm> {
 
     /// Сходится ли то, что держит место здесь, с записанным: записанное держится, а сверх
     /// него — только простое, которое забывается.
-    fn fits(&self, s: &Held, r: &Held, ty: &Type, at: &str) -> Result<(), String> {
+    fn fits(&self, s: &Held, r: &Held, ty: Ty, at: &str) -> Result<(), String> {
         match r {
             Held::Empty => match self.first_owned(s, ty, at.to_string()) {
                 None => Ok(()),
@@ -1734,7 +1322,7 @@ impl<'d, 'm> Body<'d, 'm> {
                     };
                     match ts.get(k) {
                         Some((t, suffix)) => {
-                            self.fits(&sk, &rk, t, &format!("{}{}", at, suffix))?
+                            self.fits(&sk, &rk, *t, &format!("{}{}", at, suffix))?
                         }
                         None => return Err(format!("{}: значение не того вида", at)),
                     }
@@ -1749,7 +1337,7 @@ impl<'d, 'm> Body<'d, 'm> {
 
     /// То же, что `fits`, без сообщений и по счётчикам частей: записанные части сверяются по
     /// одной, а про остальные хватает счётчика. Время — по записанному, а не по ширине записи.
-    fn fits_ok(&self, s: &Held, r: &Held, ty: &Type) -> bool {
+    fn fits_ok(&self, s: &Held, r: &Held, ty: Ty) -> bool {
         let rp = match r {
             Held::Empty => return !self.has_owned(s, ty),
             Held::Full => return *s == Held::Full,
@@ -1766,7 +1354,7 @@ impl<'d, 'm> Body<'d, 'm> {
         };
         let (mut named_full, mut named_owned) = (0, 0);
         for (k, rk) in rp.odd.entries() {
-            let Some(t) = self.d.child_type(ty, &Step::Pos(k)) else {
+            let Some(t) = self.d.child(ty, &Step::Pos(k)) else {
                 return false;
             };
             let sk = match s {
@@ -1967,7 +1555,7 @@ impl<'d, 'm> Body<'d, 'm> {
         let mut starts: HashSet<usize> = HashSet::new();
         for p in &rec.held {
             let text = ir_text::place(p);
-            if p.deref || matches!(self.types.get(&p.base), Some(Type::Ref { .. })) {
+            if p.deref || self.is_ref(self.ty_of(&p.base)) {
                 return self.fail(format!(
                     "в записанном состоянии {}: ссылки называются заёмами в [loans: …]",
                     text
@@ -1980,7 +1568,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 ));
             }
             let mut ty = match self.types.get(&p.base) {
-                Some(t) => t.clone(),
+                Some(t) => *t,
                 None => {
                     return self.fail(format!(
                         "в записанном состоянии {}: нет переменной {}",
@@ -1990,17 +1578,15 @@ impl<'d, 'm> Body<'d, 'm> {
             };
             let mut steps = Vec::new();
             for seg in &p.path {
-                let next = match (seg, &ty) {
-                    (Seg::Field(f), Type::Named(n, _)) => self
-                        .d
-                        .structs
-                        .get(n.as_str())
-                        .zip(self.d.field(n, f))
-                        .map(|(s, k)| (Step::Field(k), s.fields[k].ty.clone())),
-                    (Seg::Pos(k), Type::Tuple(ts)) => ts
-                        .get(*k as usize)
-                        .map(|t| (Step::Pos(*k as usize), t.clone())),
-                    _ => None,
+                let next = match seg {
+                    Seg::Field(f) => self.field(ty, f),
+                    Seg::Pos(k) => match self.d.node(ty) {
+                        Node::Tuple(ts) => {
+                            ts.get(*k as usize).map(|t| (Step::Pos(*k as usize), *t))
+                        }
+                        _ => None,
+                    },
+                    Seg::Elem(_) => None,
                 };
                 match next {
                     Some((step, t)) => {
@@ -2420,7 +2006,7 @@ impl<'d, 'm> Body<'d, 'm> {
         dest: &str,
         p: &Place,
         mutable: bool,
-        target: &Type,
+        target: Ty,
     ) -> R<String> {
         let what = format!(
             "{} {}",
@@ -2428,7 +2014,7 @@ impl<'d, 'm> Body<'d, 'm> {
             ir_text::place(p)
         );
         let (steps, ty) = self.resolve(st, p)?;
-        self.same_type(&ty, target)?;
+        self.same_type(ty, target)?;
         if mutable && !p.deref && self.modes.get(&p.base) == Some(&Mode::Read) {
             return self.fail(format!("{}: {} — параметр для чтения", what, p.base));
         }
@@ -2506,12 +2092,9 @@ impl<'d, 'm> Body<'d, 'm> {
     /// Значение для переменной-ссылки `dest` типа `ty`: начало займа, копия или перенос ссылки
     /// из другой переменной или результат `ref(a)` вызова. Итог — имя займа, который она будет
     /// держать.
-    fn ref_rhs(&mut self, st: &mut St, r: &Rhs, ty: &Type, dest: &str) -> R<String> {
-        let (mutable, target) = match ty {
-            Type::Ref {
-                mutable, target, ..
-            } => (*mutable, target.as_ref()),
-            _ => return self.fail("ожидалась ссылка".to_string()),
+    fn ref_rhs(&mut self, st: &mut St, r: &'m Rhs, ty: Ty, dest: &str) -> R<String> {
+        let Some((mutable, target)) = self.d.reference(ty) else {
+            return self.fail("ожидалась ссылка".to_string());
         };
         match r {
             Rhs::Use(Operand::Borrow(p)) if !mutable => self.start_loan(st, dest, p, false, target),
@@ -2523,7 +2106,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 if mutable { "borrow" } else { "borrow mut" },
                 ir_text::place(p),
                 if mutable { "ref" } else { "mut ref" },
-                ir_text::ty(ty)
+                self.d.show(ty)
             )),
             Rhs::Use(o @ (Operand::Copy(h) | Operand::Move(h))) => {
                 let moved = matches!(o, Operand::Move(_));
@@ -2536,11 +2119,11 @@ impl<'d, 'm> Body<'d, 'm> {
                     return self.fail(format!("{}: ссылку берут из переменной-ссылки", what));
                 }
                 match self.types.get(&h.base) {
-                    Some(t) => self.same_type(t, ty)?,
+                    Some(t) => self.same_type(*t, ty)?,
                     None => return self.fail(format!("нет переменной {}", h.base)),
                 }
                 if !moved && !self.d.is_copy(ty) {
-                    return self.fail(format!("{}: тип {} не простой", what, ir_text::ty(ty)));
+                    return self.fail(format!("{}: тип {} не простой", what, self.d.show(ty)));
                 }
                 let name = self.holding(st, &h.base)?.name.clone();
                 if moved {
@@ -2551,27 +2134,29 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
                 Ok(name)
             }
-            Rhs::Call { callee, args, .. } => {
-                let f = self.func(callee)?;
-                match &f.result {
-                    Type::Ref {
-                        mutable: m,
-                        source: Some(_),
-                        target: t,
-                    } if *m == mutable && t.as_ref() == target => {}
-                    other => {
-                        return self.fail(format!(
-                            "значение типа {} там, где ждут {}",
-                            ir_text::ty(other),
-                            ir_text::ty(ty)
-                        ))
-                    }
+            Rhs::Call {
+                callee,
+                args,
+                awaited,
+            } => {
+                let f = self.target(callee)?;
+                if f.result != ty {
+                    // результат-ссылка — как в заголовке: там назван её источник
+                    let got = match f.source {
+                        Some(_) => ir_text::ty(&f.func.result),
+                        None => self.d.show(f.result),
+                    };
+                    return self.fail(format!(
+                        "значение типа {} там, где ждут {}",
+                        got,
+                        self.d.show(ty)
+                    ));
                 }
-                self.ref_call(st, f, args, dest)
+                self.ref_call(st, &f, args, *awaited, dest)
             }
             _ => {
                 self.rhs(st, r, ty)?;
-                self.fail(format!("значение не подходит к типу {}", ir_text::ty(ty)))
+                self.fail(format!("значение не подходит к типу {}", self.d.show(ty)))
             }
         }
     }
@@ -2579,24 +2164,26 @@ impl<'d, 'm> Body<'d, 'm> {
     /// Вызов с результатом `ref(a)`: заём аргумента параметра `a` продолжается займом
     /// результата `dest` — для чтения у параметра для чтения, изменяемым у параметра `mut`
     /// (правило 9).
-    fn ref_call(&mut self, st: &mut St, f: &'m Func, args: &[Operand], dest: &str) -> R<String> {
-        self.call(st, f, args)?;
-        let (mutable, src) = match &f.result {
-            Type::Ref {
-                mutable,
-                source: Some(src),
-                ..
-            } => (*mutable, src),
-            _ => return self.fail("ожидался результат-ссылка".to_string()),
+    fn ref_call(
+        &mut self,
+        st: &mut St,
+        f: &Target<'m>,
+        args: &'m [Operand],
+        awaited: bool,
+        dest: &str,
+    ) -> R<String> {
+        self.call(st, f, args, awaited)?;
+        let (Some((mutable, _)), Some(src)) = (self.d.reference(f.result), f.source) else {
+            return self.fail("ожидался результат-ссылка".to_string());
         };
-        let k = f.params.iter().position(|p| p.name == *src);
+        let k = f.func.params.iter().position(|p| p.name == src);
         let place = match (k.and_then(|k| args.get(k)), mutable) {
             (Some(Operand::Borrow(p)), false) | (Some(Operand::BorrowMut(p)), true) => p,
             _ => {
                 return self.fail(format!(
                     "вызов {}: результат {} ведёт внутрь параметра {}, а аргумент передан не заимствованием",
                     f.name,
-                    ir_text::ty(&f.result),
+                    ir_text::ty(&f.func.result),
                     src
                 ))
             }
@@ -2626,19 +2213,9 @@ impl<'d, 'm> Body<'d, 'm> {
     /// сигнатуре, или внутри него и того же вида. Ссылку на локальную переменную и перезаём
     /// вернуть нельзя (правило 8). Итог — имя этого займа.
     fn return_ref(&mut self, st: &mut St, o: &Operand) -> R<String> {
-        let ty = self.result.clone();
-        let (mutable, src, target) = match &ty {
-            Type::Ref {
-                mutable,
-                source: Some(src),
-                target,
-            } => (*mutable, src.clone(), target.clone()),
-            _ => return self.fail("ожидался результат-ссылка".to_string()),
-        };
-        let var_ty = Type::Ref {
-            mutable,
-            source: None,
-            target,
+        let ty = self.result;
+        let (Some((mutable, _)), Some(src)) = (self.d.reference(ty), self.source) else {
+            return self.fail("ожидался результат-ссылка".to_string());
         };
         let (h, moved) = match o {
             Operand::Copy(p) => (p, false),
@@ -2646,25 +2223,25 @@ impl<'d, 'm> Body<'d, 'm> {
             _ => {
                 return self.fail(format!(
                     "return: результат {} — copy или move переменной-ссылки",
-                    ir_text::ty(&ty)
+                    self.result_text()
                 ))
             }
         };
         if h.deref || !h.path.is_empty() {
             return self.fail(format!(
                 "return: результат {} — copy или move переменной-ссылки",
-                ir_text::ty(&ty)
+                self.result_text()
             ));
         }
         match self.types.get(&h.base) {
-            Some(t) => self.same_type(t, &var_ty)?,
+            Some(t) => self.same_type(*t, ty)?,
             None => return self.fail(format!("нет переменной {}", h.base)),
         }
         if !moved && mutable {
             return self.fail(format!(
                 "copy {}: тип {} не простой",
                 h.base,
-                ir_text::ty(&var_ty)
+                self.d.show(ty)
             ));
         }
         let l = self.holding(st, &h.base)?;
@@ -2691,26 +2268,34 @@ impl<'d, 'm> Body<'d, 'm> {
 
     // ── места ──
 
-    fn resolve(&self, st: &St, p: &Place) -> R<(Vec<Step>, Type)> {
+    fn resolve(&self, st: &St, p: &Place) -> R<(Vec<Step>, Ty)> {
         self.place_path(st, p, true)
     }
 
+    /// Поле записи по имени: шаг пути и тип.
+    fn field(&self, ty: Ty, name: &str) -> Option<(Step, Ty)> {
+        if !self.d.is_struct(ty) {
+            return None;
+        }
+        let k = *self.d.parts(ty, 0)?.index.get(name)?;
+        Some((Step::Field(k), self.d.part(ty, 0, k)?))
+    }
+
     /// Путь к месту, сверенный с типами, и тип места. Значение варианта берут только там, где
-    /// вариант известен. Номер элемента — переменная `i64` или число; если `indices`, у
-    /// переменной-номера проверяется значение.
-    fn place_path(&self, st: &St, p: &Place, indices: bool) -> R<(Vec<Step>, Type)> {
+    /// вариант известен. Номер элемента — переменная `i64` или число; если `indices`, место
+    /// здесь вычисляется: у переменной-номера проверяется значение, а номер может оказаться вне
+    /// массива.
+    fn place_path(&self, st: &St, p: &Place, indices: bool) -> R<(Vec<Step>, Ty)> {
         let text = ir_text::place(p);
-        // тип идёт ссылкой по пути, копируется только итог: у широкого кортежа копия на каждом
-        // обращении стоила бы обхода
-        let mut ty: &Type = match self.types.get(&p.base) {
-            Some(t) => t,
+        let mut ty = match self.types.get(&p.base) {
+            Some(t) => *t,
             None => return self.fail(format!("нет переменной {}", p.base)),
         };
         if p.deref {
             // место через ссылку: держатель живого займа, путь — от места, на которое она ведёт
-            ty = match ty {
-                Type::Ref { target, .. } => target,
-                _ => return self.fail(format!("{} — не ссылка, места {} нет", p.base, text)),
+            ty = match self.d.reference(ty) {
+                Some((_, target)) => target,
+                None => return self.fail(format!("{} — не ссылка, места {} нет", p.base, text)),
             };
             self.holding(st, &p.base)?;
         }
@@ -2718,111 +2303,122 @@ impl<'d, 'm> Body<'d, 'm> {
         let mut steps = Vec::new();
         let mut i = 0;
         while i < p.path.len() {
-            let (step, next): (Step, &Type) = match (&p.path[i], ty) {
-                (Seg::Field(f), Type::Named(n, _)) if self.d.structs.contains_key(n.as_str()) => {
-                    let s = self.d.structs[n.as_str()];
-                    match self.d.field(n, f) {
-                        Some(k) => (Step::Field(k), &s.fields[k].ty),
-                        None => return bad(),
-                    }
-                }
-                (Seg::Field(v), Type::Named(n, _)) if self.d.enums.contains_key(n.as_str()) => {
-                    let e = self.d.enums[n.as_str()];
-                    let vi = match self.d.variant(n, v) {
-                        Some(vi) => vi,
-                        None => return bad(),
+            let (step, next) = match &p.path[i] {
+                Seg::Field(f) if self.d.variants(ty).is_none() => match self.field(ty, f) {
+                    Some(next) => next,
+                    None => return bad(),
+                },
+                Seg::Field(v) => {
+                    let Some(vi) = self.d.variant(ty, v) else {
+                        return bad();
                     };
-                    let prefix = Place {
-                        base: p.base.clone(),
-                        deref: p.deref,
-                        path: p.path[..i].to_vec(),
-                    };
-                    match self.known_variant(&prefix) {
-                        Some(known) if known == vi => {}
-                        Some(known) => {
-                            return self.fail(format!(
-                                "{}: в {} вариант {}",
-                                text,
-                                ir_text::place(&prefix),
-                                e.variants[known].name
-                            ))
-                        }
-                        None => {
-                            return self.fail(format!(
-                                "{}: вариант в {} здесь неизвестен — значение варианта берут в его ветке case или после switch, к слиянию которого дошла одна она, пока место не переписано",
-                                text,
-                                ir_text::place(&prefix)
-                            ))
-                        }
-                    }
+                    self.in_variant(p, i, ty, vi, &text)?;
                     i += 1;
-                    match (&e.variants[vi].payload, p.path.get(i)) {
-                        (Payload::One(t), Some(Seg::Pos(0))) => (Step::Variant(vi, 0), t),
-                        (Payload::Fields(fs), Some(Seg::Field(name))) => {
-                            match self.d.payload_field(n, vi, name) {
-                                Some(k) => (Step::Variant(vi, k), &fs[k].ty),
-                                None => return bad(),
-                            }
+                    let group = self.d.parts(ty, vi);
+                    let k = match (group.map(|g| (g.form, &g.index)), p.path.get(i)) {
+                        (Some((Form::One, _)), Some(Seg::Pos(0))) => Some(0),
+                        (Some((Form::Fields, index)), Some(Seg::Field(name))) => {
+                            index.get(name.as_str()).copied()
                         }
-                        _ => return bad(),
+                        _ => None,
+                    };
+                    match k.and_then(|k| Some((k, self.d.part(ty, vi, k)?))) {
+                        Some((k, t)) => (Step::Variant(vi, k), t),
+                        None => return bad(),
                     }
                 }
-                (Seg::Pos(k), Type::Tuple(ts)) if (*k as usize) < ts.len() => {
-                    (Step::Pos(*k as usize), &ts[*k as usize])
-                }
-                (Seg::Elem(index), Type::Array(t, _)) => {
-                    if let Index::Var(v) = index {
-                        if self.types.get(v) != Some(&Type::Scalar(Scalar::I64)) {
-                            return self.fail(format!("номер элемента {} — не переменная i64", v));
-                        }
-                        if indices && self.get(st, v, &[]) != Held::Full {
-                            return self.fail(format!("в номере элемента {} нет значения", v));
-                        }
-                        if indices {
-                            let var = Place {
-                                base: v.clone(),
-                                deref: false,
-                                path: Vec::new(),
-                            };
-                            self.access(st, &var, Use::Read, &format!("номер элемента {}", v))?;
-                        }
+                Seg::Pos(k) => match self.d.node(ty) {
+                    Node::Tuple(ts) if (*k as usize) < ts.len() => {
+                        (Step::Pos(*k as usize), ts[*k as usize])
                     }
-                    (Step::Elem, &**t)
-                }
-                _ => return bad(),
+                    _ => return bad(),
+                },
+                Seg::Elem(index) => match self.d.node(ty) {
+                    Node::Array(t, _) => {
+                        self.element(st, index, indices, &text)?;
+                        (Step::Elem, t)
+                    }
+                    _ => return bad(),
+                },
             };
             steps.push(step);
             ty = next;
             i += 1;
         }
-        Ok((steps, ty.clone()))
+        Ok((steps, ty))
+    }
+
+    /// Вариант `vi` перечисления `ty`, которым начинается путь с шага `i`, здесь известен.
+    fn in_variant(&self, p: &Place, i: usize, ty: Ty, vi: usize, text: &str) -> R<()> {
+        let prefix = Place {
+            base: p.base.clone(),
+            deref: p.deref,
+            path: p.path[..i].to_vec(),
+        };
+        match self.known_variant(&prefix) {
+            Some(known) if known == vi => Ok(()),
+            Some(known) => self.fail(format!(
+                "{}: в {} вариант {}",
+                text,
+                ir_text::place(&prefix),
+                self.d.parts(ty, known).map_or("", |g| g.name)
+            )),
+            None => self.fail(format!(
+                "{}: вариант в {} здесь неизвестен — значение варианта берут в его ветке case или после switch, к слиянию которого дошла одна она, пока место не переписано",
+                text,
+                ir_text::place(&prefix)
+            )),
+        }
+    }
+
+    /// Номер элемента массива: переменная `i64` или число.
+    fn element(&self, st: &St, index: &Index, computed: bool, text: &str) -> R<()> {
+        if let Index::Var(v) = index {
+            if self.types.get(v) != Some(&self.d.scalar(Scalar::I64)) {
+                return self.fail(format!("номер элемента {} — не переменная i64", v));
+            }
+            if computed && self.get(st, v, &[]) != Held::Full {
+                return self.fail(format!("в номере элемента {} нет значения", v));
+            }
+            if computed {
+                let var = Place {
+                    base: v.clone(),
+                    deref: false,
+                    path: Vec::new(),
+                };
+                self.access(st, &var, Use::Read, &format!("номер элемента {}", v))?;
+            }
+        }
+        if computed {
+            self.may_crash(|| format!("элемент массива {}", text))?;
+        }
+        Ok(())
     }
 
     /// Объявление: у переменной один тип на всю функцию, параметр заново не объявляется.
     /// В переменной не должно остаться непростого значения.
-    fn declare(&mut self, st: &mut St, name: &str, ty: &Type) -> R<()> {
+    fn declare(&mut self, st: &mut St, name: &str, ty: Ty) -> R<()> {
         if !name_ok(name) {
             return self.fail(format!(
                 "переменная {:?}: имя нельзя записать текстом IR — оно пустое или с обратной кавычкой или управляющим символом",
                 name
             ));
         }
-        self.check_var_type(ty)?;
         if self.modes.contains_key(name) {
             return self.fail(format!("{} — параметр, объявить его заново нельзя", name));
         }
         match self.types.get(name) {
-            Some(t) if t != ty => {
+            Some(t) if *t != ty => {
                 return self.fail(format!(
                     "{} уже объявлена с типом {}, а здесь {}",
                     name,
-                    ir_text::ty(t),
-                    ir_text::ty(ty)
+                    self.d.show(*t),
+                    self.d.show(ty)
                 ))
             }
             Some(_) => {}
             None => {
-                self.types.insert(name.to_string(), ty.clone());
+                self.types.insert(name.to_string(), ty);
             }
         }
         if let Some(at) = self
@@ -2858,7 +2454,7 @@ impl<'d, 'm> Body<'d, 'm> {
         if self.ordered(ty) {
             st.site.insert(id, self.next_site());
         }
-        if let Type::Ref { .. } = ty {
+        if self.is_ref(ty) {
             st.rebound.insert(id, ());
         }
         Ok(())
@@ -2866,13 +2462,13 @@ impl<'d, 'm> Body<'d, 'm> {
 
     // ── значения ──
 
-    fn constant(&self, c: &Const, expected: &Type) -> R<()> {
-        match (c, expected) {
-            (Const::Int(n), Type::Scalar(s)) if s.int_range().is_some() => match s.int_range() {
+    fn constant(&self, c: &Const, expected: Ty) -> R<()> {
+        match (c, &self.d.node(expected)) {
+            (Const::Int(n), Node::Scalar(s)) if s.int_range().is_some() => match s.int_range() {
                 Some((lo, hi)) if lo <= *n && *n <= hi => Ok(()),
                 _ => self.fail(format!("константа {} не помещается в {}", n, s.name())),
             },
-            (Const::Float(bits), Type::Scalar(s @ (Scalar::F32 | Scalar::F64))) => {
+            (Const::Float(bits), Node::Scalar(s @ (Scalar::F32 | Scalar::F64))) => {
                 let x = f64::from_bits(*bits);
                 if !x.is_finite() {
                     return self.fail("дробная константа должна быть конечной".to_string());
@@ -2882,26 +2478,26 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
                 Ok(())
             }
-            (Const::Bool(_), Type::Scalar(Scalar::Bool))
-            | (Const::Char(_), Type::Scalar(Scalar::Char))
-            | (Const::Unit, Type::Unit) => Ok(()),
+            (Const::Bool(_), Node::Scalar(Scalar::Bool))
+            | (Const::Char(_), Node::Scalar(Scalar::Char))
+            | (Const::Unit, Node::Unit) => Ok(()),
             _ => self.fail(format!(
                 "константа не подходит к типу {}",
-                ir_text::ty(expected)
+                self.d.show(expected)
             )),
         }
     }
 
-    fn copy_of(&self, st: &St, p: &Place, expected: Option<&Type>) -> R<Type> {
+    fn copy_of(&self, st: &St, p: &Place, expected: Option<Ty>) -> R<Ty> {
         let (steps, ty) = self.resolve(st, p)?;
         if let Some(e) = expected {
-            self.same_type(&ty, e)?;
+            self.same_type(ty, e)?;
         }
-        if !self.d.is_copy(&ty) {
+        if !self.d.is_copy(ty) {
             return self.fail(format!(
                 "copy {}: тип {} не простой",
                 ir_text::place(p),
-                ir_text::ty(&ty)
+                self.d.show(ty)
             ));
         }
         if self.held_at(st, p, &steps) != Held::Full {
@@ -2914,10 +2510,10 @@ impl<'d, 'm> Body<'d, 'm> {
         Ok(ty)
     }
 
-    fn take(&mut self, st: &mut St, p: &Place, expected: Option<&Type>) -> R<Type> {
+    fn take(&mut self, st: &mut St, p: &Place, expected: Option<Ty>) -> R<Ty> {
         let (steps, ty) = self.resolve(st, p)?;
         if let Some(e) = expected {
-            self.same_type(&ty, e)?;
+            self.same_type(ty, e)?;
         }
         let what = format!("move {}", ir_text::place(p));
         if p.deref {
@@ -2942,7 +2538,7 @@ impl<'d, 'm> Body<'d, 'm> {
         Ok(ty)
     }
 
-    fn operand(&mut self, st: &mut St, o: &Operand, expected: &Type) -> R<()> {
+    fn operand(&mut self, st: &mut St, o: &Operand, expected: Ty) -> R<()> {
         match o {
             Operand::Const(c) => self.constant(c, expected),
             Operand::Copy(p) => self.copy_of(st, p, Some(expected)).map(|_| ()),
@@ -2950,12 +2546,12 @@ impl<'d, 'm> Body<'d, 'm> {
             Operand::Borrow(p) => self.fail(format!(
                 "borrow {}: заимствование даёт ref, а тип — {}",
                 ir_text::place(p),
-                ir_text::ty(expected)
+                self.d.show(expected)
             )),
             Operand::BorrowMut(p) => self.fail(format!(
                 "borrow mut {}: заимствование даёт mut ref, а тип — {}",
                 ir_text::place(p),
-                ir_text::ty(expected)
+                self.d.show(expected)
             )),
         }
     }
@@ -2968,16 +2564,16 @@ impl<'d, 'm> Body<'d, 'm> {
             Operand::Move(p) => self.take(st, p, None)?,
             _ => return self.fail("величина сдвига — целое".to_string()),
         };
-        match ty {
-            Type::Scalar(s) if s.int_range().is_some() => Ok(()),
+        match self.d.node(ty) {
+            Node::Scalar(s) if s.int_range().is_some() => Ok(()),
             _ => self.fail(format!(
                 "величина сдвига типа {} — не целое",
-                ir_text::ty(&ty)
+                self.d.show(ty)
             )),
         }
     }
 
-    fn rhs(&mut self, st: &mut St, r: &Rhs, expected: &Type) -> R<()> {
+    fn rhs(&mut self, st: &mut St, r: &'m Rhs, expected: Ty) -> R<()> {
         match r {
             Rhs::Use(o) => self.operand(st, o, expected),
             Rhs::Op { op, ty, args } => {
@@ -2996,14 +2592,18 @@ impl<'d, 'm> Body<'d, 'm> {
                     if i == 1 && matches!(op, Op::Shl | Op::Shr) {
                         self.shift_count(st, a)?;
                     } else {
-                        self.operand(st, a, &Type::Scalar(*ty))?;
+                        self.operand(st, a, self.d.scalar(*ty))?;
                     }
                 }
                 let result = match op {
                     Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => Scalar::Bool,
                     _ => *ty,
                 };
-                self.same_type(&Type::Scalar(result), expected)
+                self.same_type(self.d.scalar(result), expected)?;
+                if op.can_crash(*ty) {
+                    self.may_crash(|| format!("{}.{}", op.name(), ty.name()))?;
+                }
+                Ok(())
             }
             Rhs::Conv { from, to, arg } => {
                 if !conv_allowed(*from, *to) {
@@ -3013,41 +2613,60 @@ impl<'d, 'm> Body<'d, 'm> {
                         to.name()
                     ));
                 }
-                self.operand(st, arg, &Type::Scalar(*from))?;
-                self.same_type(&Type::Scalar(*to), expected)
+                self.operand(st, arg, self.d.scalar(*from))?;
+                self.same_type(self.d.scalar(*to), expected)?;
+                if conv_can_crash(*from, *to) {
+                    self.may_crash(|| format!("conv.{}.{}", from.name(), to.name()))?;
+                }
+                Ok(())
             }
-            // await проверяется как обычный вызов (правило 11)
-            Rhs::Call { callee, args, .. } => {
-                let f = self.func(callee)?;
-                if self.d.is_never(&f.result) {
+            Rhs::Call {
+                callee,
+                args,
+                awaited,
+            } => {
+                let f = self.target(callee)?;
+                if self.d.is_never(f.result) {
                     return self.fail(format!(
-                        "функцию {} с результатом — перечислением без вариантов — вызывают только инструкцией call",
-                        f.name
+                        "{} {} с результатом — перечислением без вариантов — вызывают только инструкцией call",
+                        f.kind, f.name
                     ));
                 }
-                self.call(st, f, args)?;
-                self.same_type(&f.result, expected)
+                self.call(st, &f, args, *awaited)?;
+                self.same_type(f.result, expected)
             }
             Rhs::Make {
-                ty, variant, args, ..
+                ty,
+                targs,
+                variant,
+                args,
             } => {
-                self.same_type(&Type::Named(ty.clone(), Vec::new()), expected)?;
-                self.make(st, ty, variant.as_deref(), args.as_deref())
+                let what = match variant {
+                    Some(v) => format!("make {}{}.{}", ty, ir_text::gen_args(targs), v),
+                    None => format!("make {}{}", ty, ir_text::gen_args(targs)),
+                };
+                let made = self.d.made(&self.scope, ty, targs);
+                let made = match self.ok(made.map_err(|e| format!("{}: {}", what, e)))? {
+                    Some(t) => t,
+                    None => return self.fail(format!("{}: нет такого типа", what)),
+                };
+                self.same_type(made, expected)?;
+                self.make(st, made, variant.as_deref(), args.as_deref(), &what)
             }
-            Rhs::Tuple(items) => match expected {
-                Type::Tuple(ts) if ts.len() == items.len() => {
-                    for (o, t) in items.iter().zip(ts) {
-                        self.operand(st, o, t)?;
+            Rhs::Tuple(items) => match self.d.node(expected) {
+                Node::Tuple(ts) if ts.len() == items.len() => {
+                    for (o, t) in items.iter().zip(ts.iter()) {
+                        self.operand(st, o, *t)?;
                     }
                     Ok(())
                 }
                 _ => self.fail(format!(
                     "кортеж не подходит к типу {}",
-                    ir_text::ty(expected)
+                    self.d.show(expected)
                 )),
             },
-            Rhs::Array(items) => match expected {
-                Type::Array(t, n) if *n == items.len() as u64 => {
+            Rhs::Array(items) => match self.d.node(expected) {
+                Node::Array(t, n) if n == items.len() as u64 => {
                     for o in items {
                         self.operand(st, o, t)?;
                     }
@@ -3055,31 +2674,27 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
                 _ => self.fail(format!(
                     "массив не подходит к типу {}",
-                    ir_text::ty(expected)
+                    self.d.show(expected)
                 )),
             },
         }
     }
 
-    /// Поля по именам в порядке записи; каждое ровно один раз.
-    fn named_fields(
-        &mut self,
-        st: &mut St,
-        fields: &[Field],
-        index: &HashMap<&str, usize>,
-        args: &[Arg],
-        what: &str,
-    ) -> R<()> {
-        let mut seen = vec![false; fields.len()];
+    /// Поля записи или варианта — группа `g` типа `ty` — по именам в порядке записи; каждое
+    /// ровно один раз.
+    fn named_fields(&mut self, st: &mut St, ty: Ty, g: usize, args: &[Arg], what: &str) -> R<()> {
+        let d = self.d;
+        let index = d.parts(ty, g).map(|g| &g.index);
+        let mut seen = vec![false; index.map_or(0, HashMap::len)];
         for a in args {
             let k = a
                 .name
                 .as_ref()
-                .and_then(|name| index.get(name.as_str()).copied());
-            match k {
-                Some(k) if !seen[k] => {
+                .and_then(|name| index?.get(name.as_str()).copied());
+            match k.and_then(|k| Some((k, d.part(ty, g, k)?))) {
+                Some((k, t)) if !seen[k] => {
                     seen[k] = true;
-                    self.operand(st, &a.value, &fields[k].ty)?;
+                    self.operand(st, &a.value, t)?;
                 }
                 _ => return self.fail(format!("{}: поля указаны не так, как объявлены", what)),
             }
@@ -3093,44 +2708,38 @@ impl<'d, 'm> Body<'d, 'm> {
     fn make(
         &mut self,
         st: &mut St,
-        ty: &str,
+        ty: Ty,
         variant: Option<&str>,
         args: Option<&[Arg]>,
+        what: &str,
     ) -> R<()> {
-        let vname = match variant {
+        let d = self.d;
+        let g = match variant {
+            None if !d.is_struct(ty) => {
+                return self.fail(format!("{}: нет такой записи", what));
+            }
             None => {
-                let what = format!("make {}", ty);
-                let s: &'m StructDecl = match self.d.structs.get(ty) {
-                    Some(s) => s,
-                    None => return self.fail(format!("{}: нет такой записи", what)),
-                };
                 return match args {
-                    Some(args) => {
-                        let d = self.d;
-                        self.named_fields(st, &s.fields, &d.fields[ty], args, &what)
-                    }
+                    Some(args) => self.named_fields(st, ty, 0, args, what),
                     None => self.fail(format!("{}: поля записи — в скобках", what)),
                 };
             }
-            Some(v) => v,
-        };
-        let what = format!("make {}.{}", ty, vname);
-        let e: &'m EnumDecl = match self.d.enums.get(ty) {
-            Some(e) => e,
-            None => return self.fail(format!("{}: нет такого перечисления", what)),
-        };
-        let vi = match self.d.variant(ty, vname) {
-            Some(vi) => vi,
-            None => return self.fail(format!("{}: нет такого варианта", what)),
-        };
-        let var = &e.variants[vi];
-        match (&var.payload, args) {
-            (Payload::None, None) => Ok(()),
-            (Payload::One(t), Some([a])) if a.name.is_none() => self.operand(st, &a.value, t),
-            (Payload::Fields(fs), Some(args)) => {
-                let d = self.d;
-                self.named_fields(st, fs, &d.payload_fields[ty][vi], args, &what)
+            Some(_) if d.is_struct(ty) => {
+                return self.fail(format!("{}: нет такого перечисления", what));
             }
+            Some(v) => match d.variant(ty, v) {
+                Some(vi) => vi,
+                None => return self.fail(format!("{}: нет такого варианта", what)),
+            },
+        };
+        let form = d.parts(ty, g).map(|g| g.form);
+        match (form, args) {
+            (Some(Form::None), None) => Ok(()),
+            (Some(Form::One), Some([a])) if a.name.is_none() => match d.part(ty, g, 0) {
+                Some(t) => self.operand(st, &a.value, t),
+                None => self.fail(format!("{}: значение варианта потеряно", what)),
+            },
+            (Some(Form::Fields), Some(args)) => self.named_fields(st, ty, g, args, what),
             _ => self.fail(format!(
                 "{}: значения не подходят к объявлению варианта",
                 what
@@ -3181,22 +2790,26 @@ impl<'d, 'm> Body<'d, 'm> {
         Ok(())
     }
 
-    fn call(&mut self, st: &mut St, f: &'m Func, args: &[Operand]) -> R<()> {
+    /// Аргументы вызова по порядку и по режимам параметров, затем требования.
+    fn call(&mut self, st: &mut St, f: &Target<'m>, args: &'m [Operand], awaited: bool) -> R<()> {
+        self.d.earn(args.len());
         if args.len() != f.params.len() {
             return self.fail(format!(
-                "функция {} берёт аргументов: {}; дано: {}",
+                "{} {} берёт аргументов: {}; дано: {}",
+                f.kind,
                 f.name,
                 f.params.len(),
                 args.len()
             ));
         }
         let mut lent = Lent::default();
-        for (p, a) in f.params.iter().zip(args) {
+        for ((p, pty), a) in f.func.params.iter().zip(&f.params).zip(args) {
+            let pty = *pty;
             match (p.mode, a) {
                 (Mode::Read, Operand::Borrow(place)) => {
                     self.lent_check(&lent, place, false)?;
                     let (steps, ty) = self.resolve(st, place)?;
-                    self.same_type(&ty, &p.ty)?;
+                    self.same_type(ty, pty)?;
                     if self.held_at(st, place, &steps) != Held::Full {
                         return self.fail(format!(
                             "borrow {}: значения нет или часть его перемещена",
@@ -3209,13 +2822,13 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
                 (Mode::Read | Mode::Take, Operand::Copy(place)) => {
                     self.lent_check(&lent, place, false)?;
-                    self.operand(st, a, &p.ty)?;
+                    self.operand(st, a, pty)?;
                 }
-                (Mode::Read | Mode::Take, Operand::Const(_)) => self.operand(st, a, &p.ty)?,
+                (Mode::Read | Mode::Take, Operand::Const(_)) => self.operand(st, a, pty)?,
                 (Mode::Mut, Operand::BorrowMut(place)) => {
                     self.lent_check(&lent, place, true)?;
                     let (steps, ty) = self.resolve(st, place)?;
-                    self.same_type(&ty, &p.ty)?;
+                    self.same_type(ty, pty)?;
                     if !place.deref && self.modes.get(&place.base) == Some(&Mode::Read) {
                         return self.fail(format!(
                             "borrow mut {}: {} — параметр для чтения",
@@ -3237,7 +2850,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
                 (Mode::Take, Operand::Move(place)) => {
                     self.lent_check(&lent, place, true)?;
-                    self.operand(st, a, &p.ty)?;
+                    self.operand(st, a, pty)?;
                 }
                 _ => {
                     return self.fail(format!(
@@ -3247,19 +2860,21 @@ impl<'d, 'm> Body<'d, 'm> {
                 }
             }
         }
-        Ok(())
+        self.requirements(f, awaited)
     }
 
     // ── инструкции ──
 
     /// Блок; результат — достижим ли его конец. После безусловного выхода инструкций нет.
-    fn block(&mut self, st: &mut St, b: &Block) -> R<bool> {
+    fn block(&mut self, st: &mut St, b: &'m Block) -> R<bool> {
         // варианты, ставшие известными после switch в этом блоке, известны до его конца
         let mark = self.facts.len();
         let n = b.stmts.len();
         for (i, s) in b.stmts.iter().enumerate() {
             self.path.push((i + 1).to_string());
+            self.d.earn(1);
             let reach = self.stmt(st, s)?;
+            self.answered()?;
             self.path.pop();
             if !reach {
                 if i + 1 < n {
@@ -3278,7 +2893,7 @@ impl<'d, 'm> Body<'d, 'm> {
     }
 
     #[inline(always)]
-    fn nested(&mut self, label: String, st: &mut St, b: &Block) -> R<bool> {
+    fn nested(&mut self, label: String, st: &mut St, b: &'m Block) -> R<bool> {
         self.path.push(label);
         let r = self.block(st, b)?;
         self.path.pop();
@@ -3339,7 +2954,7 @@ impl<'d, 'm> Body<'d, 'm> {
     /// Инструкция. Рекурсия по вложенности блоков идёт через `if`, `switch` и `loop`, и в их
     /// кадрах — только состояние ветки: проверки до веток и слияние после них, как и прочие
     /// инструкции, — в своих функциях. Так кадр на уровень вложенности не растёт.
-    fn stmt(&mut self, st: &mut St, s: &Stmt) -> R<bool> {
+    fn stmt(&mut self, st: &mut St, s: &'m Stmt) -> R<bool> {
         match s {
             Stmt::If {
                 cond,
@@ -3368,8 +2983,8 @@ impl<'d, 'm> Body<'d, 'm> {
         &mut self,
         st: &mut St,
         cond: &Place,
-        then: &Block,
-        otherwise: &Block,
+        then: &'m Block,
+        otherwise: &'m Block,
         after: &Option<State>,
     ) -> R<bool> {
         self.if_cond(st, cond)?;
@@ -3396,7 +3011,7 @@ impl<'d, 'm> Body<'d, 'm> {
     #[inline(never)]
     fn if_cond(&mut self, st: &St, cond: &Place) -> R<()> {
         let (steps, ty) = self.resolve(st, cond)?;
-        self.same_type(&ty, &Type::Scalar(Scalar::Bool))?;
+        self.same_type(ty, self.d.scalar(Scalar::Bool))?;
         if self.held_at(st, cond, &steps) != Held::Full {
             return self.fail(format!("в условии {} нет значения", ir_text::place(cond)));
         }
@@ -3421,11 +3036,12 @@ impl<'d, 'm> Body<'d, 'm> {
 
     /// Инструкции без вложенных блоков.
     #[inline(never)]
-    fn plain(&mut self, st: &mut St, s: &Stmt) -> R<bool> {
+    fn plain(&mut self, st: &mut St, s: &'m Stmt) -> R<bool> {
         match s {
             Stmt::Local { name, ty } => {
+                let ty = self.var_type(ty)?;
                 self.declare(st, name, ty)?;
-                if let Type::Ref { .. } = ty {
+                if self.is_ref(ty) {
                     self.unhold(st, name)?;
                 }
                 self.kill_facts(&Place {
@@ -3435,8 +3051,8 @@ impl<'d, 'm> Body<'d, 'm> {
                 });
             }
             Stmt::Define { name, ty, value } => {
-                self.check_var_type(ty)?;
-                if let Type::Ref { .. } = ty {
+                let ty = self.var_type(ty)?;
+                if self.is_ref(ty) {
                     let loan = self.ref_rhs(st, value, ty, name)?;
                     self.declare(st, name, ty)?;
                     self.bind(st, name, &loan)?;
@@ -3455,10 +3071,7 @@ impl<'d, 'm> Body<'d, 'm> {
             Stmt::Swap(a, b) => self.swap(st, a, b)?,
             Stmt::Drop(place) => {
                 let what = format!("drop {}", ir_text::place(place));
-                if !place.deref
-                    && place.path.is_empty()
-                    && matches!(self.types.get(&place.base), Some(Type::Ref { .. }))
-                {
+                if !place.deref && place.path.is_empty() && self.is_ref(self.ty_of(&place.base)) {
                     return self.fail(format!(
                         "{}: ссылку не уничтожают — заём кончает end {}",
                         what, place.base
@@ -3482,17 +3095,20 @@ impl<'d, 'm> Body<'d, 'm> {
                 self.access(st, place, Use::Take, &what)?;
                 self.set(st, &place.base, &steps, Held::Empty)?;
             }
-            // await проверяется как обычный вызов (правило 11)
-            Stmt::Call { callee, args, .. } => {
-                let f = self.func(callee)?;
-                let never = self.d.is_never(&f.result);
-                if f.result != Type::Unit && !never {
+            Stmt::Call {
+                callee,
+                args,
+                awaited,
+            } => {
+                let f = self.target(callee)?;
+                let never = self.d.is_never(f.result);
+                if f.result != UNIT && !never {
                     return self.fail(format!(
                         "результат вызова {} не используется: инструкция call — для функций с результатом () или перечислением без вариантов",
                         f.name
                     ));
                 }
-                self.call(st, f, args)?;
+                self.call(st, &f, args, *awaited)?;
                 return Ok(!never);
             }
             // вложенные блоки разбирает `stmt`
@@ -3579,41 +3195,41 @@ impl<'d, 'm> Body<'d, 'm> {
             }
             Stmt::Return(value) => {
                 match value {
-                    None if self.result != Type::Unit => {
+                    None if self.result != UNIT => {
                         return self.fail(format!(
                             "return без значения, а результат {}",
-                            ir_text::ty(&self.result)
+                            self.result_text()
                         ))
                     }
                     None => {}
-                    Some(o) if matches!(self.result, Type::Ref { .. }) => {
+                    Some(o) if self.is_ref(self.result) => {
                         let kept = self.return_ref(st, o)?;
                         self.no_owned(st)?;
                         self.no_loans(st, Some(&kept), "return")?;
                         return Ok(false);
                     }
-                    Some(o) => {
-                        let r = self.result.clone();
-                        self.operand(st, o, &r)?;
-                    }
+                    Some(o) => self.operand(st, o, self.result)?,
                 }
                 self.no_owned(st)?;
                 self.no_loans(st, None, "return")?;
                 return Ok(false);
             }
-            Stmt::Crash(_) => return Ok(false),
+            Stmt::Crash(_) => {
+                self.may_crash(|| "crash".to_string())?;
+                return Ok(false);
+            }
             Stmt::End(r) => self.end(st, r)?,
         }
         Ok(true)
     }
 
-    fn assign(&mut self, st: &mut St, place: &Place, value: &Rhs) -> R<()> {
+    fn assign(&mut self, st: &mut St, place: &Place, value: &'m Rhs) -> R<()> {
         let text = ir_text::place(place);
         // номера элементов места читаются до правой части
         let (steps, ty) = self.resolve(st, place)?;
-        if let Type::Ref { .. } = ty {
+        if self.is_ref(ty) {
             // переменная-ссылка получает другой заём; прежний теряет держателя
-            let loan = self.ref_rhs(st, value, &ty, &place.base)?;
+            let loan = self.ref_rhs(st, value, ty, &place.base)?;
             self.declared_here(st, &place.base, &format!("запись в {}", text))?;
             self.bind(st, &place.base, &loan)?;
             self.kill_facts(place);
@@ -3625,7 +3241,7 @@ impl<'d, 'm> Body<'d, 'm> {
                 text, place.base
             ));
         }
-        self.rhs(st, value, &ty)?;
+        self.rhs(st, value, ty)?;
         // правая часть могла сделать вариант на пути неизвестным: сверка ещё раз, номера уже прочитаны
         self.place_path(st, place, false)?;
         self.access(st, place, Use::Write, &format!("запись в {}", text))?;
@@ -3637,7 +3253,7 @@ impl<'d, 'm> Body<'d, 'm> {
                         text
                     ));
                 }
-                if !self.d.is_copy(&ty) {
+                if !self.d.is_copy(ty) {
                     return self.fail(format!(
                         "запись в {}: непростое значение в элементе массива не заменить — его нельзя отдельно забрать или уничтожить",
                         text
@@ -3654,13 +3270,13 @@ impl<'d, 'm> Body<'d, 'm> {
                     }
                 }
                 let old = self.held_at(st, place, &steps);
-                if let Some(at) = self.owned_in(&old, &ty, &text) {
+                if let Some(at) = self.owned_in(&old, ty, &text) {
                     return self.fail(format!(
                         "в {} ещё есть непростое значение: сначала drop",
                         at
                     ));
                 }
-                if !place.deref && !self.d.is_copy(&ty) {
+                if !place.deref && !self.d.is_copy(ty) {
                     self.declared_here(st, &place.base, &format!("запись в {}", text))?;
                 }
                 if !place.deref && self.modes.get(&place.base) != Some(&Mode::Mut) {
@@ -3684,11 +3300,11 @@ impl<'d, 'm> Body<'d, 'm> {
             return self.fail(format!(
                 "{}: типы {} и {} разные",
                 text,
-                ir_text::ty(&ta),
-                ir_text::ty(&tb)
+                self.d.show(ta),
+                self.d.show(tb)
             ));
         }
-        if let Type::Ref { .. } = ta {
+        if self.is_ref(ta) {
             return self.fail(format!(
                 "{}: ссылки местами не меняют — в опыте шага 3 их переносят move",
                 text
@@ -3724,8 +3340,8 @@ impl<'d, 'm> Body<'d, 'm> {
         &mut self,
         st: &mut St,
         on: &Place,
-        cases: &[Case],
-        otherwise: Option<&Block>,
+        cases: &'m [Case],
+        otherwise: Option<&'m Block>,
         after: &Option<State>,
     ) -> R<bool> {
         let labels = self.switch_labels(st, on, cases, otherwise)?;
@@ -3809,27 +3425,23 @@ impl<'d, 'm> Body<'d, 'm> {
         if held != Held::Empty {
             self.access(st, on, Use::Read, &format!("switch {}", text))?;
         }
-        let e: Option<&'m EnumDecl> = match &ty {
-            Type::Named(n, _) => self.d.enums.get(n.as_str()).copied(),
+        let e = self.d.variants(ty);
+        let node = self.d.node(ty);
+        // сколько значений у типа
+        let total: Option<i128> = match (&node, e) {
+            (_, Some(n)) => Some(n as i128),
+            (Node::Scalar(Scalar::Bool), _) => Some(2),
+            // скалярные значения Unicode: все кодовые точки без суррогатов
+            (Node::Scalar(Scalar::Char), _) => Some(0x11_0000 - 0x800),
+            (Node::Scalar(s), _) => s.int_range().map(|(lo, hi)| hi - lo + 1),
             _ => None,
         };
-        // сколько значений у типа
-        let total: i128 = match (&ty, e) {
-            (_, Some(e)) => e.variants.len() as i128,
-            (Type::Scalar(Scalar::Bool), _) => 2,
-            // скалярные значения Unicode: все кодовые точки без суррогатов
-            (Type::Scalar(Scalar::Char), _) => 0x11_0000 - 0x800,
-            (Type::Scalar(s), _) => match s.int_range() {
-                Some((lo, hi)) => hi - lo + 1,
-                None => return self.fail(format!("switch по {} типа {} нельзя", text, s.name())),
-            },
-            _ => {
-                return self.fail(format!(
-                    "switch по {} типа {} нельзя",
-                    text,
-                    ir_text::ty(&ty)
-                ))
-            }
+        let Some(total) = total else {
+            return self.fail(format!(
+                "switch по {} типа {} нельзя",
+                text,
+                self.d.show(ty)
+            ));
         };
         // у варианта части могут быть перемещены: switch смотрит только вариант
         if held == Held::Empty || (e.is_none() && held != Held::Full) {
@@ -3838,12 +3450,12 @@ impl<'d, 'm> Body<'d, 'm> {
         let mut labels: Vec<(String, Option<usize>)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for c in cases {
-            let (key, vi) = match (&c.label, e, &ty) {
-                (CaseLabel::Variant(v), Some(e), _) => match self.d.variant(&e.name, v) {
+            let (key, vi) = match (&c.label, e, &node) {
+                (CaseLabel::Variant(v), Some(_), _) => match self.d.variant(ty, v) {
                     Some(vi) => (v.clone(), Some(vi)),
                     None => return self.fail(format!("case {}: такого варианта нет", v)),
                 },
-                (CaseLabel::Value(Const::Int(n)), None, Type::Scalar(s))
+                (CaseLabel::Value(Const::Int(n)), None, Node::Scalar(s))
                     if s.int_range().is_some() =>
                 {
                     match s.int_range() {
@@ -3857,10 +3469,10 @@ impl<'d, 'm> Body<'d, 'm> {
                         }
                     }
                 }
-                (CaseLabel::Value(Const::Char(ch)), None, Type::Scalar(Scalar::Char)) => {
+                (CaseLabel::Value(Const::Char(ch)), None, Node::Scalar(Scalar::Char)) => {
                     (format!("{:?}", ch), None)
                 }
-                (CaseLabel::Value(Const::Bool(b)), None, Type::Scalar(Scalar::Bool)) => {
+                (CaseLabel::Value(Const::Bool(b)), None, Node::Scalar(Scalar::Bool)) => {
                     (b.to_string(), None)
                 }
                 _ => return self.fail(format!("метка case не подходит к switch {}", text)),
@@ -3897,7 +3509,7 @@ impl<'d, 'm> Body<'d, 'm> {
         st: &mut St,
         label: &str,
         head: &State,
-        body: &Block,
+        body: &'m Block,
         after: &Option<State>,
     ) -> R<bool> {
         let mut sb = self.enter_loop(st, label, head, body, after)?;

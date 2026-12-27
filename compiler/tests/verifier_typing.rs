@@ -22,6 +22,7 @@
 
 use nulixc::interp::{self, Limits, Stop};
 use nulixc::ir_text::parse;
+use nulixc::lower::infer_crash;
 use nulixc::verify::verify;
 
 const TYPES: [&str; 12] = [
@@ -167,13 +168,15 @@ fn judge(items: Vec<(String, String)>) -> Tally {
     let mut t = Tally::default();
     for (name, text) in items {
         t.total += 1;
-        let m = match parse(&text) {
+        let mut m = match parse(&text) {
             Ok(m) => m,
             Err(_) => {
                 t.unreadable += 1;
                 continue;
             }
         };
+        // о требованиях эти программы не говорят: `crash` дописан, как это делает перевод
+        infer_crash(&mut m);
         let accepted = verify(&m).is_ok();
         let invalid = match interp::run_tests(&m, Limits::default()) {
             Ok(rs) => rs

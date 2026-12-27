@@ -4,13 +4,17 @@ struct Token { id: i64 }
 
 struct Pair { a: Token, b: Token }
 
-copy struct Point { x: f64, y: f64 }
+struct Point { x: f64, y: f64 }
+
+impl std.Copy for Point { }
 
 enum Shape { Circle(f64), Rect(w: f64, h: f64), Dot }
 
 enum Opt { No, Yes(Token) }
 
-copy enum Dir { Left(i64), Right(i64) }
+enum Dir { Left(i64), Right(i64) }
+
+impl std.Copy for Dir { }
 
 func area(s: Shape) -> f64 {
   switch s {
@@ -86,7 +90,7 @@ func use_take() -> i64 {
   return copy r
 }
 
-func use_refill() -> i64 {
+func use_refill() -> i64 uses (crash) {
   p: Pair = call pair(const 3, const 4)
   q: Pair = call refill(move p)
   t1: i64 = copy q.a.id
@@ -97,12 +101,12 @@ func use_refill() -> i64 {
   return copy r
 }
 
-func bump(n: i64 take) -> i64 {
+func bump(n: i64 take) -> i64 uses (crash) {
   n = add.i64(copy n, const 1)
   return copy n
 }
 
-func use_bump() -> i64 {
+func use_bump() -> i64 uses (crash) {
   x: i64 = const 5
   y: i64 = call bump(copy x)
   r: i64 = add.i64(copy x, copy y)
@@ -115,7 +119,7 @@ func mirror(p: Point) -> Point {
   return copy q
 }
 
-func fill(buf: Array[i64, 4] mut, v: i64) {
+func fill(buf: Array[i64, 4] mut, v: i64) uses (crash) {
   i: i64 = const 0
   loop L [held: i] {
     t: bool = lt.i64(copy i, const 4)
@@ -127,14 +131,14 @@ func fill(buf: Array[i64, 4] mut, v: i64) {
   } [held: i]
 }
 
-func sum4(xs: Array[i64, 4]) -> i64 {
+func sum4(xs: Array[i64, 4]) -> i64 uses (crash) {
   s: i64 = add.i64(copy xs[0], copy xs[1])
   s = add.i64(copy s, copy xs[2])
   s = add.i64(copy s, copy xs[3])
   return copy s
 }
 
-func fill_sum() -> i64 {
+func fill_sum() -> i64 uses (crash) {
   a: Array[i64, 4] = array(const 1, const 2, const 3, const 4)
   s0: i64 = call sum4(copy a)
   call fill(borrow mut a, const 5)
@@ -144,12 +148,12 @@ func fill_sum() -> i64 {
   return copy r
 }
 
-func at(xs: Array[i64, 4], i: i64) -> i64 {
+func at(xs: Array[i64, 4], i: i64) -> i64 uses (crash) {
   v: i64 = copy xs[i]
   return copy v
 }
 
-func grid() -> i64 {
+func grid() -> i64 uses (crash) {
   r0: Array[i64, 2] = array(const 1, const 2)
   r1: Array[i64, 2] = array(const 3, const 4)
   g: Array[Array[i64, 2], 2] = array(copy r0, copy r1)
@@ -168,7 +172,7 @@ func tuples() -> char {
 }
 
 ; непростое значение переживает цикл: записанные состояния называют его
-func carry(n: i64) -> i64 {
+func carry(n: i64) -> i64 uses (crash) {
   t: Token = make Token(id: const 0)
   i: i64 = const 0
   loop L [held: t, i] {
@@ -217,7 +221,7 @@ func unwrap_or(o: Opt take, d: i64) -> i64 {
   }
 }
 
-func use_unwrap(k: i64) -> i64 {
+func use_unwrap(k: i64) -> i64 uses (crash) {
   t: Token = make Token(id: copy k)
   y: Opt = make Opt.Yes(move t)
   n: Opt = make Opt.No
@@ -228,7 +232,7 @@ func use_unwrap(k: i64) -> i64 {
 }
 
 ; вариант известен во всём цикле: тело цикла место не переписывает
-func sum_width(s: Shape, n: i64) -> f64 {
+func sum_width(s: Shape, n: i64) -> f64 uses (crash) {
   acc: f64 = const 0.0
   switch s {
     case Rect {
@@ -255,7 +259,7 @@ func `swap`(a: i64 mut, b: i64 mut) {
 
 ; swap меняет местами значения двух мест; так заменяют непростой элемент массива и непростую
 ; часть параметра mut — их нельзя забрать, а swap не оставляет места пустым
-func swap_tokens(xs: Array[Token, 2] mut) {
+func swap_tokens(xs: Array[Token, 2] mut) uses (crash) {
   swap xs[0], xs[1]
 }
 
@@ -264,13 +268,13 @@ func replace_a(p: Pair mut, t: Token take) {
   drop t
 }
 
-func reverse3(xs: Array[Token, 3] mut) {
+func reverse3(xs: Array[Token, 3] mut) uses (crash) {
   i: i64 = const 0
   j: i64 = const 2
   swap xs[i], xs[j]
 }
 
-func use_swap_instr() -> i64 {
+func use_swap_instr() -> i64 uses (crash) {
   t1: Token = make Token(id: const 1)
   t2: Token = make Token(id: const 2)
   xs: Array[Token, 2] = array(move t1, move t2)
@@ -300,7 +304,7 @@ func swap_rest() -> i64 {
   return copy r
 }
 
-func use_reverse() -> i64 {
+func use_reverse() -> i64 uses (crash) {
   t1: Token = make Token(id: const 1)
   t2: Token = make Token(id: const 2)
   t3: Token = make Token(id: const 3)
@@ -318,7 +322,7 @@ func use_reverse() -> i64 {
 }
 
 ; элементы с разными числами-номерами не пересекаются: их можно одолжить в одном вызове
-func swap_ends() -> i64 {
+func swap_ends() -> i64 uses (crash) {
   xs: Array[i64, 3] = array(const 1, const 2, const 3)
   call `swap`(borrow mut xs[0], borrow mut xs[2])
   t0: i64 = copy xs[0]
@@ -384,7 +388,7 @@ func rebuild(p: Pair take) -> Pair {
   return move p
 }
 
-func use_rebuild() -> i64 {
+func use_rebuild() -> i64 uses (crash) {
   p: Pair = call pair(const 1, const 2)
   q: Pair = call rebuild(move p)
   t1: i64 = copy q.a.id
@@ -416,7 +420,7 @@ func left_or_zero(n: i64) -> i64 {
 }
 
 ; то же в блоке альтернативы: неудача выходит из блока
-func left_in_block(n: i64) -> i64 {
+func left_in_block(n: i64) -> i64 uses (crash) {
   local d: Dir
   c: bool = lt.i64(copy n, const 0)
   if c {

@@ -289,7 +289,7 @@ fn exits_forget_inner_names_and_drop_in_reverse() {
     );
     assert_eq!(
         func_ir(&text, "f"),
-        "func f(c: bool, n: i64) -> i64 {
+        "func f(c: bool, n: i64) -> i64 uses (crash) {
   a: T = call mk()
   b: T = call mk()
   s: i64 = const 0

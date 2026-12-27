@@ -12,7 +12,9 @@ enum Opt { No, Yes(Token) }
 
 enum Shape { Circle(f64), Rect(w: f64, h: f64), Dot }
 
-copy enum Dir { Left(i64), Right(i64) }
+enum Dir { Left(i64), Right(i64) }
+
+impl std.Copy for Dir { }
 
 enum Never { }
 
@@ -190,7 +192,7 @@ func stale_after_call() -> i64 {
 }
 
 ; запись в конце прохода меняет вариант к началу следующего
-func stale_in_loop() -> i64 {
+func stale_in_loop() -> i64 uses (crash) {
   d: Dir = make Dir.Left(const 5)
   i: i64 = const 0
   switch d {
@@ -211,7 +213,7 @@ func stale_in_loop() -> i64 {
 }
 
 ; номер элемента изменился: известен вариант другого элемента
-func stale_index() -> i64 {
+func stale_index() -> i64 uses (crash) {
   d0: Dir = make Dir.Left(const 1)
   d1: Dir = make Dir.Right(const 2)
   a: Array[Dir, 2] = array(copy d0, copy d1)
@@ -229,7 +231,7 @@ func stale_index() -> i64 {
 }
 
 ; запись в элемент с неизвестным номером может переписать выбранный
-func stale_element() -> i64 {
+func stale_element() -> i64 uses (crash) {
   d0: Dir = make Dir.Left(const 1)
   a: Array[Dir, 2] = array(copy d0, copy d0)
   i: i64 = const 0
@@ -268,7 +270,7 @@ func stale_target() -> i64 {
 func reads(i: i64 mut, x: i64) { }
 
 ; номер элемента одолжен для изменения раньше, чем прочитан
-func lent_index() {
+func lent_index() uses (crash) {
   a: Array[i64, 2] = array(const 1, const 2)
   i: i64 = const 0
   call reads(borrow mut i, copy a[i])
@@ -312,7 +314,7 @@ func stale_after_inner_switch(n: i64) -> i64 {
 }
 
 ; запись во вложенном цикле меняет вариант к следующему проходу внешнего
-func stale_in_outer_loop() -> i64 {
+func stale_in_outer_loop() -> i64 uses (crash) {
   d: Dir = make Dir.Left(const 5)
   i: i64 = const 0
   switch d {
@@ -350,7 +352,7 @@ func stale_after_define() -> i64 {
   }
 }
 
-func index_empty(xs: Array[i64, 2]) -> i64 {
+func index_empty(xs: Array[i64, 2]) -> i64 uses (crash) {
   local i: i64
   v: i64 = copy xs[i]
   return copy v
@@ -408,7 +410,7 @@ func return_leak() {
   return
 }
 
-func write_empty_array() {
+func write_empty_array() uses (crash) {
   local xs: Array[i64, 2]
   xs[0] = const 1
 }
@@ -469,7 +471,7 @@ func conv_operand_type(x: i64) -> i64 {
 }
 
 ; вызов в теле цикла меняет вариант к следующему проходу
-func stale_lent_in_loop() -> i64 {
+func stale_lent_in_loop() -> i64 uses (crash) {
   d: Dir = make Dir.Left(const 5)
   i: i64 = const 0
   switch d {
@@ -507,7 +509,7 @@ func redeclare_owned() {
 ; ── найдено независимым ревью 20 ноября 2026: каждую из этих проверок можно было убрать незаметно для тестов ──
 
 ; в цикле вызов в определении отдаёт место для изменения
-func stale_lent_in_define() -> i64 {
+func stale_lent_in_define() -> i64 uses (crash) {
   d: Dir = make Dir.Left(const 5)
   i: i64 = const 0
   switch d {
@@ -528,7 +530,7 @@ func stale_lent_in_define() -> i64 {
 }
 
 ; в цикле переменная определяется заново
-func stale_redefined_in_loop() -> i64 {
+func stale_redefined_in_loop() -> i64 uses (crash) {
   d: Dir = make Dir.Left(const 5)
   i: i64 = const 0
   switch d {
@@ -549,7 +551,7 @@ func stale_redefined_in_loop() -> i64 {
 }
 
 ; в цикле вызов в записи отдаёт место для изменения
-func stale_lent_in_assign() -> i64 {
+func stale_lent_in_assign() -> i64 uses (crash) {
   d: Dir = make Dir.Left(const 5)
   i: i64 = const 0
   x: i64 = const 0
@@ -571,7 +573,7 @@ func stale_lent_in_assign() -> i64 {
 }
 
 ; в цикле запись внутри ветки if
-func stale_if_in_loop() -> i64 {
+func stale_if_in_loop() -> i64 uses (crash) {
   d: Dir = make Dir.Left(const 5)
   i: i64 = const 0
   switch d {
@@ -595,7 +597,7 @@ func stale_if_in_loop() -> i64 {
 }
 
 ; в цикле запись внутри ветки case
-func stale_case_in_loop() -> i64 {
+func stale_case_in_loop() -> i64 uses (crash) {
   d: Dir = make Dir.Left(const 5)
   i: i64 = const 0
   switch d {
@@ -621,7 +623,7 @@ func stale_case_in_loop() -> i64 {
 }
 
 ; в цикле запись внутри else у switch
-func stale_else_in_loop() -> i64 {
+func stale_else_in_loop() -> i64 uses (crash) {
   d: Dir = make Dir.Left(const 5)
   i: i64 = const 0
   switch d {
@@ -647,7 +649,7 @@ func stale_else_in_loop() -> i64 {
 }
 
 ; запись в массив целиком меняет вариант выбранного элемента
-func stale_after_whole_write() -> i64 {
+func stale_after_whole_write() -> i64 uses (crash) {
   d0: Dir = make Dir.Left(const 5)
   a: Array[Dir, 2] = array(copy d0, copy d0)
   switch a[0] {
@@ -708,7 +710,7 @@ func make_named_payload() {
   drop o
 }
 
-func shift_count_bool() -> i64 {
+func shift_count_bool() -> i64 uses (crash) {
   x: i64 = const 1
   r: i64 = shl.i64(copy x, const true)
   return copy r
@@ -771,7 +773,7 @@ func stale_after_swap() -> i64 {
 }
 
 ; в цикле swap переписывает место
-func stale_swap_in_loop() -> i64 {
+func stale_swap_in_loop() -> i64 uses (crash) {
   d: Dir = make Dir.Left(const 5)
   e: Dir = make Dir.Right(const 7)
   i: i64 = const 0
@@ -808,7 +810,7 @@ func stale_after_swap_second() -> i64 {
   }
 }
 
-func stale_swap_second_in_loop() -> i64 {
+func stale_swap_second_in_loop() -> i64 uses (crash) {
   d: Dir = make Dir.Left(const 5)
   e: Dir = make Dir.Right(const 7)
   i: i64 = const 0

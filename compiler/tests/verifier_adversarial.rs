@@ -16,6 +16,7 @@
 
 use nulixc::interp::{self, Limits, Stop};
 use nulixc::ir_text::parse;
+use nulixc::lower::infer_crash;
 use nulixc::verify::verify;
 
 /// Общая шапка программ c1–c12.
@@ -23,8 +24,12 @@ const PRE_C: &str = r##"ir 1
 
 struct Token { id: i64 }
 enum E2 { A(Token), B(Token), C }
-copy enum D { L(i64), R(i64) }
-copy struct Q { d: D, n: i64 }
+enum D { L(i64), R(i64) }
+
+impl std.Copy for D { }
+struct Q { d: D, n: i64 }
+
+impl std.Copy for Q { }
 
 func flip(q: Q mut) { q.d = make D.R(const 5) }
 func ident(t: Token take) -> Token { return move t }
@@ -36,7 +41,9 @@ const PRE_W: &str = r##"ir 1
 
 struct Token { id: i64 }
 enum E2 { A(Token), B(Token), C }
-copy enum D { L(i64), R(i64) }
+enum D { L(i64), R(i64) }
+
+impl std.Copy for D { }
 "##;
 
 // ───────── c1–c6: правило «известного варианта» ─────────
@@ -525,13 +532,15 @@ fn adversarial_programs() {
     );
     for c in cases() {
         let text = format!("{}{}", c.prelude, c.body);
-        let m = match parse(&text) {
+        let mut m = match parse(&text) {
             Ok(m) => m,
             Err(e) => {
                 problems.push(format!("{}: программа не читается: {:?}", c.name, e));
                 continue;
             }
         };
+        // о требованиях эти программы не говорят: `crash` дописан, как это делает перевод
+        infer_crash(&mut m);
         let v = verify(&m);
         let invalid = match interp::run_tests(&m, Limits::default()) {
             Ok(rs) => rs

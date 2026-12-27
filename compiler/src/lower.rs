@@ -21,7 +21,7 @@ use crate::core::{
     Type, TypeDecl, TypeKind, UnOp, Use, VariantValue,
 };
 use crate::ir::{self, Mode, Scalar};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Внутренняя ошибка перевода: проверенное дерево оказалось не таким, каким его обещает проверка
 /// исходника.
@@ -49,6 +49,9 @@ fn lower_module(p: &Program) -> R<ir::Module> {
     let mut decls = Vec::new();
     for t in &p.types {
         decls.push(type_decl(p, t, &mut never));
+        if t.copy {
+            decls.push(copy_impl(&t.name));
+        }
     }
     for f in &p.funcs {
         let mut l = FnLower::new(p, &f.body);
@@ -64,20 +67,153 @@ fn lower_module(p: &Program) -> R<ir::Module> {
     }
     if never {
         // встроенный `Never` в IR — обычное перечисление без вариантов (9.36); он простой
-        decls.insert(
-            0,
-            ir::Decl::Enum(ir::EnumDecl {
-                name: "Never".to_string(),
-                generics: Vec::new(),
-                copy: true,
-                variants: Vec::new(),
-            }),
-        );
+        let never = ir::Decl::Enum(ir::EnumDecl {
+            name: "Never".to_string(),
+            generics: Vec::new(),
+            variants: Vec::new(),
+        });
+        decls.splice(0..0, [never, copy_impl("Never")]);
     }
-    Ok(ir::Module {
+    let mut m = ir::Module {
         version: ir::VERSION,
         decls,
+    };
+    infer_crash(&mut m);
+    Ok(m)
+}
+
+/// `impl std.Copy for P { }`: простота типа в IR — реализация (`spec/core-interfaces.md`,
+/// раздел 4).
+fn copy_impl(name: &str) -> ir::Decl {
+    ir::Decl::Impl(ir::ImplDecl {
+        generics: Vec::new(),
+        iface: Some(ir::IfaceRef {
+            name: "std.Copy".to_string(),
+            args: Vec::new(),
+        }),
+        for_type: ir::Type::Named(name.to_string(), Vec::new()),
+        methods: Vec::new(),
     })
+}
+
+/// Дописывает `crash` в требования функций, где возможна авария (7.8, 12.76): в теле есть место
+/// аварии — операция или преобразование, которые могут её дать, элемент массива, `crash` — или
+/// вызов функции, у которой она возможна. Смотрит только вызовы функций по имени: других
+/// перевод пока не даёт. Время линейно, обход без рекурсии.
+pub fn infer_crash(m: &mut ir::Module) {
+    let funcs = || {
+        m.decls.iter().enumerate().filter_map(|(k, d)| match d {
+            ir::Decl::Func(f) => Some((k, f)),
+            _ => None,
+        })
+    };
+    let mut callers: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut crashes = vec![false; m.decls.len()];
+    let mut work = Vec::new();
+    for (k, f) in funcs() {
+        let mut called = Vec::new();
+        let found = crash_places(&f.body, &mut called) || f.uses.contains(&ir::Req::Crash);
+        for name in called {
+            callers.entry(name).or_default().push(k);
+        }
+        if found {
+            crashes[k] = true;
+            work.push(f.name.as_str());
+        }
+    }
+    let names: HashMap<usize, &str> = funcs().map(|(k, f)| (k, f.name.as_str())).collect();
+    while let Some(name) = work.pop() {
+        for k in callers.remove(name).unwrap_or_default() {
+            if !crashes[k] {
+                crashes[k] = true;
+                work.extend(names.get(&k));
+            }
+        }
+    }
+    for (d, crash) in m.decls.iter_mut().zip(crashes) {
+        if let (ir::Decl::Func(f), true) = (d, crash) {
+            if !f.uses.contains(&ir::Req::Crash) {
+                f.uses.push(ir::Req::Crash);
+            }
+        }
+    }
+}
+
+/// Есть ли в теле место возможной аварии; имена функций, которые оно вызывает, — в `called`.
+fn crash_places<'m>(body: &'m ir::Block, called: &mut Vec<&'m str>) -> bool {
+    let elem = |p: &ir::Place| p.path.iter().any(|s| matches!(s, ir::Seg::Elem(_)));
+    let used = |o: &ir::Operand| match o {
+        ir::Operand::Copy(p)
+        | ir::Operand::Move(p)
+        | ir::Operand::Borrow(p)
+        | ir::Operand::BorrowMut(p) => elem(p),
+        ir::Operand::Const(_) => false,
+    };
+    let mut call = |callee: &'m ir::Callee, args: &[ir::Operand]| {
+        if let ir::Callee::Func { name, .. } = callee {
+            called.push(name);
+        }
+        args.iter().any(used)
+    };
+    let rhs = |r: &ir::Rhs| match r {
+        ir::Rhs::Use(o) => used(o),
+        ir::Rhs::Op { op, ty, args } => op.can_crash(*ty) || args.iter().any(used),
+        ir::Rhs::Conv { from, to, arg } => ir::conv_can_crash(*from, *to) || used(arg),
+        ir::Rhs::Call { .. } => false,
+        ir::Rhs::Make { args, .. } => args.iter().flatten().any(|a| used(&a.value)),
+        ir::Rhs::Tuple(items) | ir::Rhs::Array(items) => items.iter().any(used),
+    };
+    let mut found = false;
+    let mut work = vec![body];
+    while let Some(b) = work.pop() {
+        for s in &b.stmts {
+            found |= match s {
+                ir::Stmt::Call { callee, args, .. }
+                | ir::Stmt::Define {
+                    value: ir::Rhs::Call { callee, args, .. },
+                    ..
+                } => call(callee, args),
+                ir::Stmt::Assign {
+                    place,
+                    value: ir::Rhs::Call { callee, args, .. },
+                } => call(callee, args) | elem(place),
+                ir::Stmt::Local { .. }
+                | ir::Stmt::End(_)
+                | ir::Stmt::Break(_)
+                | ir::Stmt::Continue(_)
+                | ir::Stmt::Return(None) => false,
+                ir::Stmt::Define { value, .. } => rhs(value),
+                ir::Stmt::Assign { place, value } => rhs(value) | elem(place),
+                ir::Stmt::Drop(p) => elem(p),
+                ir::Stmt::Swap(a, b) => elem(a) || elem(b),
+                ir::Stmt::If {
+                    cond,
+                    then,
+                    otherwise,
+                    ..
+                } => {
+                    work.extend([then, otherwise]);
+                    elem(cond)
+                }
+                ir::Stmt::Switch {
+                    on,
+                    cases,
+                    otherwise,
+                    ..
+                } => {
+                    work.extend(cases.iter().map(|c| &c.body).chain(otherwise));
+                    elem(on)
+                }
+                ir::Stmt::Loop { body, .. } => {
+                    work.push(body);
+                    false
+                }
+                ir::Stmt::Return(Some(o)) => used(o),
+                ir::Stmt::Crash(_) => true,
+            };
+        }
+    }
+    found
 }
 
 fn ir_type(p: &Program, t: &Type, never: &mut bool) -> ir::Type {
@@ -103,13 +239,11 @@ fn type_decl(p: &Program, t: &TypeDecl, never: &mut bool) -> ir::Decl {
         TypeKind::Struct(fields) => ir::Decl::Struct(ir::StructDecl {
             name: t.name.clone(),
             generics: Vec::new(),
-            copy: t.copy,
             fields: fields.iter().map(|f| field(f, never)).collect(),
         }),
         TypeKind::Enum(variants) => ir::Decl::Enum(ir::EnumDecl {
             name: t.name.clone(),
             generics: Vec::new(),
-            copy: t.copy,
             variants: variants
                 .iter()
                 .map(|v| ir::Variant {

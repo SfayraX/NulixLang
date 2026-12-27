@@ -58,7 +58,12 @@ test \"к нулю\" {
         let start = ir.find(&format!("func {}(", name)).expect("функция в IR");
         let body = &ir[start..start + ir[start..].find("\n}\n").unwrap()];
         assert_eq!(body.matches(op).count(), 1, "{}", body);
-        assert!(!body.contains("if ") && !body.contains("crash"), "{}", body);
+        assert!(body.contains("uses (crash)"), "{}", body);
+        assert!(
+            !body.contains("if ") && !body.contains("crash \""),
+            "{}",
+            body
+        );
     }
     let results = interp::run_tests(&module, Limits::default()).expect("модуль исполняется");
     let got: Vec<(String, Option<String>)> = results

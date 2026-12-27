@@ -14,6 +14,7 @@
 use crate::ir::*;
 use crate::lexer::{ident_cont, ident_start};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// Слова текстовой формы. Имена с таким написанием пишутся в обратных кавычках.
 const WORDS: &[&str] = &[
@@ -134,15 +135,13 @@ fn field(f: &Field) -> String {
 fn decl(d: &Decl) -> String {
     match d {
         Decl::Struct(s) => format!(
-            "{}struct {}{} {}",
-            if s.copy { "copy " } else { "" },
+            "struct {}{} {}",
             type_name(&s.name),
             generics(&s.generics),
             braces(join(&s.fields, field))
         ),
         Decl::Enum(e) => format!(
-            "{}enum {}{} {}",
-            if e.copy { "copy " } else { "" },
+            "enum {}{} {}",
             type_name(&e.name),
             generics(&e.generics),
             braces(join(&e.variants, variant))
@@ -853,6 +852,20 @@ fn quoted(chars: &[char], start: usize, q: char, line: u32) -> Res<(String, usiz
     }
 }
 
+/// Модуль прелюдии (`ir::PRELUDE`): читается один раз на весь процесс. Ошибка — словами.
+pub fn prelude() -> Result<&'static Module, String> {
+    static MODULE: OnceLock<Result<Module, String>> = OnceLock::new();
+    let m = MODULE.get_or_init(|| {
+        parse(PRELUDE).map_err(|e| {
+            format!(
+                "модуль прелюдии не читается: строка {}: {}",
+                e.line, e.message
+            )
+        })
+    });
+    m.as_ref().map_err(Clone::clone)
+}
+
 /// Читает модуль из текстовой формы.
 pub fn parse(text: &str) -> Res<Module> {
     let mut p = Parser {
@@ -1134,7 +1147,6 @@ impl Parser {
     }
 
     fn decl_inner(&mut self) -> Res<Decl> {
-        let copy = self.eat_word("copy");
         if self.eat_word("struct") {
             let name = self.type_name()?;
             let generics = self.generics()?;
@@ -1144,7 +1156,6 @@ impl Parser {
             return Ok(Decl::Struct(StructDecl {
                 name,
                 generics,
-                copy,
                 fields,
             }));
         }
@@ -1163,12 +1174,8 @@ impl Parser {
             return Ok(Decl::Enum(EnumDecl {
                 name,
                 generics,
-                copy,
                 variants,
             }));
-        }
-        if copy {
-            return self.fail("«struct» или «enum» после «copy»");
         }
         if self.at_word("func") {
             let (f, _) = self.func(FuncAt::Module)?;

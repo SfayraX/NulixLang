@@ -120,6 +120,7 @@ fn stop_text(stop: &Stop) -> String {
     match stop {
         Stop::Crash(message) => format!("авария: {}", message),
         Stop::OutOfSteps => "исчерпан бюджет шагов".to_string(),
+        Stop::Limit(message) => format!("предел интерпретатора: {}", message),
         Stop::InvalidIr(message) => format!("внутренняя ошибка: неверный IR: {}", message),
         Stop::Cancelled(log) => format!("задача отменена; уничтожено: {}", log.join(", ")),
     }

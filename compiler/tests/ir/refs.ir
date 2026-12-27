@@ -14,7 +14,7 @@ struct Holder { n: i64, arr: Array[i64, 4] }
 
 enum Opt { Some(i64), None }
 
-func sum_through(p: Pair take) -> i64 {
+func sum_through(p: Pair take) -> i64 uses (crash) {
   r: ref i64 = borrow p.a
   r2: ref i64 = copy r
   t0: i64 = copy *r
@@ -28,7 +28,7 @@ func sum_through(p: Pair take) -> i64 {
   return copy t4
 }
 
-func write_through(p: Pair take, c: bool) -> i64 {
+func write_through(p: Pair take, c: bool) -> i64 uses (crash) {
   m: mut ref i64 = borrow mut p.a
   if c {
     *m = const 5
@@ -42,7 +42,7 @@ func write_through(p: Pair take, c: bool) -> i64 {
   return copy t2
 }
 
-func through_paths(g: Grid take, i: i64) -> i64 {
+func through_paths(g: Grid take, i: i64) -> i64 uses (crash) {
   m: mut ref Grid = borrow mut g
   m2: mut ref Grid = move m
   *m2.cells[i] = const 7
@@ -55,7 +55,7 @@ func through_paths(g: Grid take, i: i64) -> i64 {
   return copy t2
 }
 
-func reborrow(c: Cell take) -> i64 {
+func reborrow(c: Cell take) -> i64 uses (crash) {
   m: mut ref Cell = borrow mut c
   r: ref i64 = borrow *m.v
   t0: i64 = copy *r
@@ -70,7 +70,7 @@ func reborrow(c: Cell take) -> i64 {
   return copy t1
 }
 
-func swap_through(c: Cell take, d: Cell take) -> i64 {
+func swap_through(c: Cell take, d: Cell take) -> i64 uses (crash) {
   m: mut ref Cell = borrow mut c
   swap *m, d
   end m
@@ -94,7 +94,7 @@ func branch_through(f: bool, x: i64, y: i64) -> i64 {
   return copy out
 }
 
-func readers(p: Pair take) -> i64 {
+func readers(p: Pair take) -> i64 uses (crash) {
   r: ref Pair = borrow p
   r2: ref i64 = borrow p.a
   t0: i64 = copy p.a
@@ -108,7 +108,7 @@ func readers(p: Pair take) -> i64 {
   return copy t4
 }
 
-func sibling(p: Pair take) -> i64 {
+func sibling(p: Pair take) -> i64 uses (crash) {
   r: ref i64 = borrow p.a
   t0: i64 = move p.b
   t1: i64 = copy *r
@@ -117,7 +117,7 @@ func sibling(p: Pair take) -> i64 {
   return copy t2
 }
 
-func walk(a: Array[i64, 4]) -> i64 {
+func walk(a: Array[i64, 4]) -> i64 uses (crash) {
   r: ref Array[i64, 4] = borrow a
   i: i64 = const 0
   s: i64 = const 0
@@ -134,7 +134,7 @@ func walk(a: Array[i64, 4]) -> i64 {
   return copy s
 }
 
-func walk_mut(a: Array[i64, 4] take) -> i64 {
+func walk_mut(a: Array[i64, 4] take) -> i64 uses (crash) {
   i: i64 = const 0
   loop L [held: a, i] {
     t0: bool = lt.i64(copy i, const 4)
@@ -182,7 +182,7 @@ func copy_parent(p: Pair take, f: bool) -> i64 {
   return copy t0
 }
 
-func walk_continue(a: Array[i64, 4]) -> i64 {
+func walk_continue(a: Array[i64, 4]) -> i64 uses (crash) {
   r: ref Array[i64, 4] = borrow a
   i: i64 = const 0
   s: i64 = const 0
@@ -200,12 +200,12 @@ func walk_continue(a: Array[i64, 4]) -> i64 {
   return copy s
 }
 
-func first(a: Array[i64, 4]) -> ref(a) i64 {
+func first(a: Array[i64, 4]) -> ref(a) i64 uses (crash) {
   r: ref i64 = borrow a[0]
   return copy r
 }
 
-func use_first(a: Array[i64, 4] take) -> i64 {
+func use_first(a: Array[i64, 4] take) -> i64 uses (crash) {
   x: ref i64 = call first(borrow a)
   v: i64 = copy *x
   end x
@@ -215,7 +215,7 @@ func use_first(a: Array[i64, 4] take) -> i64 {
   return copy t0
 }
 
-func first_via(a: Array[i64, 4] take) -> i64 {
+func first_via(a: Array[i64, 4] take) -> i64 uses (crash) {
   r: ref Array[i64, 4] = borrow a
   x: ref i64 = call first(borrow *r)
   v: i64 = copy *x
@@ -225,7 +225,7 @@ func first_via(a: Array[i64, 4] take) -> i64 {
   return copy v
 }
 
-func first_field(h: Holder take) -> i64 {
+func first_field(h: Holder take) -> i64 uses (crash) {
   x: ref i64 = call first(borrow h.arr)
   v: i64 = copy *x
   end x
@@ -233,7 +233,7 @@ func first_field(h: Holder take) -> i64 {
   return copy v
 }
 
-func pick(a: Array[i64, 4] mut, i: i64) -> mut ref(a) i64 {
+func pick(a: Array[i64, 4] mut, i: i64) -> mut ref(a) i64 uses (crash) {
   m: mut ref i64 = borrow mut a[i]
   t0: i64 = copy *m
   t1: bool = gt.i64(copy t0, const 0)
@@ -247,7 +247,7 @@ func pick(a: Array[i64, 4] mut, i: i64) -> mut ref(a) i64 {
   return move m2
 }
 
-func use_pick(a: Array[i64, 4] take, i: i64) -> i64 {
+func use_pick(a: Array[i64, 4] take, i: i64) -> i64 uses (crash) {
   m: mut ref i64 = call pick(borrow mut a, copy i)
   t0: i64 = copy *m
   *m = add.i64(copy t0, const 100)
@@ -260,7 +260,7 @@ func use_pick(a: Array[i64, 4] take, i: i64) -> i64 {
   return copy t4
 }
 
-func pick_field(h: Holder take, i: i64) -> i64 {
+func pick_field(h: Holder take, i: i64) -> i64 uses (crash) {
   m: mut ref i64 = call pick(borrow mut h.arr, copy i)
   *m = const 42
   end m
@@ -273,7 +273,7 @@ func pick_field(h: Holder take, i: i64) -> i64 {
 
 func tick() uses (suspend) { }
 
-func await_read(p: Pair) -> i64 uses (suspend) {
+func await_read(p: Pair) -> i64 uses (suspend, crash) {
   r: ref i64 = borrow p.a
   await call tick()
   t0: i64 = copy *r
@@ -295,7 +295,7 @@ func inner(q: Pair take, s: Cell mut) -> i64 uses (suspend) {
   return copy t0
 }
 
-func outer(p: Pair take, p2: Pair take) -> i64 uses (suspend) {
+func outer(p: Pair take, p2: Pair take) -> i64 uses (suspend, crash) {
   b: Cell = make Cell(v: const 1)
   x: ref i64 = borrow p.b
   t0: i64 = await call inner(move p2, borrow mut b)
@@ -393,7 +393,7 @@ func simple_redeclared(c: bool) -> i64 {
 }
 
 ; переменная тела цикла держит значение после него
-func body_var_after_loop() -> i64 {
+func body_var_after_loop() -> i64 uses (crash) {
   i: i64 = const 0
   loop L [held: i] {
     a: Pair = make Pair(a: copy i, b: const 6)
@@ -465,7 +465,7 @@ func copy_forgotten_declared_before(c: bool) uses (suspend) {
 
 ; Копия объявлена в теле цикла после await и забыта в его заголовке: на каждом проходе отмена
 ; уничтожает одно и то же в одном порядке.
-func copy_forgotten_in_loop() uses (suspend) {
+func copy_forgotten_in_loop() uses (suspend, crash) {
   y: Pair = make Pair(a: const 1, b: const 2)
   r: ref Pair = borrow y
   x: Pair = make Pair(a: const 3, b: const 4)
@@ -506,7 +506,7 @@ func moved_read_refs(a: Pair, b: Pair, c: bool) uses (suspend) {
 
 ; Переменная тела держит значение после цикла, а после цикла — слияние, где она названа: место
 ; объявления после выхода из цикла у неё есть (случай повторного ревью).
-func body_var_merged_after_loop(c: bool) uses (suspend) {
+func body_var_merged_after_loop(c: bool) uses (suspend, crash) {
   i: i64 = const 0
   loop L [held: i] {
     a: Pair = make Pair(a: copy i, b: const 6)
@@ -547,7 +547,7 @@ func nested_fresh_order(c: bool, d: bool) uses (suspend) {
 
 ; Копия объявлена в конце тела цикла, после его последнего слияния, и забыта в заголовке
 ; цикла: на следующем проходе отмена её не трогает.
-func copy_forgotten_at_loop_head() uses (suspend) {
+func copy_forgotten_at_loop_head() uses (suspend, crash) {
   y: Pair = make Pair(a: const 1, b: const 2)
   r: ref Pair = borrow y
   x: Pair = make Pair(a: const 3, b: const 4)

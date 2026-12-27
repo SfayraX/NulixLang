@@ -6,13 +6,13 @@ func forever() {
   loop L [held:] { }
 }
 
-func down(n: i64) -> i64 {
+func down(n: i64) -> i64 uses (crash) {
   m: i64 = add.i64(copy n, const 1)
   r: i64 = call down(copy m)
   return copy r
 }
 
-func depth(n: i64) -> i64 {
+func depth(n: i64) -> i64 uses (crash) {
   t: bool = eq.i64(copy n, const 0)
   if t {
     return const 0
@@ -22,7 +22,7 @@ func depth(n: i64) -> i64 {
   return copy r
 }
 
-func fail() -> Never {
+func fail() -> Never uses (crash) {
   crash "отказ"
 }
 

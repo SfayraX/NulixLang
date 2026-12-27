@@ -1,16 +1,16 @@
 ir 1
 
-func boom() -> i64 {
+func boom() -> i64 uses (crash) {
   crash "правая часть"
 }
 
-func rhs_first() {
+func rhs_first() uses (crash) {
   a: Array[i64, 2] = array(const 0, const 0)
   i: i64 = const 5
   a[i] = call boom()
 }
 
-func bounds_at_write() {
+func bounds_at_write() uses (crash) {
   a: Array[i64, 2] = array(const 0, const 0)
   i: i64 = const 5
   a[i] = const 1
@@ -22,7 +22,7 @@ func set_one(i: i64 mut) -> i64 {
 }
 
 ; номер элемента читается до правой части: запись идёт в a[0], хотя вызов сделал i = 1
-func index_before_rhs() -> i64 {
+func index_before_rhs() -> i64 uses (crash) {
   a: Array[i64, 2] = array(const 0, const 0)
   i: i64 = const 0
   a[i] = call set_one(borrow mut i)
