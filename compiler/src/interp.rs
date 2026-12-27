@@ -128,16 +128,18 @@ pub fn stack_for(m: &Module, limits: &Limits) -> usize {
         2 * 1024
     };
     let levels = block_depth(m) + 8;
-    // поиск реализаций рекурсивный и идёт поверх кадров вызовов
+    // поиск реализаций рекурсивный и идёт поверх кадров вызовов; его уровень стоит около 6 КБ в
+    // выпускной сборке и 17 КБ в отладочной
     let search = match step4_feature(m) {
-        Some(_) => SEARCH_DEPTH,
+        Some(_) if cfg!(debug_assertions) => SEARCH_DEPTH * 24 * 1024,
+        Some(_) => SEARCH_DEPTH * 8 * 1024,
         None => 0,
     };
     limits
         .depth
         .saturating_mul(levels)
-        .saturating_add(search)
         .saturating_mul(per_level)
+        .saturating_add(search)
         .saturating_add(16 * 1024 * 1024)
         .clamp(crate::stack::STACK_BYTES, crate::stack::INTERP_STACK_MAX)
 }
@@ -989,15 +991,16 @@ struct Program<'m> {
     /// Найденные реализации: интерфейс с аргументами и тип — что найдено («найденное
     /// запоминает», план, раздел 4) и сколько уровней поиска на это нужно: предел глубины не
     /// зависит от того, что запомнено раньше.
-    found: RefCell<HashMap<(IfaceRef, Type), (Lookup<'m>, usize)>>,
-    /// Реализации, которые ищутся сейчас: поиск, который требует сам себя, — неверный IR, как
-    /// и поиск глубже `IMPL_DEPTH`. Сюда же встаёт проверка полей обобщённого типа со словом
-    /// `copy`.
-    searching: RefCell<Vec<(IfaceRef, Type)>>,
-    /// Самый глубокий уровень, до которого дошёл поиск, идущий сейчас.
+    found: RefCell<HashMap<Sought, (Lookup<'m>, usize)>>,
+    /// Что ищется сейчас: поиск, который требует сам себя, — неверный IR. Сюда же встаёт
+    /// проверка полей обобщённого типа со словом `copy`.
+    searching: RefCell<HashSet<Sought>>,
+    /// Искомое, с которого поиск начался, — для сообщений.
+    root: RefCell<Option<Sought>>,
+    /// Сколько уровней занял поиск, идущий сейчас: вложенные поиски и входы в кортежи и массивы.
+    level: Cell<usize>,
+    /// Самый глубокий уровень, до которого он доходил.
     reach: Cell<usize>,
-    /// Предел глубины этого поиска — по искомому, с которого он начался.
-    limit: Cell<usize>,
     /// Типы с ограничениями параметров, про которые `check_type` уже знает, что они правильные.
     well_formed: RefCell<HashSet<Type>>,
     /// Сколько шагов осталось — у загрузки программы, а потом у каждого теста или вызова свой
@@ -1010,16 +1013,17 @@ struct Program<'m> {
     copy_iface: IfaceRef,
 }
 
-/// Запас глубины поиска реализаций сверх размера искомого: превышение — неверный IR, как E0275 в
-/// Rust (план, раздел 3). 128 — как `recursion_limit` у rustc по умолчанию. Размер прибавляется,
-/// потому что интерпретатор ищет для типов уже с аргументами: в полиморфной рекурсии
-/// `f[T: std.Copy]` → `f[std.Option[T]]` проверка тела — один уровень, а поиск для
-/// `Option[…Option[i64]…]` идёт по всем вложенным типам и всё же конечен.
-const IMPL_DEPTH: usize = 128;
-
-/// Глубже поиск не идёт при любом размере искомого: он рекурсивный и занимает стек, запас на
-/// него берёт `stack_for`.
+/// Предел глубины поиска реализаций: он рекурсивный и занимает стек, запас на него берёт
+/// `stack_for`. Это защита интерпретатора, а не правило E0275 (план, раздел 3): то проверяет
+/// проверщик по записанным ограничениям. Интерпретатор ищет для типов уже с аргументами, и в
+/// полиморфной рекурсии `f[T: std.Copy]` → `f[std.Option[T]]`, где проверка тела — один
+/// уровень, поиск идёт по всем вложенным типам. Поиск, который растёт без конца, останавливает
+/// бюджет шагов.
 const SEARCH_DEPTH: usize = 4096;
+
+/// Искомое поиска: интерфейс с аргументами и тип. Хранится в запомненном и среди того, что
+/// ищется сейчас, — без копий.
+type Sought = Rc<(IfaceRef, Type)>;
 
 /// Предел узлов одного типа, построенного подстановкой: превышение — неверный IR, как у rustc
 /// с пределом длины типа. Действует и там, где бюджета шагов нет, — в `nulixc run`.
@@ -1090,9 +1094,10 @@ impl<'m> Program<'m> {
             impls: HashMap::new(),
             inherent: Vec::new(),
             found: RefCell::new(HashMap::new()),
-            searching: RefCell::new(Vec::new()),
+            searching: RefCell::new(HashSet::new()),
+            root: RefCell::new(None),
+            level: Cell::new(0),
             reach: Cell::new(0),
-            limit: Cell::new(0),
             well_formed: RefCell::new(HashSet::new()),
             steps: Cell::new(steps),
             copy_checked: RefCell::new(HashMap::new()),
@@ -1278,7 +1283,7 @@ impl<'m> Program<'m> {
                 self.steps.set(0);
                 Err(Stop::OutOfSteps)
             }
-            None => match self.searching.borrow().first() {
+            None => match self.root.borrow().as_deref() {
                 Some((i, t)) => invalid(format!(
                     "поиск реализации {} для {} строит тип больше {} узлов",
                     ir_text::iface_ref(i),
@@ -1429,15 +1434,11 @@ impl<'m> Program<'m> {
     fn is_copy(&self, t: &Type) -> Result<bool, Stop> {
         Ok(match t {
             Type::Scalar(_) | Type::Unit => true,
-            Type::Tuple(ts) => {
-                for t in ts {
-                    if !self.is_copy(t)? {
-                        return Ok(false);
-                    }
-                }
-                true
+            // внутри поиска вход в кортеж и массив — тоже его уровень: стек у них общий
+            Type::Tuple(_) | Type::Array(..) if self.level.get() > 0 => {
+                return self.deeper(|| self.parts_copy(t))
             }
-            Type::Array(t, _) => self.is_copy(t)?,
+            Type::Tuple(_) | Type::Array(..) => return self.parts_copy(t),
             Type::Named(n, args) => {
                 let keyword = match self.structs.get(n.as_str()) {
                     Some(s) => s.copy,
@@ -1457,7 +1458,7 @@ impl<'m> Program<'m> {
                     self.known_search(levels)?;
                     return Ok(true);
                 }
-                let key = (self.copy_iface.clone(), t.clone());
+                let key = Rc::new((self.copy_iface.clone(), t.clone()));
                 let (why, levels) = self.in_search(&key, || self.copy_fields(t))?;
                 if let Some(why) = why {
                     return invalid(format!("{} со словом copy: {}", ir_text::ty(t), why));
@@ -1469,6 +1470,22 @@ impl<'m> Program<'m> {
             Type::Param(n) => return invalid(format!("параметр типа {} вне своего обобщения", n)),
             Type::SelfType => return invalid("Self вне интерфейса и реализации".to_string()),
         })
+    }
+
+    /// Простые ли элементы кортежа и массива.
+    fn parts_copy(&self, t: &Type) -> Result<bool, Stop> {
+        match t {
+            Type::Tuple(ts) => {
+                for t in ts {
+                    if !self.is_copy(t)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Type::Array(t, _) => self.is_copy(t),
+            _ => self.is_copy(t),
+        }
     }
 
     /// Первая непростая часть записи или перечисления `t` без параметров — поле или значение
@@ -1559,12 +1576,14 @@ impl<'m> Program<'m> {
 
     /// Ищет `key` на следующем уровне поиска реализаций и возвращает итог с числом уровней,
     /// которые понадобились, считая этот. Поиск, который требует сам себя, и поиск глубже
-    /// предела — неверный IR.
+    /// `SEARCH_DEPTH` — неверный IR.
     fn in_search<T>(
         &self,
-        key: &(IfaceRef, Type),
+        key: &Sought,
         find: impl FnOnce() -> Result<T, Stop>,
     ) -> Result<(T, usize), Stop> {
+        // искомое живёт в ключе, в подстановке реализации и как Self — это тоже шаги
+        self.charge(3 * (args_nodes(&key.0.args) + type_nodes(&key.1)))?;
         if self.searching.borrow().contains(key) {
             return invalid(format!(
                 "поиск реализации {} для {} требует сам себя",
@@ -1572,42 +1591,48 @@ impl<'m> Program<'m> {
                 ir_text::ty(&key.1)
             ));
         }
-        // искомое хранится в стеке, в запомненном и в подстановке реализации — это тоже шаги
-        let nodes = args_nodes(&key.0.args) + type_nodes(&key.1);
-        self.charge(nodes)?;
-        let above = self.searching.borrow().len();
+        let above = self.level.get();
         if above == 0 {
-            let limit = usize::try_from(nodes).map_or(SEARCH_DEPTH, |n| IMPL_DEPTH + n);
-            self.limit.set(limit.min(SEARCH_DEPTH));
+            self.root.replace(Some(key.clone()));
         }
-        self.check_depth(above + 1)?;
-        self.searching.borrow_mut().push(key.clone());
+        self.searching.borrow_mut().insert(key.clone());
         let outer = self.reach.replace(above + 1);
-        let out = find();
-        self.searching.borrow_mut().pop();
+        let out = self.deeper(find);
+        self.searching.borrow_mut().remove(key);
         let reach = self.reach.get();
         self.reach.set(reach.max(outer));
+        if above == 0 {
+            self.root.replace(None);
+        }
         Ok((out?, reach - above))
+    }
+
+    /// Уровень поиска глубже.
+    fn deeper<T>(&self, find: impl FnOnce() -> Result<T, Stop>) -> Result<T, Stop> {
+        let above = self.level.get();
+        self.reach_to(above + 1)?;
+        self.level.set(above + 1);
+        let out = find();
+        self.level.set(above);
+        out
     }
 
     /// Запомненный итог поиска, которому понадобилось `levels` уровней: глубина та же, как если
     /// бы он шёл заново.
     fn known_search(&self, levels: usize) -> Result<(), Stop> {
-        let depth = self.searching.borrow().len() + levels;
-        self.check_depth(depth)?;
-        self.reach.set(self.reach.get().max(depth));
-        Ok(())
+        self.reach_to(self.level.get() + levels)
     }
 
-    fn check_depth(&self, depth: usize) -> Result<(), Stop> {
-        // называется поиск, с которого всё началось: его ограничение записано в программе; один
-        // уровень предела не превышает, поэтому он есть
-        match self.searching.borrow().first() {
-            Some((i, t)) if depth > self.limit.get() => invalid(format!(
-                "поиск реализации {} для {} глубже {} уровней, как E0275 в Rust",
+    /// Поиск дошёл до уровня `depth`.
+    fn reach_to(&self, depth: usize) -> Result<(), Stop> {
+        self.reach.set(self.reach.get().max(depth));
+        // один уровень предела не превышает, поэтому начальное искомое есть
+        match self.root.borrow().as_deref() {
+            Some((i, t)) if depth > SEARCH_DEPTH => invalid(format!(
+                "поиск реализации {} для {} глубже {} уровней",
                 ir_text::iface_ref(i),
                 ir_text::ty(t),
-                self.limit.get()
+                SEARCH_DEPTH
             )),
             _ => Ok(()),
         }
@@ -1618,7 +1643,7 @@ impl<'m> Program<'m> {
     /// (решение 2), как и параметр реализации, который не получил аргумента. Если ограничение
     /// подошедшей не выполнено, тип интерфейс не реализует. У найденной тип реализует и
     /// интерфейсы, которые требует `iface` (E0277), а у реализации `Copy` части типа простые
-    /// (E0204) — иначе IR неверен. Глубина поиска ограничена (`IMPL_DEPTH`); итог запоминается.
+    /// (E0204) — иначе IR неверен. Глубина поиска ограничена (`SEARCH_DEPTH`); итог запоминается.
     fn find_impl(&self, iface: &IfaceRef, t: &Type) -> Result<Lookup<'m>, Stop> {
         let candidates = match self.impls.get(iface.name.as_str()) {
             Some(c) => c,
@@ -1628,7 +1653,7 @@ impl<'m> Program<'m> {
         if !candidates.iter().any(|d| same_head(&d.for_type, t)) {
             return Ok(Lookup::Missing);
         }
-        let key = (iface.clone(), t.clone());
+        let key = Rc::new((iface.clone(), t.clone()));
         let known = self.found.borrow().get(&key).cloned();
         if let Some((lookup, levels)) = known {
             self.known_search(levels)?;
