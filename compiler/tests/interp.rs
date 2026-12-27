@@ -1135,22 +1135,34 @@ fn generic_programs_run() {
     crash_with(call(&m, "must", vec![i64v(-1)]), "не разобрано");
 }
 
-/// Предел глубины поиска реализаций и бюджет — свойства самого теста: итог не зависит от того,
-/// какие реализации нашли тесты до него и другие инструкции этого же теста.
+/// Предел глубины поиска реализаций: 128 уровней сверх размера искомого. Итог не зависит от того,
+/// что искали до этого — другой тест или другая инструкция этого же.
 #[test]
-fn impl_search_limits_do_not_depend_on_order() {
-    let opt = |n: usize| (0..n).fold("i64".to_string(), |t, _| format!("std.Option[{}]", t));
-    let copies = |n: usize| {
-        format!(
-            "  x{n}: {0} = make {0}.None\n  y{n}: {0} = copy x{n}\n",
-            opt(n)
-        )
-    };
+fn impl_search_depth_does_not_depend_on_order() {
+    // простота Sk[i64] требует простоты поля S(k-1)[i64], и так k + 1 уровней
+    let mut decls = "ir 1\n\ncopy struct S0[T] { x: T }\n".to_string();
+    for i in 1..=200 {
+        decls += &format!("\ncopy struct S{}[T] {{ x: S{}[T] }}\n", i, i - 1);
+    }
     let stops = |tests: &[&[usize]]| {
-        let mut text = "ir 1\n".to_string();
+        let mut text = decls.clone();
         for (i, t) in tests.iter().enumerate() {
-            let body: String = t.iter().map(|n| copies(*n)).collect();
-            text += &format!("\ntest \"{}\" {{\n{}}}\n", i, body);
+            text += &format!("\ntest \"{}\" {{\n", i);
+            for n in *t {
+                text += &format!(
+                    "  x{n}: (S{n}[i64], std.Option[i64]) = call none{n}()\n  y{n}: (S{n}[i64], std.Option[i64]) = copy x{n}\n"
+                );
+            }
+            text += "}\n";
+        }
+        for n in [100, 129, 130, 200] {
+            text += &format!(
+                "\nfunc none{n}() -> (S{n}[i64], std.Option[i64]) {{\n  v0: S0[i64] = make S0[i64](x: const 1)\n"
+            );
+            for i in 1..=n {
+                text += &format!("  v{i}: S{i}[i64] = make S{i}[i64](x: move v{})\n", i - 1);
+            }
+            text += &format!("  o: std.Option[i64] = make std.Option[i64].None\n  r: (S{n}[i64], std.Option[i64]) = tuple(move v{n}, move o)\n  return move r\n}}\n");
         }
         interp::run_tests(&module(&text), Limits::default())
             .expect("модуль исполняется")
@@ -1158,10 +1170,166 @@ fn impl_search_limits_do_not_depend_on_order() {
             .map(|r| r.stop)
             .collect::<Vec<_>>()
     };
-    let deep = |s: &Option<Stop>| matches!(s, Some(Stop::InvalidIr(m)) if m.contains("глубже 128 уровней"));
-    let r = stops(&[&[128], &[129], &[128, 129], &[100, 200]]);
-    assert_eq!(r[0], None);
-    assert!(deep(&r[1]) && deep(&r[2]) && deep(&r[3]), "{:?}", r);
+    let r = stops(&[&[129], &[130], &[100, 129], &[100, 130], &[100, 200]]);
+    for (i, s) in r.iter().enumerate() {
+        match s {
+            None => assert!(i == 0 || i == 2, "{}: {:?}", i, r),
+            Some(Stop::InvalidIr(m)) => {
+                assert!(
+                    (i == 1 || i >= 3) && m.contains("глубже 130 уровней"),
+                    "{}: {:?}",
+                    i,
+                    r
+                )
+            }
+            _ => panic!("{:?}", r),
+        }
+    }
+}
+
+/// Полиморфная рекурсия с ограничением глубже 128 уровней: проверка тела — один уровень, и
+/// поиск для выросшего типа её не отвергает — ни при вызове, ни при отмене. Вложенный тип
+/// с ограничениями проверяется один раз, и время остаётся квадратичным.
+#[test]
+fn bounded_polymorphic_recursion_is_deep() {
+    let m = module(
+        "ir 1
+
+struct S[T: std.Eq] { x: T }
+
+impl[T: std.Eq] std.Eq for S[T] {
+  func eq(self: S[T], other: S[T]) -> bool {
+    return const true
+  }
+}
+
+func copies[T: std.Copy](x: T, n: i64) -> i64 uses (crash) {
+  t0: bool = eq.i64(copy n, const 0)
+  if t0 {
+    return const 0
+  } else {
+    o: std.Option[T] = make std.Option[T].Some(copy x)
+    m: i64 = sub.i64(copy n, const 1)
+    r: i64 = call copies[std.Option[T]](copy o, copy m)
+    s: i64 = add.i64(copy r, const 1)
+    return copy s
+  }
+}
+
+func bounds[T: std.Eq](n: i64) -> i64 uses (crash) {
+  t0: bool = eq.i64(copy n, const 0)
+  if t0 {
+    return const 0
+  } else {
+    m: i64 = sub.i64(copy n, const 1)
+    r: i64 = call bounds[S[T]](copy m)
+    s: i64 = add.i64(copy r, const 1)
+    return copy s
+  }
+}
+
+func tick() uses (suspend) { }
+
+func waits[T](x: T take, n: i64) uses (crash, suspend) {
+  t0: bool = eq.i64(copy n, const 0)
+  if t0 {
+    await call tick()
+    drop x
+  } else {
+    o: std.Option[T] = make std.Option[T].Some(move x)
+    m: i64 = sub.i64(copy n, const 1)
+    call waits[std.Option[T]](move o, copy m)
+  }
+}
+
+func entry(which: i64) -> i64 uses (crash, suspend) {
+  a: bool = eq.i64(copy which, const 0)
+  if a {
+    r: i64 = call copies[i64](const 7, const 400)
+    return copy r
+  } else { }
+  b: bool = eq.i64(copy which, const 1)
+  if b {
+    r: i64 = call bounds[i64](const 400)
+    return copy r
+  } else { }
+  call waits[i64](const 7, const 200)
+  return const 0
+}
+",
+    );
+    assert_eq!(call(&m, "entry", vec![i64v(0)]), Ok(i64v(400)));
+    assert_eq!(call(&m, "entry", vec![i64v(1)]), Ok(i64v(400)));
+    assert_eq!(call(&m, "entry", vec![i64v(2)]), Ok(i64v(0)));
+    match cancelled(&m, "entry", vec![i64v(2)], 1) {
+        Err(Stop::Cancelled(_)) => {}
+        r => panic!("{:?}", r),
+    }
+}
+
+/// Искомое поиска хранится, и его узлы — шаги: много поисков с большим типом исчерпывают бюджет.
+#[test]
+fn searched_types_cost_steps() {
+    let big = vec!["i64"; 200].join(", ");
+    let ty = (0..5).fold(format!("Z[({})]", big), |t, _| format!("W[{}]", t));
+    let m = module(&format!(
+        "ir 1
+
+struct W[T] {{ x: std.Option[T] }}
+
+struct Z[T] {{ x: std.Option[T] }}
+
+interface I[X] {{ }}
+
+impl[X, T: I[(X, i64)] and I[(i64, X)]] I[X] for W[T] {{ }}
+
+impl[X, T] I[X] for Z[T] {{ }}
+
+func f[T: I[bool]]() {{ }}
+
+test \"t\" {{
+  call f[{}]()
+}}
+",
+        ty
+    ));
+    // 63 разных поиска; тип в каждом — больше 200 узлов, а аргументы интерфейса — до 11
+    let run = |steps| {
+        interp::run_tests(&m, Limits { steps, depth: 1000 }).expect("исполняется")[0]
+            .stop
+            .clone()
+    };
+    assert_eq!(run(10_000), Some(Stop::OutOfSteps));
+    assert_eq!(run(50_000), None);
+}
+
+/// Типы полей, которые `make` и путь строят подстановкой, — тоже шаги.
+#[test]
+fn field_types_cost_steps() {
+    let ts = vec!["T"; 200].join(", ");
+    let big = vec!["i64"; 200].join(", ");
+    let m = module(&format!(
+        "ir 1
+
+struct Fan[T] {{ o: std.Option[({ts})] }}
+
+test \"t\" {{
+  n: std.Option[({ts2})] = make std.Option[({ts2})].None
+  f: Fan[({big})] = make Fan[({big})](o: move n)
+  drop f
+}}
+",
+        ts = ts,
+        ts2 = vec![format!("({})", big); 200].join(", "),
+        big = big
+    ));
+    let run = |steps| {
+        interp::run_tests(&m, Limits { steps, depth: 1000 }).expect("исполняется")[0]
+            .stop
+            .clone()
+    };
+    assert_eq!(run(30_000), Some(Stop::OutOfSteps));
+    assert_eq!(run(100_000), None);
 }
 
 /// Типы, которые строит поиск реализаций, — тоже шаги, а их размер ограничен и без бюджета.
@@ -1449,7 +1617,7 @@ fn generic_errors_are_invalid_ir() {
         ),
         (
             "struct Wrap[T] { inner: T }\n\ninterface I[X] { }\n\nimpl[X, T: I[Wrap[X]]] I[X] for T { }\n\nfunc f[T: I[i64]]() { }\n\ntest \"t\" {\n  call f[i64]()\n}",
-            "поиск реализации I[i64] для i64 глубже 128 уровней, как E0275 в Rust",
+            "поиск реализации I[i64] для i64 глубже 130 уровней, как E0275 в Rust",
         ),
         (
             "struct Router[uses E] { hits: u64 }\n\ninterface Size {\n  func size(self: Self) -> u64\n}\n\nimpl[uses E] Size for Router[uses (E, fs)] {\n  func size(self: Router[uses (E, fs)]) -> u64 {\n    return const 1\n  }\n}\n\ntest \"t\" {\n  r: Router[uses (net, fs)] = make Router[uses (net, fs)](hits: const 0)\n  t0: u64 = call (Router[uses (net, fs)] as Size).size(borrow r)\n  drop r\n}",

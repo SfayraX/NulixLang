@@ -118,7 +118,7 @@ fn invalid<T>(message: String) -> Result<T, Stop> {
 /// Стек потока интерпретатора. Рекурсия идёт по вызовам и по вложенности блоков в каждом вызове,
 /// а уровень блока стоит до 1,3 КБ стека в выпускной сборке и около 10 КБ в отладочной
 /// (`ir-core.md`, «Тесты и пределы»). Стек берётся по программе: глубина вызовов на наибольшую
-/// вложенность блоков, с запасом, но не меньше `STACK_BYTES` и не больше `INTERP_STACK_MAX`.
+/// вложенность блоков, с запасом — у программ шага 4 и на поиск реализаций, — но не меньше `STACK_BYTES` и не больше `INTERP_STACK_MAX`.
 /// Под пределом адресного пространства (`ulimit -v`) стек резервируется сразу целиком, и
 /// программе без глубокой вложенности большой стек отнял бы место у кучи.
 pub fn stack_for(m: &Module, limits: &Limits) -> usize {
@@ -128,9 +128,15 @@ pub fn stack_for(m: &Module, limits: &Limits) -> usize {
         2 * 1024
     };
     let levels = block_depth(m) + 8;
+    // поиск реализаций рекурсивный и идёт поверх кадров вызовов
+    let search = match step4_feature(m) {
+        Some(_) => SEARCH_DEPTH,
+        None => 0,
+    };
     limits
         .depth
         .saturating_mul(levels)
+        .saturating_add(search)
         .saturating_mul(per_level)
         .saturating_add(16 * 1024 * 1024)
         .clamp(crate::stack::STACK_BYTES, crate::stack::INTERP_STACK_MAX)
@@ -510,15 +516,6 @@ struct Subst {
 impl Subst {
     fn is_empty(&self) -> bool {
         self.types.is_empty() && self.reqs.is_empty() && self.self_ty.is_none()
-    }
-
-    /// Тип после подстановки; если подставлять нечего — тот же, без копии.
-    fn ty<'t>(&self, t: &'t Type) -> Cow<'t, Type> {
-        if self.is_empty() || !has_params(t) {
-            Cow::Borrowed(t)
-        } else {
-            Cow::Owned(self.apply(t))
-        }
     }
 
     /// Параметр, которого в подстановке нет, остаётся параметром: его отвергнет `check_type`.
@@ -999,6 +996,10 @@ struct Program<'m> {
     searching: RefCell<Vec<(IfaceRef, Type)>>,
     /// Самый глубокий уровень, до которого дошёл поиск, идущий сейчас.
     reach: Cell<usize>,
+    /// Предел глубины этого поиска — по искомому, с которого он начался.
+    limit: Cell<usize>,
+    /// Типы с ограничениями параметров, про которые `check_type` уже знает, что они правильные.
+    well_formed: RefCell<HashSet<Type>>,
     /// Сколько шагов осталось — у загрузки программы, а потом у каждого теста или вызова свой
     /// бюджет. Он здесь, а не в `Machine`, потому что типы строит и поиск реализаций.
     steps: Cell<u64>,
@@ -1009,9 +1010,16 @@ struct Program<'m> {
     copy_iface: IfaceRef,
 }
 
-/// Предел глубины поиска реализаций: превышение — неверный IR, как E0275 в Rust (план,
-/// раздел 3). 128 — как `recursion_limit` у rustc по умолчанию.
+/// Запас глубины поиска реализаций сверх размера искомого: превышение — неверный IR, как E0275 в
+/// Rust (план, раздел 3). 128 — как `recursion_limit` у rustc по умолчанию. Размер прибавляется,
+/// потому что интерпретатор ищет для типов уже с аргументами: в полиморфной рекурсии
+/// `f[T: std.Copy]` → `f[std.Option[T]]` проверка тела — один уровень, а поиск для
+/// `Option[…Option[i64]…]` идёт по всем вложенным типам и всё же конечен.
 const IMPL_DEPTH: usize = 128;
+
+/// Глубже поиск не идёт при любом размере искомого: он рекурсивный и занимает стек, запас на
+/// него берёт `stack_for`.
+const SEARCH_DEPTH: usize = 4096;
 
 /// Предел узлов одного типа, построенного подстановкой: превышение — неверный IR, как у rustc
 /// с пределом длины типа. Действует и там, где бюджета шагов нет, — в `nulixc run`.
@@ -1084,6 +1092,8 @@ impl<'m> Program<'m> {
             found: RefCell::new(HashMap::new()),
             searching: RefCell::new(Vec::new()),
             reach: Cell::new(0),
+            limit: Cell::new(0),
+            well_formed: RefCell::new(HashSet::new()),
             steps: Cell::new(steps),
             copy_checked: RefCell::new(HashMap::new()),
             copy_iface: IfaceRef {
@@ -1240,6 +1250,17 @@ impl<'m> Program<'m> {
         self.steps.set(steps);
         self.found.borrow_mut().clear();
         self.copy_checked.borrow_mut().clear();
+        self.well_formed.borrow_mut().clear();
+    }
+
+    /// Списывает `n` шагов.
+    fn charge(&self, n: u64) -> Result<(), Stop> {
+        let steps = self.steps.get();
+        self.steps.set(steps.saturating_sub(n));
+        if steps < n {
+            return Err(Stop::OutOfSteps);
+        }
+        Ok(())
     }
 
     /// Строит подстановкой то, чьи узлы списываются с бюджета по ходу: если шагов не хватит или
@@ -1323,15 +1344,21 @@ impl<'m> Program<'m> {
                     if let Err(e) = check_args(g, args) {
                         return invalid(format!("тип {}: {}", ir_text::ty(t), e));
                     }
+                    let bounded = |g: &Generic| matches!(g, Generic::Type { bounds, .. } if !bounds.is_empty());
+                    let bounded = g.iter().any(bounded);
+                    if bounded && self.well_formed.borrow().contains(t) {
+                        return Ok(());
+                    }
                     for a in args {
                         if let GenArg::Type(t) = a {
                             self.check_type(t)?;
                         }
                     }
-                    let bounded = |g: &Generic| matches!(g, Generic::Type { bounds, .. } if !bounds.is_empty());
-                    if g.iter().any(bounded) {
+                    if bounded {
+                        self.charge(type_nodes(t))?;
                         let s = bind(g, args, &TypeWhat(t))?;
                         self.check_bounds(g, &s, &TypeWhat(t))?;
+                        self.well_formed.borrow_mut().insert(t.clone());
                     }
                     Ok(())
                 }
@@ -1532,7 +1559,7 @@ impl<'m> Program<'m> {
 
     /// Ищет `key` на следующем уровне поиска реализаций и возвращает итог с числом уровней,
     /// которые понадобились, считая этот. Поиск, который требует сам себя, и поиск глубже
-    /// `IMPL_DEPTH` — неверный IR.
+    /// предела — неверный IR.
     fn in_search<T>(
         &self,
         key: &(IfaceRef, Type),
@@ -1545,7 +1572,14 @@ impl<'m> Program<'m> {
                 ir_text::ty(&key.1)
             ));
         }
+        // искомое хранится в стеке, в запомненном и в подстановке реализации — это тоже шаги
+        let nodes = args_nodes(&key.0.args) + type_nodes(&key.1);
+        self.charge(nodes)?;
         let above = self.searching.borrow().len();
+        if above == 0 {
+            let limit = usize::try_from(nodes).map_or(SEARCH_DEPTH, |n| IMPL_DEPTH + n);
+            self.limit.set(limit.min(SEARCH_DEPTH));
+        }
         self.check_depth(above + 1)?;
         self.searching.borrow_mut().push(key.clone());
         let outer = self.reach.replace(above + 1);
@@ -1569,11 +1603,11 @@ impl<'m> Program<'m> {
         // называется поиск, с которого всё началось: его ограничение записано в программе; один
         // уровень предела не превышает, поэтому он есть
         match self.searching.borrow().first() {
-            Some((i, t)) if depth > IMPL_DEPTH => invalid(format!(
+            Some((i, t)) if depth > self.limit.get() => invalid(format!(
                 "поиск реализации {} для {} глубже {} уровней, как E0275 в Rust",
                 ir_text::iface_ref(i),
                 ir_text::ty(t),
-                IMPL_DEPTH
+                self.limit.get()
             )),
             _ => Ok(()),
         }
@@ -1584,7 +1618,7 @@ impl<'m> Program<'m> {
     /// (решение 2), как и параметр реализации, который не получил аргумента. Если ограничение
     /// подошедшей не выполнено, тип интерфейс не реализует. У найденной тип реализует и
     /// интерфейсы, которые требует `iface` (E0277), а у реализации `Copy` части типа простые
-    /// (E0204) — иначе IR неверен. Поиск идёт не глубже `IMPL_DEPTH`; итог запоминается.
+    /// (E0204) — иначе IR неверен. Глубина поиска ограничена (`IMPL_DEPTH`); итог запоминается.
     fn find_impl(&self, iface: &IfaceRef, t: &Type) -> Result<Lookup<'m>, Stop> {
         let candidates = match self.impls.get(iface.name.as_str()) {
             Some(c) => c,
@@ -1644,7 +1678,7 @@ impl<'m> Program<'m> {
             }
             hit = Some(Found { decl: d, subst: s });
         }
-        let h = match hit {
+        let mut h = match hit {
             Some(h) => h,
             None => return Ok(Lookup::Missing),
         };
@@ -1670,6 +1704,8 @@ impl<'m> Program<'m> {
                 return invalid(format!("{}: {} (E0204)", what, why));
             }
         }
+        // запоминается без Self: тип уже есть в искомом, а вызов подставит свой
+        h.subst.self_ty = None;
         Ok(Lookup::Found(h))
     }
 
@@ -3302,7 +3338,10 @@ impl<'p, 'm> Machine<'p, 'm> {
                             None => return bad_path(),
                         };
                         match s.fields.iter().position(|x| x.name == *f) {
-                            Some(k) => (Step::Field(k), sub.ty(&s.fields[k].ty).into_owned()),
+                            Some(k) => (
+                                Step::Field(k),
+                                self.prog.subst_ty(&sub, &s.fields[k].ty)?.into_owned(),
+                            ),
                             None => return bad_path(),
                         }
                     } else if let Some(e) = self.prog.enums.get(n.as_str()) {
@@ -3316,14 +3355,16 @@ impl<'p, 'm> Machine<'p, 'm> {
                         };
                         i += 1;
                         match (&e.variants[vi].payload, p.path.get(i)) {
-                            (Payload::One(t), Some(Seg::Pos(0))) => {
-                                (Step::Variant(vi, 0), sub.ty(t).into_owned())
-                            }
+                            (Payload::One(t), Some(Seg::Pos(0))) => (
+                                Step::Variant(vi, 0),
+                                self.prog.subst_ty(&sub, t)?.into_owned(),
+                            ),
                             (Payload::Fields(fs), Some(Seg::Field(name))) => {
                                 match fs.iter().position(|x| x.name == *name) {
-                                    Some(k) => {
-                                        (Step::Variant(vi, k), sub.ty(&fs[k].ty).into_owned())
-                                    }
+                                    Some(k) => (
+                                        Step::Variant(vi, k),
+                                        self.prog.subst_ty(&sub, &fs[k].ty)?.into_owned(),
+                                    ),
                                     None => return bad_path(),
                                 }
                             }
@@ -3835,7 +3876,8 @@ impl<'p, 'm> Machine<'p, 'm> {
                 Some(k) if slots[k].is_none() => k,
                 _ => return invalid(format!("{}: поля указаны не так, как объявлены", what)),
             };
-            slots[k] = Some(self.operand(frame, &a.value, &sub.ty(&fields[k].ty))?);
+            let ty = self.prog.subst_ty(sub, &fields[k].ty)?;
+            slots[k] = Some(self.operand(frame, &a.value, &ty)?);
         }
         if slots.iter().any(Option::is_none) {
             return invalid(format!("{}: указаны не все поля", what));
@@ -3900,7 +3942,8 @@ impl<'p, 'm> Machine<'p, 'm> {
         let payload = match (&e.variants[vi].payload, args) {
             (Payload::None, None) => Vec::new(),
             (Payload::One(t), Some([a])) if a.name.is_none() => {
-                vec![Some(self.operand(frame, &a.value, &sub.ty(t))?)]
+                let ty = self.prog.subst_ty(&sub, t)?;
+                vec![Some(self.operand(frame, &a.value, &ty)?)]
             }
             (Payload::Fields(fs), Some(args)) => self.named_fields(frame, fs, &sub, args, &what)?,
             _ => {
