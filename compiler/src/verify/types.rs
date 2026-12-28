@@ -702,7 +702,9 @@ impl Index {
         let mut rest = Rest::default();
         let mut work = vec![(0, rest.whole(sought))];
         while let Some((at, left)) = work.pop() {
-            table.spend(1);
+            if !table.spend(1) {
+                break;
+            }
             let Some((a, left)) = rest.first(left) else {
                 out.extend(self.here.get(&at));
                 continue;
@@ -732,7 +734,10 @@ impl Index {
         // месте переменной заголовка
         let mut work = vec![(0, rest.whole(head), 0)];
         while let Some((at, left, skip)) = work.pop() {
-            table.spend(1);
+            // без шагов сверять дальше нельзя: `hit` проходит заголовок целиком
+            if !table.spend(1) {
+                break;
+            }
             if skip > 0 {
                 for ((_, top), next) in self.next.range((at, None)..(at + 1, None)) {
                     let under = top.map_or(0, Head::arity);
@@ -804,5 +809,26 @@ mod tests {
         let (new, known) = (cost(), cost());
         assert_eq!(new, known + NEW_TYPE as u64);
         assert_eq!(known, cost());
+    }
+
+    /// Шаги кончились — указатель больше ни с чем не сверяет: каждая сверка проходит заголовок
+    /// целиком, а похожих заголовков бывает много.
+    #[test]
+    fn no_head_is_compared_without_steps() {
+        let mut t = Table::new(None);
+        let var = Arg::Ty(t.ty(Node::Param(0)));
+        let mut index = Index::default();
+        for n in 0..20 {
+            let head = [Arg::Ty(t.ty(Node::Array(UNIT, n)))];
+            index.add(&t, &head, n as usize);
+        }
+        let asked = Cell::new(0);
+        let hit = |_| {
+            asked.set(asked.get() + 1);
+            false
+        };
+        assert_eq!((index.clash(&t, &[var], &hit), asked.take()), (None, 20));
+        t.spend(usize::MAX);
+        assert_eq!((index.clash(&t, &[var], &hit), asked.take()), (None, 0));
     }
 }
