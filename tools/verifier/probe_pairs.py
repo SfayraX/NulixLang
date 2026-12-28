@@ -112,11 +112,12 @@ def gen(d, error=False):
     out += [f'impl {I}[{iargs("i64")}] for {t} {{\n{body(t)}}}' for t in kinds]
     out += [f'struct Z{i} {{ z: i64 }}\n\nimpl {I}[{", ".join(["Self"] * d["iparams"])}] for (Z{i}, {big(0)}) {{\n{body(f"(Z{i}, {big(0)})")}}}'
             for i in range(d['impls'])]
-    # одна широкая реализация не пересекается с остальными только потому, что тип был бы бесконечным
+    # одна широкая реализация не пересекается с остальными только потому, что тип был бы бесконечным;
+    # широкая часть стоит последней: с неё начинается сверка
     wide_head = join(max(2, d['hvars']), lambda i: f'N{i}')
     out += ['interface H[X, Y, U, V] { }']
-    out += [f'impl[Y, U] H[Array[u8, {i}], Y, U, W[Y]] for K0 {{ }}' for i in range(d['impls'])]
-    out += [f'impl[Z, {wide_head}, B] H[Z, B, ({wide_head}), B] for K0 {{ }}']
+    out += [f'impl[Y, U] H[Array[u8, {i}], Y, W[Y], U] for K0 {{ }}' for i in range(d['impls'])]
+    out += [f'impl[Z, {wide_head}, B] H[Z, B, B, ({wide_head})] for K0 {{ }}']
     out += [f'impl[{tps}, {rps}] {T}[{tps}, ' + join(d['rparams'], lambda i: f'uses ({E}{i})') + '] {\n'
             + ''.join(f'  func h{b}x{i}() {{ }}\n' for i in range(d['inherent'])) + '}' for b in range(d['blocks'])]
     out += [f'struct Q{i} {{ }}\n\nimpl std.Copy for Q{i} {{ }}\n\nimpl std.Copy for {T}V[Q{i}] {{ }}' for i in range(d['copies'])]
