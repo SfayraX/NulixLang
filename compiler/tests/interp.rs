@@ -1335,6 +1335,38 @@ func entry(which: i64) -> i64 uses (crash, suspend) {
     }
 }
 
+/// Узлы проверенного типа, у параметров которого есть ограничения, — тоже шаги.
+#[test]
+fn checked_types_cost_steps() {
+    const WIDTH: u64 = 5000;
+    let m = module(&format!(
+        "ir 1\n\nstruct B[T: std.Copy] {{ x: T }}\n\ntest \"t\" {{\n  local x: B[({})]\n}}\n",
+        vec!["u8"; WIDTH as usize].join(", ")
+    ));
+    let stop = |steps| {
+        let limits = Limits { steps, depth: 10 };
+        interp::run_tests(&m, limits).unwrap()[0].stop.clone()
+    };
+    assert_eq!(stop(WIDTH), Some(Stop::OutOfSteps));
+    assert_eq!(stop(WIDTH + 100), None);
+}
+
+/// Поиск реализаций идёт поверх кадров вызовов, и стек на него — сверх обычного.
+#[test]
+fn generic_programs_get_stack_for_the_search() {
+    let stack = |text: &str| {
+        let limits = Limits {
+            steps: 0,
+            depth: 5000,
+        };
+        interp::stack_for(&module(text), &limits)
+    };
+    let extra = stack("ir 1\n\nfunc f[T]() {\n}\n") - stack("ir 1\n\nfunc f() {\n}\n");
+    // 4096 уровней; уровень стоит около 6 КБ в выпускной сборке и 17 КБ в отладочной
+    let level = if cfg!(debug_assertions) { 17 } else { 6 };
+    assert!(extra >= 4096 * level * 1024, "{}", extra);
+}
+
 /// Искомое поиска хранится, и его узлы — шаги: много поисков с большим типом исчерпывают бюджет.
 #[test]
 fn searched_types_cost_steps() {

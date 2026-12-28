@@ -14,6 +14,7 @@ use crate::ir::*;
 use crate::ir_text;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -259,6 +260,8 @@ pub(super) struct Decls<'m> {
     fit: RefCell<HashSet<Ty>>,
     targets: RefCell<HashMap<Key<'m>, Rc<Target<'m>>>>,
     meetings: RefCell<Meetings>,
+    /// Что требуют интерфейсы, реализованные типом, — уже доказанное у него (`check_impl`).
+    implied: RefCell<HashSet<(Ty, Ifc)>>,
     /// Поиск, который не кончился: требует сам себя или превысил предел. Ответа «не реализует»
     /// он не даёт, поэтому модуль отвергнут, кто бы ни спрашивал.
     trouble: RefCell<Option<String>>,
@@ -297,6 +300,13 @@ fn kinds_match(generics: &[Generic], args: &[GenArg]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Без повторов, в порядке первого появления. Повтор ничего не меняет, а стоил бы работы каждой
+/// реализации и каждому вызову.
+fn distinct<T: Copy + Eq + Hash>(items: Vec<T>) -> Vec<T> {
+    let mut seen = HashSet::new();
+    items.into_iter().filter(|x| seen.insert(*x)).collect()
 }
 
 /// Первый узел, с которого обход возвращается к самому себе; `next` — куда ведёт узел.
@@ -366,6 +376,7 @@ impl<'m> Decls<'m> {
             fit: RefCell::new(HashSet::new()),
             targets: RefCell::new(HashMap::new()),
             meetings: RefCell::new(HashMap::new()),
+            implied: RefCell::new(HashSet::new()),
             trouble: RefCell::new(None),
         };
         for (module, std) in &modules {
@@ -668,8 +679,8 @@ impl<'m> Decls<'m> {
                 Generic::Type { bounds, .. } => bounds
                     .iter()
                     .map(|b| self.resolve_iface(scope, b))
-                    .collect::<Result<_, _>>()
-                    .map(|b| self.params[first + k].bounds = b),
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|b| self.params[first + k].bounds = distinct(b)),
                 Generic::Reqs { without, .. } => self
                     .resolve_reqs(scope, without, false)
                     .map(|w| self.params[first + k].without = w.into_iter().collect()),
@@ -699,6 +710,7 @@ impl<'m> Decls<'m> {
         let (result, source) = self.result(at, f, &scope)?;
         let read = |list: &'m [Req], word: &str| {
             self.resolve_reqs(&scope, list, true)
+                .map(distinct)
                 .or_else(|e| decl_err(at, format!("{}: {}", word, e)))
         };
         let uses = read(&f.uses, "uses")?;
@@ -784,11 +796,14 @@ impl<'m> Decls<'m> {
             .collect();
         let itself = self.t.borrow_mut().ifc(id, own);
         self.params[self_param].bounds = vec![itself];
-        for s in &i.supers {
-            match self.resolve_iface(&scope, s) {
-                Ok(s) => self.ifaces[id].supers.push(s),
-                Err(e) => return decl_err(&at, format!("требуемый интерфейс: {}", e)),
-            }
+        let supers: Result<Vec<Ifc>, String> = i
+            .supers
+            .iter()
+            .map(|s| self.resolve_iface(&scope, s))
+            .collect();
+        match supers {
+            Ok(supers) => self.ifaces[id].supers = distinct(supers),
+            Err(e) => return decl_err(&at, format!("требуемый интерфейс: {}", e)),
         }
         let (methods, index) = self.methods(&at, i.methods.iter().map(|m| &m.func), &scope)?;
         for m in &i.methods {
@@ -1568,7 +1583,6 @@ impl<'m> Decls<'m> {
         // `true` — в `last` итог очередной части верхнего кортежа
         let mut done = false;
         while let Some(top) = stack.last_mut() {
-            self.t.borrow().spend(1);
             if done {
                 done = false;
                 top.depth = top.depth.max(last.1);
@@ -1605,26 +1619,33 @@ impl<'m> Decls<'m> {
             return known.clone();
         }
         let subject = self.t.borrow_mut().ty(Node::Param(p));
-        let mut all = HashSet::new();
-        let mut work = self.params[p].bounds.clone();
+        let bounds = self.params[p].bounds.clone();
+        let all = self.with_required(subject, bounds, &mut HashSet::new());
+        let all = Rc::new(HashSet::from_iter(all));
+        self.promised.borrow_mut().insert(p, all.clone());
+        all
+    }
+
+    /// Эти интерфейсы и все, которых они требуют у типа `t`, — и через другие. Уже пройденное
+    /// (`seen`) не повторяется.
+    fn with_required(&self, t: Ty, mut work: Vec<Ifc>, seen: &mut HashSet<(Ty, Ifc)>) -> Vec<Ifc> {
+        let mut all = Vec::new();
         while let Some(i) = work.pop() {
-            if !self.t.borrow().spend(1) || !all.insert(i) {
+            if !self.t.borrow().spend(1) || !seen.insert((t, i)) {
                 continue;
             }
+            all.push(i);
             let (id, args) = self.t.borrow().iface(i);
-            let s = self.iface_subst(id, subject, &args);
+            let s = self.iface_subst(id, t, &args);
             for sup in &self.ifaces[id].supers {
                 work.push(self.t.borrow_mut().subst_ifc(*sup, &s));
             }
         }
-        let all = Rc::new(all);
-        self.promised.borrow_mut().insert(p, all.clone());
         all
     }
 
     /// Подстановка интерфейса: `Self` — это `t`, параметры — аргументы.
     fn iface_subst(&self, id: usize, t: Ty, args: &Args) -> Subst {
-        self.t.borrow().spend(args.len());
         let all: Args = std::iter::once(Arg::Ty(t))
             .chain(args.iter().copied())
             .collect();
@@ -1994,7 +2015,6 @@ impl<'m> Decls<'m> {
     /// Требование набора, которого у вызывающей нет.
     pub(super) fn missing(&self, uses: Set, caller: &Contract) -> Option<Rq> {
         let uses = self.items(uses);
-        self.t.borrow().spend(uses.len());
         uses.iter().find(|q| !caller.uses.contains(q)).copied()
     }
 
@@ -2218,11 +2238,13 @@ impl<'m> Decls<'m> {
         // требуемые — все, и через другие интерфейсы: ограничение обещает их сразу, а
         // `impl[T: I] J for T` доказывает требуемый `J` самой этой реализацией, и чего требует
         // уже `J`, без этого не проверил бы никто (так же rustc)
-        let mut supers: Vec<Ifc> = self.promised(iface.self_param).iter().copied().collect();
-        supers.sort_unstable();
-        self.t.borrow().spend(supers.len());
-        for sup in supers {
-            let sup = self.t.borrow_mut().subst_ifc(sup, &s);
+        let direct = iface
+            .supers
+            .iter()
+            .map(|sup| self.t.borrow_mut().subst_ifc(*sup, &s))
+            .collect();
+        let required = self.with_required(im.for_type, direct, &mut self.implied.borrow_mut());
+        for sup in required {
             if self.prove(im.for_type, sup).is_none() {
                 return decl_err(
                     &im.at,
@@ -2264,6 +2286,7 @@ impl<'m> Decls<'m> {
             Node::Named(d, _) => &self.types[*d].groups,
             _ => return Ok(()),
         };
+        self.t.borrow().spend(groups.len());
         for (g, group) in groups.iter().enumerate() {
             // сначала — по счёту: перебор только для сообщения
             if self.payload_of(im.for_type, g).is_some_and(|c| c.1 == 0) {
@@ -2598,7 +2621,6 @@ impl<'m> Decls<'m> {
         let without = self.needs(&sig.without, s);
         let suspends = self.may_suspend(uses);
         let mut table = self.t.borrow_mut();
-        table.spend(sig.params.len());
         Target {
             kind,
             name,

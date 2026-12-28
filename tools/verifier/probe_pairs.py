@@ -35,9 +35,14 @@ SMALL = dict(
     iparams=1,     # параметры интерфейса
     supers=2,      # требуемые интерфейсы списком
     chain=2,       # и цепочкой
+    grow=1,        # на сколько уровней растёт аргумент у каждого следующего в цепочке
     required=1,    # методы без тела
     defaults=1,    # методы по умолчанию
+    iuses=1,       # службы у методов интерфейса
+    mparams=1,     # параметры типов у метода интерфейса
+    mbounds=1,     # ограничения у каждого из них
     impls=2,       # реализации интерфейса
+    copies=1,      # типы, у которых простое перечисление
     inherent=1,    # собственные методы у одной реализации
     blocks=1,      # собственные реализации у одного типа
     uses=1,        # службы функции
@@ -52,6 +57,7 @@ SMALL = dict(
     kinds=1,       # разные типы, с которыми зовут
     nest=1,        # вложенность блоков
     sets=1,        # пункты в наборе-аргументе
+    again=1,       # повторы первого в каждом списке: ограничений, требуемых, служб, запретов
     name_type=1, name_iface=1, name_method=1, name_func=1, name_service=1, name_param=1, name_field=1,
     name_variant=1, name_var=1,
 )
@@ -70,10 +76,11 @@ def gen(d, error=False):
     # большой тип: глубокий, а в глубине — широкий
     big = lambda k: deep(wide(f'K{k % d["kinds"]}'))
     record = lambda k: (f'{T}[' + ', '.join([big(k)] + ['i64'] * (d['tparams'] - 1) + [sset] * d['rparams']) + ']')
+    again = lambda items: items[:1] * (d['again'] - 1) + items
     services = [f'{S}{i}' for i in range(d['uses'])]
     evars = [f'{E}{i}' for i in range(d['rparams'])]
     bans = [f'ban{i}' for i in range(d['without'])]
-    bounds = ' and '.join([f'B{i}' for i in range(d['bounds'])] + [f'{I}[' + ', '.join(['i64'] * d['iparams']) + ']'])
+    bounds = ' and '.join(again([f'B{i}' for i in range(d['bounds'])]) + [f'{I}[' + ', '.join(['i64'] * d['iparams']) + ']'])
     nets = [f'net{i}' for i in range(d['sets'])]
     out = ['ir 1', 'struct W[T] { x: T }']
     out += [f'struct K{i} {{ k: i64 }}' for i in range(d['kinds'])]
@@ -84,14 +91,21 @@ def gen(d, error=False):
     # интерфейсы: ограничения, требуемые списком и цепочкой; все реализованы для любого типа
     out += [f'interface B{i} {{ }}\n\nimpl[T] B{i} for T {{ }}' for i in range(d['bounds'])]
     out += [f'interface A{i} {{ }}\n\nimpl[T] A{i} for T {{ }}' for i in range(d['supers'])]
-    out += [f'interface C{i}' + (f': C{i - 1}' if i else '') + f' {{ }}\n\nimpl[T] C{i} for T {{ }}'
+    grown = 'W[' * d['grow'] + 'X' + ']' * d['grow']
+    out += [f'interface C{i}[X]' + (f': C{i - 1}[{grown}]' if i else '') + f' {{ }}\n\nimpl[X, T] C{i}[X] for T {{ }}'
             for i in range(d['chain'])]
-    supers = ' and '.join([f'A{i}' for i in range(d['supers'])] + [f'C{d["chain"] - 1}'])
-    head = lambda i: f'func {M}{i}(self: Self) uses ({services[0]}) without ({bans[0]}, crash)'
+    supers = ' and '.join(again([f'A{i}' for i in range(d['supers'])]) + [f'C{d["chain"] - 1}[i64]'])
+    iservices = again([f'i{S}{i}' for i in range(d['iuses'])])
+    mgen = lambda own: '[' + join(d['mparams'], lambda i: f'U{i}: {own}') + ']'
+    # у реализации — те же ограничения, но каждое один раз
+    listed = [f'B{i % d["bounds"]}' for i in range(d['mbounds'])]
+    theirs, mine = (mgen(' and '.join(b)) for b in (listed, dict.fromkeys(listed)))
+    head = lambda i: (f'func {M}{i}{theirs}(self: Self) uses ({", ".join(iservices)}) '
+                      f'without ({", ".join(again(bans[:1]))}, crash)')
     out += [f'interface {I}[' + join(d['iparams'], lambda i: f'X{i}') + f']: {supers} {{\n'
             + ''.join(f'  {head(i)}\n' for i in range(d['required']))
             + ''.join(f'  func {M}d{i}(self: Self) without (crash) {{ }}\n' for i in range(d['defaults'])) + '}']
-    body = lambda t: ''.join(f'  func {M}{i}(self: {t}) without ({bans[0]}) {{ }}\n' for i in range(d['required']))
+    body = lambda t: ''.join(f'  func {M}{i}{mine}(self: {t}) without ({bans[0]}) {{ }}\n' for i in range(d['required']))
     iargs = lambda first: ', '.join([first] + ['i64'] * (d['iparams'] - 1))
     kinds = list(dict.fromkeys(record(k) for k in range(d['kinds'])))
     out += [f'impl {I}[{iargs("i64")}] for {t} {{\n{body(t)}}}' for t in kinds]
@@ -99,11 +113,13 @@ def gen(d, error=False):
             for i in range(d['impls'])]
     out += [f'impl[{tps}, {rps}] {T}[{tps}, ' + join(d['rparams'], lambda i: f'uses ({E}{i})') + '] {\n'
             + ''.join(f'  func h{b}x{i}() {{ }}\n' for i in range(d['inherent'])) + '}' for b in range(d['blocks'])]
+    out += [f'struct Q{i} {{ }}\n\nimpl std.Copy for Q{i} {{ }}\n\nimpl std.Copy for {T}V[Q{i}] {{ }}' for i in range(d['copies'])]
     # функция, где всё это требуется, и те, кто её зовёт
     fgen = f'[T: {bounds}, ' + ', '.join(f'uses {e} without ({", ".join(bans)})' for e in evars) + ']'
     fsig = (f'func {F}{fgen}(' + ', '.join([f'{P}: T'] + [f'{P}{i}: i64' for i in range(1, d['params'])])
-            + f') uses ({", ".join(services + evars)}) without ({", ".join(bans)})')
-    out += [f'{fsig} {{\n  call (T as {I}[{iargs("i64")}]).{M}0(borrow {P})\n  call (T as {I}[{iargs("i64")}]).{M}d0(borrow {P})\n}}']
+            + f') uses ({", ".join(again(services) + iservices[-d["iuses"]:] + evars)}) without ({", ".join(again(bans))})')
+    margs = '[' + ', '.join(['i64'] * d['mparams']) + ']'
+    out += [f'{fsig} {{\n  call (T as {I}[{iargs("i64")}]).{M}0{margs}(borrow {P})\n  call (T as {I}[{iargs("i64")}]).{M}d0(borrow {P})\n}}']
     # значение каждого типа — параметр вызывающей
     params = ', '.join(f'{P}k{k}: {record(k)}' for k in range(d['kinds']))
     call = lambda k: (f'await call {F}[{record(k)}, ' + ', '.join([sset] * d['rparams'])
@@ -113,7 +129,7 @@ def gen(d, error=False):
     code = ''.join(f'  {s}\n' for k in range(max(d['calls'], d['kinds'])) for s in use(k))
     for i in range(d['nest']):
         code = f'  c{i}: bool = const true\n  if c{i} {{\n{code}  }} else {{ }} [held:]\n'
-    usual = f'({params}) uses ({", ".join(services + nets)})'
+    usual = f'({params}) uses ({", ".join(services + iservices[-d["iuses"]:] + nets)})'
     out += [f'func g{i}{usual} without ({", ".join(bans)}) {{\n{code}}}' for i in range(d['funcs'])]
     args = ', '.join(f'borrow {P}k{k}' for k in range(d['kinds']))
     out += [f'func t{i}{usual} {{\n  call g0({args})\n}}' for i in range(d['tests'])]

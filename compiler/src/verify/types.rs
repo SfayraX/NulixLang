@@ -7,8 +7,9 @@
 //!
 //! Работа подстановки и поиска реализаций ограничена: каждый узел записанного текста даёт
 //! `WORK_PER_NODE` шагов, и ещё `WORK` есть у модуля сразу. Построенный узел стоит столько шагов,
-//! сколько у него частей. Поэтому время проверки и память линейны по размеру модуля, что бы в нём
-//! ни было, — а поиск реализаций сам по себе бывает экспоненциальным.
+//! сколько у него частей, а новый — ещё `NEW_TYPE`. Поэтому время проверки и память линейны по
+//! размеру модуля, что бы в нём ни было, — а поиск реализаций сам по себе бывает
+//! экспоненциальным.
 
 use crate::ir::Scalar;
 use std::cell::Cell;
@@ -20,7 +21,10 @@ use std::rc::Rc;
 pub(super) const WORK: u64 = 1 << 20;
 
 /// Шаги, которые добавляет каждый узел записанного текста.
-pub(super) const WORK_PER_NODE: u64 = 64;
+pub(super) const WORK_PER_NODE: u64 = 16;
+
+/// Шаги, которых стоит новый тип сверх обхода: он остаётся в памяти.
+const NEW_TYPE: usize = 2;
 
 /// Номер типа.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -232,6 +236,7 @@ impl<'m> Table<'m> {
         let n = self.types.number(node);
         if n as usize == self.open.len() {
             self.open.push(open);
+            self.spend(NEW_TYPE);
         }
         Ty(n)
     }
@@ -631,7 +636,8 @@ impl Unify<'_, '_> {
 }
 
 /// Указатель реализаций: заголовки, разложенные по строению в дерево. Поиск проходит только по
-/// строению заголовков, похожих на искомое, — сколько бы реализаций ни было.
+/// строению заголовков, похожих на искомое, — сколько бы реализаций ни было, — и каждый узел
+/// дерева не больше раза.
 #[derive(Debug, Default)]
 pub(super) struct Index {
     /// Сколько узлов добавлено к началу — узлу 0.
@@ -699,12 +705,9 @@ impl Index {
     pub(super) fn find(&self, table: &Table, sought: &[Arg]) -> Vec<usize> {
         let mut out = Vec::new();
         let mut rest = Rest::default();
-        table.spend(sought.len());
         let mut work = vec![(0, rest.whole(sought))];
         while let Some((at, left)) = work.pop() {
-            if !table.spend(1) {
-                break;
-            }
+            table.spend(1);
             let Some((a, left)) = rest.first(left) else {
                 out.extend(self.here.get(&at));
                 continue;
@@ -730,14 +733,11 @@ impl Index {
     ) -> Option<usize> {
         let mut first: Option<usize> = None;
         let mut rest = Rest::default();
-        table.spend(head.len());
         // узел, что осталось от заголовка и сколько частей под узлом пропустить: они стоят на
         // месте переменной заголовка
         let mut work = vec![(0, rest.whole(head), 0)];
         while let Some((at, left, skip)) = work.pop() {
-            if !table.spend(1) {
-                break;
-            }
+            table.spend(1);
             if skip > 0 {
                 for ((_, top), next) in self.next.range((at, None)..(at + 1, None)) {
                     let under = top.map_or(0, Head::arity);
@@ -792,5 +792,22 @@ mod tests {
             assert!(built != ty && !t.is_open(built));
             assert!(before - t.left.get() >= WIDTH as u64);
         }
+    }
+
+    /// Новый тип стоит памяти, поэтому дороже уже построенного.
+    #[test]
+    fn a_new_type_costs_more_than_a_known_one() {
+        let mut t = Table::new(None);
+        let param = t.ty(Node::Param(0));
+        let pair = t.ty(Node::Tuple([param, param].into()));
+        let s = Subst::one(0, Rc::new([Arg::Ty(UNIT)]));
+        let mut cost = || {
+            let before = t.left.get();
+            t.subst(pair, &s);
+            before - t.left.get()
+        };
+        let (new, known) = (cost(), cost());
+        assert_eq!(new, known + NEW_TYPE as u64);
+        assert_eq!(known, cost());
     }
 }

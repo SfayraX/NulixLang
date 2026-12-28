@@ -1109,6 +1109,8 @@ impl I for i64 { }
 impl I for () { }
 ",
     );
+    // тип, который содержал бы сам себя, — не в последней части, а последняя сошлась
+    accepted("struct P { }\n\nstruct W[T] { x: T }\n\ninterface J[X, Y, Z] { }\n\nimpl[T, U] J[T, T, W[U]] for P { }\n\nimpl[T, U] J[T, W[T], W[U]] for P { }");
     // набор — множество: повтор переменной в заголовке ничего не меняет (нашёл фаззер)
     accepted(
         "
@@ -1686,6 +1688,20 @@ test \"t\" {
             ),
         ],
     );
+    // аргументы требуемых строятся из уже построенных: вглубь построенного проверка не идёт, и
+    // стека хватает, даже когда вместе они глубже записанного предела
+    nulixc::stack::run(|| {
+        let deep = format!("{}X{}", "W[".repeat(10_000), "]".repeat(10_000));
+        let mut s = "struct W[T] { x: T }\n\nstruct P { }\n\ninterface I0[X] { }\n\nimpl[X] I0[X] for P { }\n".to_string();
+        for k in 1..7 {
+            s += &format!(
+                "\ninterface I{0}[X]: I{1}[{deep}] {{ }}\n\nimpl[X] I{0}[X] for P {{ }}\n",
+                k,
+                k - 1
+            );
+        }
+        assert_eq!(verify(&module(&s)), Ok(()));
+    });
 }
 
 /// Предел доказательства ограничения — 128 реализаций подряд (E0275), и он не зависит от того,
@@ -1727,6 +1743,18 @@ fn proofs_are_at_most_128_impls_deep() {
     accepted(&tuples(&["в пределе"]));
     rejected(&tuples(&["глубже"]), "тест «t» › 1", too_deep);
     rejected(&tuples(&["кортеж", "глубже"]), "тест «t» › 2", too_deep);
+    // глубина отрицательного ответа помнится тоже: на большей глубине ответа уже нет
+    let own = |depths: &[usize]| {
+        let mut s = "struct Wrap[T] { x: T }\n\nstruct Own { }\n\nimpl[T: std.Copy] std.Copy for Wrap[T] { }\n".to_string();
+        for (k, n) in depths.iter().enumerate() {
+            let ty = format!("{}Own{}", "Wrap[".repeat(*n), "]".repeat(*n));
+            s += &format!("\nfunc f{}(x: {} take) {{\n  drop x\n}}\n", k, ty);
+        }
+        s
+    };
+    accepted(&own(&[100, 128]));
+    rejected(&own(&[129]), "функция f0 › 1", too_deep);
+    rejected(&own(&[100, 160]), "функция f1 › 1", too_deep);
     // поиск, который растёт без конца, и поиск, который требует сам себя
     rejected(
         "struct Wrap[T] { x: T }\n\ninterface I[X] { }\n\nimpl[X, T: I[Wrap[X]]] I[X] for T { }\n\nfunc f[T: I[i64]]() { }\n\ntest \"t\" {\n  call f[i64]()\n}",
@@ -1823,7 +1851,20 @@ fn work_is_bounded_by_the_size_of_the_module() {
         )
     };
     accepted(&methods(100));
-    rejected(&methods(900), "собственные методы X[(u8", out_of_steps);
+    let short = methods(760);
+    rejected(&short, "собственные методы X[(u8", out_of_steps);
+    // шаги даёт каждый узел записи: с ними этот же модуль проходит
+    let many = 8000;
+    for filler in [
+        format!("func filler(x: ({})) {{ }}", bytes(many)),
+        format!(
+            "interface J {{ }}\n\nfunc filler[T: {}]() {{ }}",
+            vec!["J"; many].join(" and ")
+        ),
+        format!("func filler() uses ({}) {{ }}", vec!["s"; many].join(", ")),
+    ] {
+        accepted(&format!("{}\n\n{}", short, filler));
+    }
     let selves = |n: usize| {
         format!(
             "interface I[{}] {{ }}\n\nimpl I[{}] for ({}) {{ }}",
@@ -1855,8 +1896,73 @@ fn work_is_bounded_by_the_size_of_the_module() {
         format!("func f[{params}]() uses ({uses}) without ({without}) {{ }}\n\nstruct R[{params}] {{ x: i64 }}\n\nimpl[{params}] R[{args}] {{\n{methods}}}")
     };
     accepted(&bans(100, 3));
+    // инструкции дают шаги тоже — тому, что проверяется после них
+    let short = bans(1150, 1);
+    rejected(&short, "g0 › 1", out_of_steps);
+    let nops = "  call nop()\n".repeat(20_000);
+    accepted(&format!(
+        "{}\n\nfunc nop() {{ }}\n\nfunc filler() {{\n{}}}",
+        short, nops
+    ));
     rejected(&bans(1600, 1), "g0 › 1", out_of_steps);
     rejected(&bans(600, 12), "g", out_of_steps);
+    // один набор из `n` служб — против запретов `n` реализаций, у каждой своего
+    let apart = |n: usize| {
+        let impls: String = (0..n)
+            .map(|k| format!("interface I{k} {{ }}\n\nimpl[uses E without (w{k})] I{k} for R[uses (E)] {{ }}\n\n"))
+            .collect();
+        let bounds: Vec<String> = (0..n).map(|k| format!("I{}", k)).collect();
+        format!(
+            "struct R[uses E] {{ x: i64 }}\n\n{impls}func all[T: {}]() {{ }}\n\nfunc ask() {{\n  call all[R[uses ({})]]()\n}}",
+            bounds.join(" and "),
+            list(n, &|k| format!("s{}", k))
+        )
+    };
+    accepted(&apart(100));
+    rejected(&apart(1600), "функция ask › 1", out_of_steps);
+    // `n` непересекающихся заголовков, у которых строение подходит друг к другу и к искомому:
+    // сверяются все пары, а на каждый вопрос — все реализации, и подходит последняя. Начало у
+    // заголовков одинаковое и длинное. С разными концами (`ends`) поиск их тоже проходит, но
+    // отбрасывает сам
+    let alike = |n: usize, same: usize, asks: usize, ends: bool| {
+        let start = vec!["i64"; same].join(", ");
+        let pairs = |f: &dyn Fn(usize) -> [String; 2]| {
+            let all: Vec<String> = (0..n).flat_map(f).collect();
+            all.join(", ")
+        };
+        let mut s = format!(
+            "struct W[T] {{ x: T }}\n\ninterface I[{}] {{ }}\n",
+            list(same + 2 * n + 1, &|k| format!("X{}", k))
+        );
+        for j in 0..n {
+            let args = pairs(&|k| match k.cmp(&j) {
+                std::cmp::Ordering::Less => ["i64".to_string(), "u8".to_string()],
+                std::cmp::Ordering::Equal => ["T".to_string(), "T".to_string()],
+                std::cmp::Ordering::Greater => [format!("A{}", k), format!("B{}", k)],
+            });
+            let free: String = (j + 1..n).map(|k| format!(", A{k}, B{k}")).collect();
+            let end = if ends {
+                format!("Array[u8, {}]", j)
+            } else {
+                "i64".to_string()
+            };
+            s += &format!("\nimpl[S, T{free}] I[{start}, {args}, {end}] for W[S] {{ }}\n");
+        }
+        let sought = pairs(&|_| ["i64".to_string(), "u8".to_string()]);
+        s += &format!("\nimpl[S] I[{start}, {sought}, i64] for S {{ }}\n\nfunc need[T: I[{start}, {sought}, i64]]() {{ }}\n");
+        for k in 0..asks {
+            s += &format!(
+                "\nstruct K{0} {{ }}\n\nfunc ask{0}() {{\n  call need[W[K{0}]]()\n}}\n",
+                k
+            );
+        }
+        s
+    };
+    accepted(&alike(10, 100, 10, false));
+    rejected(&alike(30, 300, 300, false), "функция ask", out_of_steps);
+    rejected(&alike(50, 1000, 0, false), "реализация I[i64", out_of_steps);
+    accepted(&alike(10, 1, 10, true));
+    rejected(&alike(40, 1, 1200, true), "функция ask", out_of_steps);
     // набор из `n` служб вместо переменной, которая стоит в типе `n` раз
     let sets = |n: usize| {
         format!(
@@ -1893,6 +1999,51 @@ fn work_is_bounded_by_the_size_of_the_module() {
         format!("func f() uses ({all}) {{ }}\n{tests}")
     };
     accepted(&services(1300));
+    // повтор в списке — ограничений, требуемых, служб — работы реализациям и вызовам не добавляет
+    let repeats = |n: usize| {
+        let (bounds, uses) = (vec!["J[i64]"; n].join(" and "), vec!["s"; n].join(", "));
+        let impls: String = (0..n)
+            .map(|k| format!("struct P{k} {{ }}\n\nimpl I for P{k} {{\n  func m[T: J[i64]](self: Self) uses (s) {{ }}\n}}\n\nimpl K for P{k} {{ }}\n\nfunc g{k}() uses (s) {{\n  call f[P{k}]()\n}}\n\n"))
+            .collect();
+        format!("interface J[X] {{ }}\n\nimpl[X, T] J[X] for T {{ }}\n\ninterface I {{\n  func m[T: {bounds}](self: Self) uses ({uses})\n}}\n\ninterface K: {bounds} {{ }}\n\nfunc f[T: {bounds}]() uses ({uses}) {{ }}\n\n{impls}")
+    };
+    accepted(&repeats(1500));
+    // требуемые — цепочкой: у одного типа каждый проверяется один раз, а аргументы, которые
+    // растут с каждым шагом, строятся из уже построенных
+    let ladder = |n: usize| {
+        let mut s = "struct P { }\n\ninterface I0 { }\n\nimpl I0 for P { }\n".to_string();
+        for k in 1..n {
+            s += &format!(
+                "\ninterface I{0}: I{1} {{ }}\n\nimpl I{0} for P {{ }}\n",
+                k,
+                k - 1
+            );
+        }
+        s
+    };
+    accepted(&ladder(2000));
+    let growing = |n: usize| {
+        let mut s = "struct P { }\n\nstruct W[T] { x: T }\n\ninterface I0[X] { }\n\nimpl[X] I0[X] for P { }\n".to_string();
+        for k in 1..n {
+            s += &format!(
+                "\ninterface I{0}[X]: I{1}[W[W[W[X]]]] {{ }}\n\nimpl[X] I{0}[X] for P {{ }}\n",
+                k,
+                k - 1
+            );
+        }
+        s
+    };
+    accepted(&growing(200));
+    // простота перечисления с `n` вариантами у `n` типов
+    let copies = |n: usize| {
+        let variants = list(n, &|k| format!("V{}", k));
+        let impls: String = (0..n)
+            .map(|k| format!("struct P{k} {{ }}\n\nimpl std.Copy for P{k} {{ }}\n\nimpl std.Copy for E[P{k}] {{ }}\n\n"))
+            .collect();
+        format!("enum E[T] {{ {variants}, W(T) }}\n\n{impls}")
+    };
+    accepted(&copies(100));
+    rejected(&copies(1600), "реализация std.Copy для E[P", out_of_steps);
     // вопрос — шаг, и когда ответ известен: у каждого из `n` интерфейсов — те же `n` ограничений
     let bounds = |n: usize| {
         let all: String = (0..n)
@@ -1911,9 +2062,70 @@ fn work_is_bounded_by_the_size_of_the_module() {
     };
     let m = module(&bounds(60));
     assert_eq!(verify(&m), Ok(()));
-    // 60 × 60 вопросов — и у реализации, и у вызова
-    let e = verify_with_steps(&m, 9000).expect_err("шагов не хватает");
+    // каждый вызов спрашивает обо всех 60: это 3600 шагов, а без них хватило бы и 1400
+    let e = verify_with_steps(&m, 3000).expect_err("шагов не хватает");
     assert!(e.message.contains(out_of_steps), "{}", e.message);
+}
+
+/// Проверка не кончается на первом, что подошло или уже пройдено: дальше может быть и то, что
+/// отвергнет модуль, и то, что его примет.
+#[test]
+fn nothing_after_the_first_answer_is_skipped() {
+    // первый кандидат с подходящим строением не подошёл, второй — подошёл
+    accepted("struct P { }\n\ninterface J[X] { }\n\nimpl[T] J[(i64, T, T)] for P { }\n\nimpl[T] J[(T, u8, i64)] for P { }\n\nfunc f[T: J[(i64, u8, i64)]]() { }\n\ntest \"t\" {\n  call f[P]()\n}");
+    // `A` требуют двое, а за вторым разом ещё остаётся `X`
+    accepted("interface A { }\n\ninterface X { }\n\ninterface B: A { }\n\ninterface C: A { }\n\ninterface D: X and B and C { }\n\nfunc need[T: X]() { }\n\nfunc f[T: D]() {\n  call need[T]()\n}");
+    let copy = "func need[T: std.Copy]() { }\n\nstruct Own { }\n\n";
+    let bound = "interface K { }\n\nstruct B[T: K] { x: T }\n\n";
+    for (text, at, message) in [
+        // часть после простой, и вложенный кортеж — не первой и не последней частью
+        (
+            format!("{copy}func f() {{\n  call need[(i64, (Own, i64))]()\n}}"),
+            "функция f › 1",
+            "(E0277)",
+        ),
+        (
+            format!("{copy}func f() {{\n  call need[((i64, i64), Own)]()\n}}"),
+            "функция f › 1",
+            "(E0277)",
+        ),
+        (
+            format!("{copy}enum E {{ A(i64), B(Own) }}\n\nimpl std.Copy for E {{ }}"),
+            "реализация std.Copy для E",
+            "значение варианта B типа Own не простое (E0204)",
+        ),
+        // тип после набора требований, параметр после того, у которого ограничений нет
+        (
+            format!("{bound}struct Q[uses E, T] {{ x: T }}\n\nfunc f(x: Q[uses (), B[i64]]) {{ }}"),
+            "функция f",
+            "тип B[i64]: ограничение T: K не выполнено для i64 (E0277)",
+        ),
+        (
+            "interface K { }\n\ninterface J[X: K] { }\n\nfunc f[T, U: J[i64]]() { }".to_string(),
+            "функция f",
+            "параметр U: интерфейс J[i64]: ограничение X: K не выполнено для i64 (E0277)",
+        ),
+        // круг, в который первый тип только ведёт, и круг за тем, что пройдено раньше
+        (
+            "struct A { b: B }\n\nstruct B { c: C }\n\nstruct C { b: B }".to_string(),
+            "тип B",
+            "содержит сам себя без косвенности",
+        ),
+        (
+            "struct A { b: B }\n\nstruct B { }\n\nstruct C { d: D }\n\nstruct D { c: C }"
+                .to_string(),
+            "тип C",
+            "содержит сам себя без косвенности",
+        ),
+        (
+            "interface A: B { }\n\ninterface B { }\n\ninterface C: D { }\n\ninterface D: C { }"
+                .to_string(),
+            "интерфейс C",
+            "требует сам себя",
+        ),
+    ] {
+        rejected(&text, at, message);
+    }
 }
 
 /// Два заголовка сверяются за время по их размеру, как бы ни были связаны переменные.
@@ -1982,6 +2194,28 @@ fn the_words_of_a_refusal_are_bounded() {
         let size = (e.at.chars().count(), e.message.chars().count());
         let start: String = text.chars().take(80).collect();
         assert!(size.0 < 1000 && size.1 < 3000, "{:?}\n{}…", size, start);
+        assert!(e.at.contains('…') || e.message.contains('…'), "{}…", start);
+    }
+    // многоточие стоит на месте пропущенного — элементов, аргументов, пунктов
+    let wide = vec!["u8"; 300].join(", ");
+    let params = list(300, &|k| format!("T{}", k));
+    let fields = list(300, &|k| format!("x{0}: T{0}", k));
+    let cut = [
+        (String::new(), format!("({wide})"), "u8, `…`) там"),
+        (
+            format!("struct V[{params}] {{ {fields} }}\n\n"),
+            format!("V[{wide}]"),
+            "u8, `…`] там",
+        ),
+        (
+            "struct R[uses E] { x: i64 }\n\n".to_string(),
+            format!("R[uses ({services})]"),
+            ", `…`)] там",
+        ),
+    ];
+    for (decl, ty, end) in cut {
+        let text = format!("{decl}func f(x: {ty}) -> i64 {{\n  return copy x\n}}");
+        rejected(&text, "функция f › 1", end);
     }
 }
 

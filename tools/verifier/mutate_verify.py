@@ -6,13 +6,15 @@
 один тест упал; «выжил», если все тесты прошли, — значит, правку тесты не заметили (пробел покрытия
 либо эквивалентный мутант: правка не меняет поведения).
 
-Два режима:
+Три режима:
   checks     — обезвредить проверку. `if УСЛОВИЕ {`, у которого в первых строках тела возврат ошибки
                (`self.fail`, `decl_err`, `Err`), становится `if false && (УСЛОВИЕ) {`, такое же
                `if let ОБРАЗЕЦ = X {` — `if let (ОБРАЗЕЦ, true) = (X, false) {`, а у вызова
                проверки `self.…(…)?;` пропадает `?`. Берутся только однострочные.
   operators  — один раз на строку заменить `&&`↔`||`, `==`↔`!=`, `.any(`↔`.all(`, `<=`→`<`,
                `>=`→`>`; строки со строковыми литералами пропускаются.
+  statements — убрать инструкцию, записанную одной строкой: вызов или присваивание; `continue` сделать
+               `break`, а `break` убрать. Предложено вторым независимым ревью части 3 шага 4.
 
 Запуск из корня репозитория на ЧИСТОЙ копии (скрипт правит файл на месте и возвращает его; перед
 правкой делает копию `….orig` и при обрыве восстанавливает её при следующем запуске):
@@ -76,6 +78,23 @@ def cands_operators(lines):
     return out
 
 
+def cands_statements(lines):
+    out = []
+    whole = True  # строка начинает инструкцию
+    for i, line in enumerate(lines):
+        text = line.strip()
+        if text == "#[cfg(test)]":
+            break
+        if text.startswith("//"):
+            continue
+        skip = text.startswith(("let ", "use ", "return", "debug_assert", "}", ")", "pub", "const ", "type ", "mod "))
+        if whole and text.endswith(";") and not text.endswith("?;") and not skip:
+            new = "break;" if text == "continue;" else ""
+            out.append((f"{i}", i, line.replace(text, new)))
+        whole = text.endswith(("{", "}", ";", ",")) or not text
+    return out
+
+
 def run(cmd, crate, timeout):
     p = subprocess.Popen(cmd, shell=True, cwd=crate, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, start_new_session=True)
@@ -97,7 +116,7 @@ def mutate(path, args, crate, state, deadline):
     src, bak = os.path.join(args.repo, path), os.path.join(args.repo, path) + ".orig"
     with open(src, encoding="utf-8") as f:
         lines = f.read().split("\n")
-    cands = (cands_checks if args.mode == "checks" else cands_operators)(lines)
+    cands = MODES[args.mode](lines)
     if args.lines:
         ranges = [[int(x) for x in r.split("-")] for r in args.lines.split(",")]
         cands = [c for c in cands if any(r[0] <= c[1] + 1 <= r[-1] for r in ranges)]
@@ -128,9 +147,12 @@ def mutate(path, args, crate, state, deadline):
     return complete
 
 
+MODES = {"checks": cands_checks, "operators": cands_operators, "statements": cands_statements}
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["checks", "operators"])
+    ap.add_argument("mode", choices=MODES)
     ap.add_argument("--repo", default=".")
     ap.add_argument("--file", action="append", help="какой файл портить; можно несколько раз")
     ap.add_argument("--lines", help="только эти строки: `ОТ-ДО` и номера через запятую")
