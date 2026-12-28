@@ -1899,11 +1899,23 @@ fn work_is_bounded_by_the_size_of_the_module() {
     // инструкции дают шаги тоже — тому, что проверяется после них
     let short = bans(1150, 1);
     rejected(&short, "g0 › 1", out_of_steps);
-    let nops = "  call nop()\n".repeat(20_000);
-    accepted(&format!(
-        "{}\n\nfunc nop() {{ }}\n\nfunc filler() {{\n{}}}",
-        short, nops
-    ));
+    let args = |f: &dyn Fn(usize) -> String| list(1000, f);
+    for (nop, call, times) in [
+        (
+            "func nop() { }".to_string(),
+            "  call nop()\n".to_string(),
+            20_000,
+        ),
+        // и их аргументы
+        (
+            format!("func nop({}) {{ }}", args(&|k| format!("a{}: u8", k))),
+            format!("  call nop({})\n", args(&|_| "const 1".to_string())),
+            20,
+        ),
+    ] {
+        let filler = call.repeat(times);
+        accepted(&format!("{short}\n\n{nop}\n\nfunc filler() {{\n{filler}}}"));
+    }
     rejected(&bans(1600, 1), "g0 › 1", out_of_steps);
     rejected(&bans(600, 12), "g", out_of_steps);
     // один набор из `n` служб — против запретов `n` реализаций, у каждой своего
@@ -1922,9 +1934,9 @@ fn work_is_bounded_by_the_size_of_the_module() {
     rejected(&apart(1600), "функция ask › 1", out_of_steps);
     // `n` непересекающихся заголовков, у которых строение подходит друг к другу и к искомому:
     // сверяются все пары, а на каждый вопрос — все реализации, и подходит последняя. Начало у
-    // заголовков одинаковое и длинное. С разными концами (`ends`) поиск их тоже проходит, но
-    // отбрасывает сам
-    let alike = |n: usize, same: usize, asks: usize, ends: bool| {
+    // заголовков одинаковое и длинное. С разными концами поиск их тоже проходит, но отбрасывает
+    // сам. Всё то же — и когда части заголовка собраны в кортеж
+    let alike = |n: usize, same: usize, asks: usize, kind: &str| {
         let start = vec!["i64"; same].join(", ");
         let pairs = |f: &dyn Fn(usize) -> [String; 2]| {
             let all: Vec<String> = (0..n).flat_map(f).collect();
@@ -1932,8 +1944,15 @@ fn work_is_bounded_by_the_size_of_the_module() {
         };
         let mut s = format!(
             "struct W[T] {{ x: T }}\n\ninterface I[{}] {{ }}\n",
-            list(same + 2 * n + 1, &|k| format!("X{}", k))
+            match kind {
+                "кортеж" => "X".to_string(),
+                _ => list(same + 2 * n + 1, &|k| format!("X{}", k)),
+            }
         );
+        let head = |args: String| match kind {
+            "кортеж" => format!("I[({})]", args),
+            _ => format!("I[{}]", args),
+        };
         for j in 0..n {
             let args = pairs(&|k| match k.cmp(&j) {
                 std::cmp::Ordering::Less => ["i64".to_string(), "u8".to_string()],
@@ -1941,15 +1960,16 @@ fn work_is_bounded_by_the_size_of_the_module() {
                 std::cmp::Ordering::Greater => [format!("A{}", k), format!("B{}", k)],
             });
             let free: String = (j + 1..n).map(|k| format!(", A{k}, B{k}")).collect();
-            let end = if ends {
-                format!("Array[u8, {}]", j)
-            } else {
-                "i64".to_string()
+            let end = match kind {
+                "концы" => format!("Array[u8, {}]", j),
+                _ => "i64".to_string(),
             };
-            s += &format!("\nimpl[S, T{free}] I[{start}, {args}, {end}] for W[S] {{ }}\n");
+            let head = head(format!("{start}, {args}, {end}"));
+            s += &format!("\nimpl[S, T{free}] {head} for W[S] {{ }}\n");
         }
-        let sought = pairs(&|_| ["i64".to_string(), "u8".to_string()]);
-        s += &format!("\nimpl[S] I[{start}, {sought}, i64] for S {{ }}\n\nfunc need[T: I[{start}, {sought}, i64]]() {{ }}\n");
+        let args = pairs(&|_| ["i64".to_string(), "u8".to_string()]);
+        let sought = head(format!("{start}, {args}, i64"));
+        s += &format!("\nimpl[S] {sought} for S {{ }}\n\nfunc need[T: {sought}]() {{ }}\n");
         for k in 0..asks {
             s += &format!(
                 "\nstruct K{0} {{ }}\n\nfunc ask{0}() {{\n  call need[W[K{0}]]()\n}}\n",
@@ -1958,11 +1978,13 @@ fn work_is_bounded_by_the_size_of_the_module() {
         }
         s
     };
-    accepted(&alike(10, 100, 10, false));
-    rejected(&alike(30, 300, 300, false), "функция ask", out_of_steps);
-    rejected(&alike(50, 1000, 0, false), "реализация I[i64", out_of_steps);
-    accepted(&alike(10, 1, 10, true));
-    rejected(&alike(40, 1, 1200, true), "функция ask", out_of_steps);
+    accepted(&alike(10, 100, 10, ""));
+    rejected(&alike(30, 300, 300, ""), "функция ask", out_of_steps);
+    rejected(&alike(50, 1000, 0, ""), "реализация I[i64", out_of_steps);
+    accepted(&alike(10, 1, 10, "концы"));
+    rejected(&alike(40, 1, 1200, "концы"), "функция ask", out_of_steps);
+    accepted(&alike(20, 400, 30, "кортеж"));
+    rejected(&alike(20, 400, 300, "кортеж"), "функция ask", out_of_steps);
     // набор из `n` служб вместо переменной, которая стоит в типе `n` раз
     let sets = |n: usize| {
         format!(
@@ -1990,6 +2012,35 @@ fn work_is_bounded_by_the_size_of_the_module() {
     };
     accepted(&mixed(100));
     rejected(&mixed(1700), "функция ask", out_of_steps);
+    // граница метода интерфейса — у каждой реализации
+    let boundary = |n: usize| {
+        let impls: String = (0..n)
+            .map(|k| {
+                format!(
+                    "struct P{k} {{ }}\n\nimpl I for P{k} {{\n  func m(self: Self) {{ }}\n}}\n\n"
+                )
+            })
+            .collect();
+        format!(
+            "interface I {{\n  func m(self: Self) uses ({})\n}}\n\n{impls}",
+            list(n, &|k| format!("s{}", k))
+        )
+    };
+    accepted(&boundary(100));
+    rejected(&boundary(1600), "реализация I для P", out_of_steps);
+    // требования вызываемого — в каждом теле, где его зовут, и для каждого набора запретов
+    let shared = |bodies: usize, calls: usize, n: usize| {
+        let uses = list(n, &|k| format!("s{}", k));
+        let calls: String = (0..calls)
+            .map(|k| format!("  call f[uses (w{})]()\n", k))
+            .collect();
+        let bodies: String = (0..bodies)
+            .map(|k| format!("func g{k}() uses ({uses}) {{\n{calls}}}\n\n"))
+            .collect();
+        format!("func f[uses E]() uses ({uses}) without (E) {{ }}\n\n{bodies}")
+    };
+    accepted(&shared(3, 50, 100));
+    rejected(&shared(12, 250, 800), "функция g", out_of_steps);
     // требования и запреты вызываемого сверяются один раз, сколько бы тестов его ни звало
     let services = |n: usize| {
         let all = list(n, &|k| format!("s{}", k));
@@ -2034,6 +2085,41 @@ fn work_is_bounded_by_the_size_of_the_module() {
         s
     };
     accepted(&growing(200));
+    // а у параметров они у каждого свои
+    let params = |n: usize| {
+        let mut s = "interface I0 { }\n".to_string();
+        for k in 1..n {
+            s += &format!("\ninterface I{}: I{} {{ }}\n", k, k - 1);
+        }
+        for k in 0..n {
+            s += &format!("\nfunc g{}[T: I{}](x: T take) {{\n  drop x\n}}\n", k, n - 1);
+        }
+        s
+    };
+    accepted(&params(100));
+    rejected(&params(1500), "функция g", out_of_steps);
+    // тип из вложенных массивов строится у каждого вызова заново, хотя выходит тот же
+    let arrays = |depth: usize, calls: usize| {
+        let ty = |inner: &str| {
+            format!(
+                "{}{}{}",
+                "Array[".repeat(depth),
+                inner,
+                ", 1]".repeat(depth)
+            )
+        };
+        let calls: String = (0..calls)
+            .map(|k| format!("  call f[u8, uses (w{})](borrow x)\n", k))
+            .collect();
+        format!(
+            "func f[T, uses E](x: {}) without (E) {{ }}\n\nfunc g(x: {}) {{\n{}}}",
+            ty("T"),
+            ty("u8"),
+            calls
+        )
+    };
+    accepted(&arrays(100, 100));
+    rejected(&arrays(300, 12_000), "функция g", out_of_steps);
     // простота перечисления с `n` вариантами у `n` типов
     let copies = |n: usize| {
         let variants = list(n, &|k| format!("V{}", k));
@@ -2213,6 +2299,13 @@ fn the_words_of_a_refusal_are_bounded() {
             ", `…`)] там",
         ),
     ];
+    // записанное обрывается на 200-м знаке — знаке, а не байте, — и дальше не пишется ничего
+    let name = "Ж".repeat(60);
+    let text = format!(
+        "struct {name} {{ }}\n\nstruct W[T] {{ x: T }}\n\nimpl W[({name}, {name}, {name}, {name})] {{\n  func m() -> i64 {{ }}\n}}"
+    );
+    let place = format!("метод (W[({name}, {name}, {name}, {}…).m", "Ж".repeat(11));
+    rejected(&text, &place, "конец тела достижим");
     for (decl, ty, end) in cut {
         let text = format!("{decl}func f(x: {ty}) -> i64 {{\n  return copy x\n}}");
         rejected(&text, "функция f › 1", end);

@@ -420,7 +420,8 @@ impl<'m> Table<'m> {
         if !self.is_open(pat) {
             return pat == t;
         }
-        if !self.spend(1) {
+        // шаг — у каждой части, и у той, где подставлять нечего: сверить нужно и её
+        if !self.spend(self.head(pat).map_or(1, Head::arity)) {
             return false;
         }
         match (self.node(pat), self.node(t)) {
@@ -579,9 +580,6 @@ impl Unify<'_, '_> {
         self.table.spend(a.len() + b.len());
         let (mut xs, mut ys) = (a.to_vec(), b.to_vec());
         while let (Some(x), Some(y)) = (xs.pop(), ys.pop()) {
-            if !self.table.spend(1) {
-                return false;
-            }
             let (x, y) = (self.find(x), self.find(y));
             if x == y {
                 continue;
@@ -615,9 +613,6 @@ impl Unify<'_, '_> {
             if leave {
                 passed.insert(a, true);
                 continue;
-            }
-            if !self.table.spend(1) {
-                return false;
             }
             let a = self.find(a);
             match passed.get(&a) {

@@ -2012,9 +2012,11 @@ impl<'m> Decls<'m> {
         self.t.borrow().set(s).clone()
     }
 
-    /// Требование набора, которого у вызывающей нет.
+    /// Требование набора, которого у вызывающей нет. Одного вызываемого зовут из многих тел, и
+    /// перебор у каждого свой.
     pub(super) fn missing(&self, uses: Set, caller: &Contract) -> Option<Rq> {
         let uses = self.items(uses);
+        self.t.borrow().spend(uses.len());
         uses.iter().find(|q| !caller.uses.contains(q)).copied()
     }
 
