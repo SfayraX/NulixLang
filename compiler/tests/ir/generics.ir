@@ -301,7 +301,9 @@ func dup[T: std.Copy](x: T) -> (T, T) {
   return move t0
 }
 
-copy struct Flag { on: bool }
+struct Flag { on: bool }
+
+impl std.Copy for Flag { }
 
 interface Ping {
   func ping(self: Self) -> u64
@@ -429,7 +431,7 @@ func lift[T: std.Copy, E, F: std.From[E]](r: std.Result[T, E] take) -> std.Resul
   return move out2
 }
 
-func run_hold(x: i64) -> std.Result[i64, AppErr] uses (crash) {
+func run_hold(x: i64) -> std.Result[i64, AppErr] {
   tok: Tok = make Tok(id: const 1)
   t0: std.Result[i64, ParseErr] = call parse(copy x)
   switch t0 {
@@ -658,7 +660,7 @@ test "параметры метода" {
   drop a
 }
 
-test "ограничение Copy у встроенных типов и по слову copy" {
+test "ограничение Copy у встроенных типов и типов без параметров" {
   t0: (i64, i64) = call dup[i64](const 4)
   x: (i64, bool) = tuple(const 1, const true)
   t1: ((i64, bool), (i64, bool)) = call dup[(i64, bool)](copy x)
@@ -831,7 +833,7 @@ test "частично перемещённый вариант с парамет
     case Zero {
       drop b
     }
-  }
+  } [held:]
 }
 
 test "параметр реализации встречается дважды" {
@@ -858,4 +860,79 @@ test "Self в аргументе интерфейса" {
   t0: i64 = call (Point as Near[Point]).near(borrow p, borrow q)
   t1: bool = eq.i64(copy t0, const 3)
   call check(copy t1)
+}
+
+interface Weight: std.Copy {
+  func weight(self: Self) -> i64 without (crash)
+}
+
+interface Metal: Weight {
+  func density(self: Self) -> i64 without (crash)
+}
+
+impl[T: Metal] Weight for T {
+  func weight(self: T) -> i64 {
+    t0: i64 = call (T as Metal).density(copy self)
+    return copy t0
+  }
+}
+
+struct Iron { kg: i64 }
+
+impl std.Copy for Iron { }
+
+impl Metal for Iron {
+  func density(self: Iron) -> i64 {
+    return copy self.kg
+  }
+}
+
+func heavier[T: Metal](a: T, b: T) -> T {
+  x: T = copy a
+  t0: i64 = call (T as Weight).weight(copy x)
+  t1: i64 = call (T as Weight).weight(copy b)
+  t2: bool = lt.i64(copy t0, copy t1)
+  if t2 {
+    return copy b
+  } else {
+    return copy x
+  }
+}
+
+test "требуемый интерфейс реализован через тот, что его требует" {
+  a: Iron = make Iron(kg: const 3)
+  b: Iron = make Iron(kg: const 8)
+  c: Iron = call heavier[Iron](copy a, copy b)
+  t0: bool = eq.i64(copy c.kg, const 8)
+  call check(copy t0)
+  d: (Iron, i64) = tuple(copy c, const 1)
+  e: (Iron, i64) = copy d
+}
+
+func tick() uses (suspend) { }
+
+func hold[T](x: T take) -> T uses (suspend) {
+  w: Wrap[T] = make Wrap[T](inner: move x)
+  await call tick()
+  v: T = move w.inner
+  drop w
+  await call tick()
+  return move v
+}
+
+func rest(n: i64, t: Tok take) -> i64 uses (suspend) {
+  m: Mix[Tok, i64] = make Mix[Tok, i64](a: move t, b: copy n)
+  k: Mix[Tok, i64] = await call hold[Mix[Tok, i64]](move m)
+  u: Tok = move k.a
+  await call tick()
+  c: i64 = await call hold[i64](copy k.b)
+  drop u
+  return copy c
+}
+
+test "значения типов с параметрами живы при await" {
+  t: Tok = make Tok(id: const 1)
+  a: i64 = await call rest(const 5, move t)
+  t0: bool = eq.i64(copy a, const 5)
+  call check(copy t0)
 }

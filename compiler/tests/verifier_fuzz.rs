@@ -1,18 +1,21 @@
 //! Дифференциальный фаззер проверщика IR. Из комплекта внешней оценки проверщика (20–21 ноября 2026).
 //!
 //! Идея: проверщик не вправе принять то, что интерпретатор находит неверным. Фаззер берёт
-//! правильный IR из `tests/ir/{data,flow,order,runner,refs,borrows}.ir`, портит его случайно по строкам
+//! правильный IR из `tests/ir/{data,flow,order,runner,refs,borrows,generics}.ir`, портит его случайно по строкам
 //! (удалить, продублировать, поменять местами, заменить move/copy/borrow, подменить имя,
 //! поправить список `[held: …]`, вставить строку из другого места, сменить константу, вставить
 //! или убрать `drop`, вставить `swap` двух мест из операндов функции — в четверти случаев
 //! одного и того же; вставку `swap` добавил комплект повторной проверки рецензента 28 ноября
 //! 2026). Для ссылок опыта шага 3 (`spec/ir-borrows.md`) ещё: убрать или вставить `end`,
 //! поправить список `[loans: …]`, поменять `ref` и `mut ref`, убрать или поставить `*` у места,
-//! вставить запись через ссылку. Если порченый модуль читается и проверщик его ПРИНЯЛ, он
-//! исполняется в интерпретаторе: все тесты модуля и каждая функция без параметров `mut` и без
+//! вставить запись через ссылку. Для обобщений шага 4 (`spec/core-interfaces.md`) — порчи типов
+//! и заголовков, их получает и прежний корпус: другой тип, интерфейс или метод, лишнее или
+//! недостающее ограничение, требование, запрет и `await`, объявление убрано или повторено с
+//! другим типом. Если порченый модуль читается и проверщик его ПРИНЯЛ, он исполняется в
+//! интерпретаторе: все тесты модуля и каждая функция без параметров `mut`, без обобщений и без
 //! результата-ссылки на трёх наборах значений аргументов. Любая остановка «неверный IR» у
-//! принятого модуля — дыра в проверщике. Паника проверщика на разобранном модуле тоже считается
-//! ошибкой.
+//! принятого модуля — дыра в проверщике. Дыра и авария функции, в чьих требованиях нет `crash`,
+//! — кроме переполнения стека. Паника проверщика на разобранном модуле тоже считается ошибкой.
 //!
 //! Запуск (из каталога `compiler/`):
 //!     cargo test --release --test verifier_fuzz -- --nocapture
@@ -30,13 +33,14 @@ use nulixc::ir_text::parse;
 use nulixc::verify::verify;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-const FILES: [(&str, &str); 6] = [
+const FILES: [(&str, &str); 7] = [
     ("data", include_str!("ir/data.ir")),
     ("flow", include_str!("ir/flow.ir")),
     ("order", include_str!("ir/order.ir")),
     ("runner", include_str!("ir/runner.ir")),
     ("refs", include_str!("ir/refs.ir")),
     ("borrows", include_str!("ir/borrows.ir")),
+    ("generics", include_str!("ir/generics.ir")),
 ];
 
 struct Rng(u64);
@@ -70,17 +74,29 @@ fn indent(l: &str) -> usize {
     l.len() - l.trim_start().len()
 }
 
-/// Переменные функции, в которой стоит строка `i`: параметры и объявленные имена.
-fn vars_of(lines: &[String], i: usize) -> Vec<String> {
+/// Начало и конец функции, метода или теста, где стоит строка `i`.
+fn func_of(lines: &[String], i: usize) -> (usize, usize) {
+    let head = |l: &str| {
+        let t = l.trim_start();
+        (t.starts_with("func ") && indent(l) <= 2) || l.starts_with("test ")
+    };
     let mut start = i;
-    while start > 0 && !(lines[start].starts_with("func ") || lines[start].starts_with("test ")) {
+    while start > 0 && !head(&lines[start]) {
         start -= 1;
     }
+    let close = |l: &String| indent(l) == indent(&lines[start]) && l.trim_start().starts_with('}');
+    let end = (start + 1..lines.len()).find(|&j| close(&lines[j]));
+    (start, end.unwrap_or(lines.len()))
+}
+
+/// Переменные функции, в которой стоит строка `i`: параметры и объявленные имена.
+fn vars_of(lines: &[String], i: usize) -> Vec<String> {
+    let (start, end) = func_of(lines, i);
     let mut out: Vec<String> = Vec::new();
     // параметры
     let h = &lines[start];
     if let (Some(a), Some(b)) = (h.find('('), h.rfind(')')) {
-        if a < b && h.starts_with("func ") {
+        if a < b && h.trim_start().starts_with("func ") {
             for part in h[a + 1..b].split(',') {
                 if let Some(c) = part.find(':') {
                     let n = part[..c].trim();
@@ -91,9 +107,8 @@ fn vars_of(lines: &[String], i: usize) -> Vec<String> {
             }
         }
     }
-    let mut j = start + 1;
-    while j < lines.len() && !(lines[j].starts_with('}')) {
-        let t = lines[j].trim_start();
+    for l in &lines[(start + 1).min(end)..end] {
+        let t = l.trim_start();
         let t = t.strip_prefix("local ").unwrap_or(t);
         if let Some(c) = t.find(':') {
             let n = &t[..c];
@@ -101,7 +116,6 @@ fn vars_of(lines: &[String], i: usize) -> Vec<String> {
                 out.push(n.to_string());
             }
         }
-        j += 1;
     }
     out.sort();
     out.dedup();
@@ -140,15 +154,11 @@ fn rename_one(line: &str, names: &[String], rng: &mut Rng, pool: &[String]) -> O
 
 /// Места-операнды (после move/copy/borrow) в функции, где стоит строка `i`.
 fn place_pool(lines: &[String], i: usize) -> Vec<String> {
-    let mut start = i;
-    while start > 0 && !(lines[start].starts_with("func ") || lines[start].starts_with("test ")) {
-        start -= 1;
-    }
+    let (start, end) = func_of(lines, i);
     let mut out: Vec<String> = Vec::new();
-    let mut j = start + 1;
-    while j < lines.len() && !lines[j].starts_with('}') {
+    for l in &lines[(start + 1).min(end)..end] {
         for kw in ["move ", "copy ", "borrow mut ", "borrow "] {
-            let mut rest = lines[j].as_str();
+            let mut rest = l.as_str();
             while let Some(p) = rest.find(kw) {
                 let after = &rest[p + kw.len()..];
                 let end = after.find([',', ')', ' ']).unwrap_or(after.len());
@@ -159,11 +169,304 @@ fn place_pool(lines: &[String], i: usize) -> Vec<String> {
                 rest = &after[end..];
             }
         }
-        j += 1;
     }
     out.sort();
     out.dedup();
     out
+}
+
+// ───────── порчи типов и заголовков ─────────
+
+const TYPES: [&str; 26] = [
+    "i64",
+    "u8",
+    "u64",
+    "bool",
+    "char",
+    "f64",
+    "()",
+    "T",
+    "U",
+    "Self",
+    "Point",
+    "Tok",
+    "Flag",
+    "Pair[i64]",
+    "Pair[T]",
+    "Wrap[T]",
+    "Wrap[i64]",
+    "std.Option[i64]",
+    "std.Option[T]",
+    "std.Order",
+    "(i64, i64)",
+    "(T, T)",
+    "Array[i64, 2]",
+    "AppErr",
+    "ParseErr",
+    "Router[uses (fs)]",
+];
+
+const IFACES: [&str; 9] = [
+    "std.Copy",
+    "std.Eq",
+    "std.Ord",
+    "std.From[i64]",
+    "std.From[T]",
+    "Shape",
+    "Same",
+    "Into[i64]",
+    "Holds[Self]",
+];
+
+const NEEDS: [&str; 8] = [
+    "crash",
+    "fs",
+    "net",
+    "suspend",
+    "E",
+    "(T as std.Eq).eq",
+    "(T as std.Ord).cmp",
+    "(U as std.From[T]).from",
+];
+
+/// Слова строки: имена, в том числе с приставкой `std.`, вместе с аргументами в скобках.
+fn words(line: &str) -> Vec<(usize, usize)> {
+    let b: Vec<(usize, char)> = line.char_indices().collect();
+    let at = |k: usize| b.get(k).map_or(line.len(), |x| x.0);
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < b.len() {
+        if !is_ident_char(b[k].1) {
+            k += 1;
+            continue;
+        }
+        let start = k;
+        while k < b.len() && is_ident_char(b[k].1) {
+            k += 1;
+        }
+        if line[at(start)..at(k)] == *"std" && b.get(k).is_some_and(|x| x.1 == '.') {
+            k += 1;
+            while k < b.len() && is_ident_char(b[k].1) {
+                k += 1;
+            }
+        }
+        let mut end = k;
+        if b.get(k).is_some_and(|x| x.1 == '[') {
+            let mut depth = 0;
+            for (j, (_, c)) in b.iter().enumerate().skip(k) {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    end = j + 1;
+                    break;
+                }
+            }
+        }
+        out.push((at(start), at(end)));
+    }
+    out
+}
+
+/// Заменяет в строке одно слово из `pool` — по голове, вместе с аргументами — другим.
+fn replace_word(line: &str, pool: &[&str], rng: &mut Rng) -> Option<String> {
+    fn head(w: &str) -> &str {
+        w.split('[').next().unwrap_or(w)
+    }
+    let spots: Vec<(usize, usize)> = words(line)
+        .into_iter()
+        .filter(|&(a, b)| pool.iter().any(|t| head(t) == head(&line[a..b])))
+        .collect();
+    if spots.is_empty() {
+        return None;
+    }
+    let (a, b) = spots[rng.below(spots.len())];
+    let to = pool[rng.below(pool.len())];
+    Some(format!("{}{}{}", &line[..a], to, &line[b..]))
+}
+
+/// Список в скобках после слова: `uses (…)`, `without (…)`. Границы того, что внутри скобок.
+fn list_after(line: &str, word: &str) -> Option<(usize, usize)> {
+    let a = line.rfind(word)? + word.len();
+    let mut depth = 1;
+    for (j, c) in line[a..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some((a, a + j));
+        }
+    }
+    None
+}
+
+/// Пункты списка через запятую верхнего уровня.
+fn list_items(inner: &str) -> Vec<String> {
+    let (mut out, mut depth, mut cur) = (Vec::new(), 0, String::new());
+    for c in inner.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        if c == ',' && depth == 0 {
+            out.push(std::mem::take(&mut cur).trim().to_string());
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+/// Объявление, которое начинается строкой `i`: до закрывающей скобки в начале строки.
+fn decl_end(lines: &[String], i: usize) -> usize {
+    if lines[i].trim_end().ends_with('}') {
+        return i;
+    }
+    let end = (i + 1..lines.len()).find(|&j| lines[j].starts_with('}'));
+    end.unwrap_or(i)
+}
+
+/// Порчи шага 4: типы, интерфейсы, методы, ограничения, требования, `await` и объявления.
+fn mutate_types(lines: &mut Vec<String>, rng: &mut Rng) -> bool {
+    let is_head = |l: &str| {
+        let t = l.trim_start();
+        ["func ", "impl", "interface ", "struct ", "enum "]
+            .iter()
+            .any(|w| t.starts_with(w))
+    };
+    let heads: Vec<usize> = (0..lines.len()).filter(|&i| is_head(&lines[i])).collect();
+    let i = match rng.below(2) {
+        0 => heads[rng.below(heads.len())],
+        _ => rng.below(lines.len()),
+    };
+    let l = lines[i].clone();
+    if l.trim().is_empty() || l.trim_start().starts_with(';') {
+        return false;
+    }
+    match rng.below(10) {
+        0..=2 => match replace_word(&l, &TYPES, rng) {
+            Some(n) => lines[i] = n,
+            None => return false,
+        },
+        3 => match replace_word(&l, &IFACES, rng) {
+            Some(n) => lines[i] = n,
+            None => return false,
+        },
+        4 => {
+            // метод: другое имя после точки
+            let pool = [
+                "eq",
+                "cmp",
+                "from",
+                "area",
+                "double_area",
+                "into",
+                "both",
+                "first",
+                "sum",
+            ];
+            let spots: Vec<(usize, usize)> = pool
+                .iter()
+                .flat_map(|m| {
+                    let dotted = format!(".{}", m);
+                    l.match_indices(&dotted)
+                        .map(|(a, w)| (a + 1, a + w.len()))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            if spots.is_empty() {
+                return false;
+            }
+            let (a, b) = spots[rng.below(spots.len())];
+            lines[i] = format!("{}{}{}", &l[..a], pool[rng.below(pool.len())], &l[b..]);
+        }
+        5 => {
+            // ограничение: убрать или добавить — у параметра в первых скобках заголовка
+            if !is_head(&l) {
+                return false;
+            }
+            let Some(a) = l.find('[') else {
+                return false;
+            };
+            let Some(b) = l[a..].find([']', ',', ':']).map(|k| a + k) else {
+                return false;
+            };
+            if l[b..].starts_with(':') {
+                let end = l[b..].find([']', ',']).map_or(l.len(), |k| b + k);
+                // у ограничения с аргументами скобка своя
+                let end = if l[b..end].contains('[') {
+                    end + 1
+                } else {
+                    end
+                };
+                lines[i] = format!("{}{}", &l[..b], &l[end..]);
+            } else {
+                let bound = IFACES[rng.below(IFACES.len())];
+                lines[i] = format!("{}: {}{}", &l[..b], bound, &l[b..]);
+            }
+        }
+        6 | 7 => {
+            // требования и запреты: убрать пункт, добавить пункт, добавить список
+            let word = ["uses (", "without ("][rng.below(2)];
+            match list_after(&l, word) {
+                Some((a, b)) => {
+                    let mut items = list_items(&l[a..b]);
+                    if items.is_empty() || rng.below(2) == 0 {
+                        items.push(NEEDS[rng.below(NEEDS.len())].to_string());
+                    } else {
+                        items.remove(rng.below(items.len()));
+                    }
+                    lines[i] = format!("{}{}{}", &l[..a], items.join(", "), &l[b..]);
+                }
+                None if l.trim_start().starts_with("func ") => {
+                    let Some(at) = l.rfind(" {") else {
+                        return false;
+                    };
+                    let need = NEEDS[rng.below(NEEDS.len())];
+                    lines[i] = format!("{} {}{}){}", &l[..at], word, need, &l[at..]);
+                }
+                None => return false,
+            }
+        }
+        8 => {
+            if l.contains("await call ") {
+                lines[i] = l.replacen("await call ", "call ", 1);
+            } else if l.contains("call ") {
+                lines[i] = l.replacen("call ", "await call ", 1);
+            } else {
+                return false;
+            }
+        }
+        _ => {
+            // объявление убрать или повторить с другим типом в заголовке
+            let tops: Vec<usize> = heads
+                .into_iter()
+                .filter(|&k| indent(&lines[k]) == 0)
+                .collect();
+            let k = tops[rng.below(tops.len())];
+            let end = decl_end(lines, k);
+            if rng.below(2) == 0 {
+                lines.drain(k..=end);
+            } else {
+                let mut copy: Vec<String> = lines[k..=end].to_vec();
+                match replace_word(&copy[0], &TYPES, rng) {
+                    Some(n) => copy[0] = n,
+                    None => return false,
+                }
+                copy.push(String::new());
+                lines.splice(k..k, copy);
+            }
+        }
+    }
+    true
 }
 
 fn mutate(lines: &mut Vec<String>, rng: &mut Rng) -> bool {
@@ -557,6 +860,7 @@ struct Stats {
     run_ok: usize,
     run_crash: usize,
     run_steps: usize,
+    cancelled: usize,
     invalid_hits: usize,
 }
 
@@ -576,6 +880,7 @@ fn verifier_accepts_nothing_the_interpreter_finds_invalid() {
         depth: 60,
     };
     let mut st = Stats::default();
+    let mut generic = 0;
     let _ = std::fs::create_dir_all("/tmp/fuzz_hits");
     let mut seen_msgs: Vec<String> = Vec::new();
 
@@ -586,7 +891,13 @@ fn verifier_accepts_nothing_the_interpreter_finds_invalid() {
         let k = 1 + rng.below(3);
         let mut did = 0;
         for _ in 0..k {
-            if mutate(&mut lines, &mut rng) {
+            // обобщённому корпусу — чаще порчи типов и заголовков
+            let types = rng.below(10) < if name == "generics" { 7 } else { 1 };
+            let done = match types {
+                true => mutate_types(&mut lines, &mut rng),
+                false => mutate(&mut lines, &mut rng),
+            };
+            if done {
                 did += 1;
             }
         }
@@ -619,6 +930,7 @@ fn verifier_accepts_nothing_the_interpreter_finds_invalid() {
             Ok(Ok(())) => {}
         }
         st.verified += 1;
+        generic += usize::from(name == "generics");
         // исполнение
         let mut report = |what: String, msg: String| {
             st.invalid_hits += 1;
@@ -636,7 +948,7 @@ fn verifier_accepts_nothing_the_interpreter_finds_invalid() {
                     match r.stop {
                         Some(Stop::InvalidIr(msg)) => report(format!("тест «{}»", r.name), msg),
                         Some(Stop::Crash(_)) => st.run_crash += 1,
-                        Some(Stop::OutOfSteps) => st.run_steps += 1,
+                        Some(Stop::OutOfSteps | Stop::Limit(_)) => st.run_steps += 1,
                         // крючка отмены фаззер не ставит: отмена здесь — ошибка интерпретатора
                         Some(Stop::Cancelled(log)) => report(
                             format!("тест «{}»", r.name),
@@ -649,11 +961,13 @@ fn verifier_accepts_nothing_the_interpreter_finds_invalid() {
             Err(Stop::InvalidIr(msg)) => report("модуль".to_string(), msg),
             Err(_) => {}
         }
+        let awaits = mtext.contains("await ");
         for d in &m.decls {
             if let Decl::Func(f) = d {
                 // ссылку-результат из интерпретатора вернуть некуда: такие функции вызывает IR
                 if f.params.iter().any(|p| p.mode == Mode::Mut)
                     || matches!(f.result, Type::Ref { .. })
+                    || !f.generics.is_empty()
                 {
                     continue;
                 }
@@ -672,10 +986,32 @@ fn verifier_accepts_nothing_the_interpreter_finds_invalid() {
                     if !okargs {
                         break;
                     }
+                    // отмена уничтожает то, что держат кадры, и спрашивает о типах значений
+                    for at in 1..=3 {
+                        if !awaits {
+                            break;
+                        }
+                        match interp::call_cancelled_at(&m, &f.name, args.clone(), at, lim) {
+                            Err(Stop::Cancelled(_)) => st.cancelled += 1,
+                            Err(Stop::InvalidIr(msg)) => {
+                                report(format!("функция {}, отмена {}", f.name, at), msg)
+                            }
+                            _ => break,
+                        }
+                    }
                     match interp::call(&m, &f.name, args, lim) {
                         Err(Stop::InvalidIr(msg)) => report(format!("функция {}", f.name), msg),
-                        Err(Stop::Crash(_)) => st.run_crash += 1,
-                        Err(Stop::OutOfSteps) => st.run_steps += 1,
+                        Err(Stop::Crash(msg)) => {
+                            st.run_crash += 1;
+                            if !f.uses.contains(&Req::Crash) && !msg.contains("переполнение стека")
+                            {
+                                report(
+                                    format!("функция {}", f.name),
+                                    format!("авария без crash в требованиях: {}", msg),
+                                );
+                            }
+                        }
+                        Err(Stop::OutOfSteps | Stop::Limit(_)) => st.run_steps += 1,
                         Err(Stop::Cancelled(log)) => report(
                             format!("функция {}", f.name),
                             format!("отмена без крючка: {:?}", log),
@@ -687,8 +1023,8 @@ fn verifier_accepts_nothing_the_interpreter_finds_invalid() {
         }
     }
     println!(
-        "ИТОГ: всего {} | испорчено {} | разобрано {} | принято проверщиком {} | паник проверщика {} | паник чтения {} | исполнено ok {} crash {} шаги {} | ДЫР {}",
-        st.total, st.mutated, st.parsed, st.verified, st.verify_panics, st.parse_panics, st.run_ok, st.run_crash, st.run_steps, st.invalid_hits
+        "ИТОГ: всего {} | испорчено {} | разобрано {} | принято проверщиком {}, из них обобщённых {} | паник проверщика {} | паник чтения {} | исполнено ok {} crash {} шаги {} отмен {} | ДЫР {}",
+        st.total, st.mutated, st.parsed, st.verified, generic, st.verify_panics, st.parse_panics, st.run_ok, st.run_crash, st.run_steps, st.cancelled, st.invalid_hits
     );
     assert_eq!(
         st.invalid_hits, 0,

@@ -71,7 +71,7 @@ def gen_int_switch(k):
 
 
 def gen_straight(k):
-    s = ["ir 1", "", "func f() {", "x0: i64 = const 0"]
+    s = ["ir 1", "", "func f() uses (crash) {", "x0: i64 = const 0"]
     for i in range(1, k):
         s.append(f"x{i}: i64 = add.i64(copy x{i-1}, const 1)")
     s.append("}")
@@ -95,7 +95,7 @@ PAIR = ["ir 1", "", "struct Pair { a: i64, b: i64 }", "", "struct Cell { v: i64 
 
 
 def gen_seq_loans(n):
-    s = PAIR + ["func f(p: Pair take) -> i64 {", "  s0: i64 = const 0"]
+    s = PAIR + ["func f(p: Pair take) -> i64 uses (crash) {", "  s0: i64 = const 0"]
     for i in range(1, n + 1):
         s += [f"  r{i}: ref i64 = borrow p.a", f"  t{i}: i64 = copy *r{i}", f"  end r{i}",
               f"  s{i}: i64 = add.i64(copy s{i-1}, copy t{i})"]
@@ -104,7 +104,8 @@ def gen_seq_loans(n):
 
 
 def gen_long_loan(n):
-    s = PAIR + ["func f(p: Pair take) -> i64 {", "  r: ref i64 = borrow p.a", "  s0: i64 = const 0"]
+    s = PAIR + ["func f(p: Pair take) -> i64 uses (crash) {", "  r: ref i64 = borrow p.a",
+                "  s0: i64 = const 0"]
     s += [f"  s{i}: i64 = add.i64(copy s{i-1}, copy *r)" for i in range(1, n + 1)]
     s += ["  end r", "  drop p", f"  return copy s{n}", "}"]
     return "\n".join(s) + "\n"
@@ -296,6 +297,241 @@ def gen_wide_tuple(n):
     return "\n".join(s) + "\n"
 
 
+# ── обобщения, интерфейсы и требования шага 4 (`spec/core-interfaces.md`) ──
+
+HAS = "interface Has {\n  func get(self: Self) -> i64 without (crash)\n}\n"
+
+
+def has_impl(head, ty):
+    return f"impl{head} Has for {ty} {{\n  func get(self: {ty}) -> i64 {{\n    return const 1\n  }}\n}}\n"
+
+
+def gen_many_impls(n):
+    # n типов, у каждого реализация одного интерфейса и вызов общей функции
+    s = ["ir 1\n", HAS]
+    for i in range(n):
+        s += [f"struct S{i} {{ x: i64 }}\n", has_impl("", f"S{i}")]
+    s.append("func use[T: Has](x: T take) {\n  t: i64 = call (T as Has).get(borrow x)\n  drop x\n}\n")
+    s.append("func all() {")
+    for i in range(n):
+        s += [f"  v{i}: S{i} = make S{i}(x: const {i})", f"  call use[S{i}](move v{i})"]
+    s.append("}")
+    return "\n".join(s) + "\n"
+
+
+def gen_many_interfaces(n):
+    # n интерфейсов с реализацией у одного типа, и один параметр с n ограничениями
+    s = ["ir 1\n", "struct S { x: i64 }\n"]
+    for i in range(n):
+        s.append(f"interface I{i} {{\n  func m(self: Self) -> i64 without (crash)\n}}\n")
+        s.append(f"impl I{i} for S {{\n  func m(self: S) -> i64 {{\n    return const {i}\n  }}\n}}\n")
+    s.append(f"func f[T: {' and '.join(f'I{i}' for i in range(n))}](x: T) {{")
+    s += [f"  t{i}: i64 = call (T as I{i}).m(borrow x)" for i in range(n)]
+    s.append("}\n\nfunc go(s: S) {\n  call f[S](borrow s)\n}")
+    return "\n".join(s) + "\n"
+
+
+def gen_similar_heads(n):
+    # n похожих сверху заголовков у каждого из трёх интерфейсов: реализации для любого типа
+    # различаются аргументом интерфейса, остальные — типом или набором внутри
+    s = ["ir 1\n", "interface A[X] { }\n\ninterface B { }\n\ninterface C { }\n"]
+    s.append("struct W[T] { x: T }\n\nstruct R[uses E] { x: i64 }\n")
+    for i in range(n):
+        s.append(f"struct K{i} {{ x: i64 }}\n\nimpl[T] A[K{i}] for T {{ }}\n\nimpl B for W[K{i}] {{ }}\n")
+        s.append(f"impl C for R[uses (s{i})] {{ }}\n")
+        s.append(f"func a{i}[T: A[K{i}]]() {{ }}\n\nfunc b{i}[T: B]() {{ }}\n\nfunc c{i}[T: C]() {{ }}\n")
+    s.append("func go() {")
+    for i in range(n):
+        s.append(f"  call a{i}[bool]()\n  call b{i}[W[K{i}]]()\n  call c{i}[R[uses (s{i})]]()")
+    s.append("}")
+    return "\n".join(s) + "\n"
+
+
+def gen_deep_bounds(n, depth=100):
+    # n поисков, в каждом — depth реализаций подряд
+    s = ["ir 1\n", HAS, "struct W[T] { x: T }\n"]
+    s.append("impl[T: Has] Has for W[T] {\n  func get(self: W[T]) -> i64 {\n"
+             "    t: i64 = call (T as Has).get(borrow self.x)\n    return copy t\n  }\n}\n")
+    for i in range(n):
+        s += [f"struct S{i} {{ x: i64 }}\n", has_impl("", f"S{i}")]
+        s.append(f"func fn{i}(x: {'W[' * depth}S{i}{']' * depth}) {{")
+        s.append(f"  t: i64 = call ({'W[' * depth}S{i}{']' * depth} as Has).get(borrow x)\n}}\n")
+    return "\n".join(s)
+
+
+def gen_subst_chain(n):
+    # n объявлений, каждое подставляет в прежнее: тип внизу вложен на n уровней, и к нему идёт
+    # путь из n полей
+    s = ["ir 1\n", "struct N0[T] { x: T }\n\nimpl[T: std.Copy] std.Copy for N0[T] { }\n"]
+    for i in range(1, n + 1):
+        s.append(f"struct N{i}[T] {{ x: N{i - 1}[(T, i64)] }}\n\nimpl[T: std.Copy] std.Copy for N{i}[T] {{ }}\n")
+    s.append(f"func f(a: N{n}[i64]) {{\n  b: N0[{'(' * n}i64{', i64)' * n}] = copy a{'.x' * n}\n}}\n")
+    return "\n".join(s)
+
+
+def gen_generic_chain(n):
+    # n обобщённых функций, каждая зовёт следующую с типом побольше
+    s = ["ir 1\n", HAS, "struct W[T] { x: T }\n"]
+    s.append("impl[T: Has] Has for W[T] {\n  func get(self: W[T]) -> i64 {\n    return const 1\n  }\n}\n")
+    for i in range(n):
+        s.append(f"func fn{i}[T: Has](x: T take) uses (crash) {{\n  w: W[T] = make W[T](x: move x)\n"
+                 f"  call fn{i + 1}[W[T]](move w)\n}}\n")
+    s.append(f"func fn{n}[T: Has](x: T take) uses (crash) {{\n  drop x\n  crash \"всё\"\n}}\n")
+    return "\n".join(s)
+
+
+def gen_wide_params(n):
+    # n параметров типа у записи и функции, у каждого ограничение
+    ps = ", ".join(f"T{i}: Has" for i in range(n))
+    names = ", ".join(f"T{i}" for i in range(n))
+    fields = ", ".join(f"x{i}: T{i}" for i in range(n))
+    s = ["ir 1\n", HAS, has_impl("", "u8"), f"struct Big[{ps}] {{ {fields} }}\n"]
+    s.append(f"func f[{ps}](b: Big[{names}]) {{")
+    s += [f"  t{i}: i64 = call (T{i} as Has).get(borrow b.x{i})" for i in range(n)]
+    s.append("}\n")
+    u8 = ", ".join(["u8"] * n)
+    s.append(f"func go(b: Big[{u8}]) {{\n  call f[{u8}](borrow b)\n}}\n")
+    return "\n".join(s)
+
+
+def gen_defaults(n):
+    # n методов с реализацией по умолчанию и n пустых реализаций
+    s = ["ir 1\n", "interface I {"]
+    s += [f"  func m{i}(self: Self) -> i64 {{\n    t: i64 = call (Self as I).m{(i + 1) % n}(borrow self)\n"
+          "    return copy t\n  }\n" for i in range(n)]
+    s.append("}\n")
+    for i in range(n):
+        s.append(f"struct S{i} {{ x: i64 }}\n\nimpl I for S{i} {{ }}\n")
+    s = [x.replace(") -> i64 {", ") -> i64 uses (crash) {") for x in s]
+    return "\n".join(s)
+
+
+def gen_many_reqs(n):
+    # n служб: функция требует все, зовёт n функций по одной службе и одну, которая требует все
+    # и запрещает n других
+    all_ = ", ".join(f"s{i}" for i in range(n))
+    none = ", ".join(f"q{i}" for i in range(n))
+    s = ["ir 1\n"]
+    s += [f"func fn{i}() uses (s{i}) {{ }}\n" for i in range(n)]
+    s.append(f"func all() uses ({all_}) without ({none}) {{ }}\n")
+    s.append(f"func go[T]() uses ({all_}) {{")
+    s += [f"  call fn{i}()" for i in range(n)]
+    s += ["  call all()"] * n
+    s.append("}")
+    return "\n".join(s) + "\n"
+
+
+def gen_req_variables(n):
+    # переменная требований проходит через n функций
+    s = ["ir 1\n", "struct R[uses E] { x: i64 }\n"]
+    for i in range(n):
+        s.append(f"func fn{i}[uses E without (log)](r: R[uses (E)]) uses (E, net) without (log) {{\n"
+                 f"  await call fn{i + 1}[uses (E)](borrow r)\n}}\n")
+    s.append(f"func fn{n}[uses E](r: R[uses (E)]) uses (E, net) {{ }}\n")
+    return "\n".join(s)
+
+
+# Поиск, который сам по себе экспоненциален, и построение, которое квадратично: их обрывает бюджет
+# шагов, а он линеен по размеру модуля. Ожидается отказ за ограниченное время.
+
+
+def gen_doubling_search(n):
+    # на каждом уровне два разных поиска; n уровней — 2^n
+    s = ["ir 1\n", "struct W[T] { x: T }\n", "interface I[X] { }\n"]
+    s.append("impl[X, T: I[(X, i64)] and I[(i64, X)]] I[X] for W[T] { }\n\nimpl[X] I[X] for u8 { }\n")
+    s.append(f"func f[T: I[bool]]() {{ }}\n\nfunc go() {{\n  call f[{'W[' * n}u8{']' * n}]()\n}}\n")
+    return "\n".join(s)
+
+
+def gen_doubling_supers(n):
+    # у интерфейса два требуемых; у n-го — 2^n
+    s = ["ir 1\n", "interface I0[X] { }\n"]
+    s += [f"interface I{i}[X]: I{i - 1}[(X, i64)] and I{i - 1}[(i64, X)] {{ }}\n" for i in range(1, n + 1)]
+    s.append(f"func f[T: I{n}[u8]](x: T) {{\n  y: T = copy x\n}}\n")
+    return "\n".join(s)
+
+
+def gen_wide_instances(n):
+    # n аргументов у типа и n подстановок в него
+    s = ["ir 1\n", f"struct W[{', '.join(f'T{i}' for i in range(n))}] {{ {', '.join(f'x{i}: T{i}' for i in range(n))} }}\n"]
+    s.append("interface I[X] { }\n\nimpl[X, T] I[X] for T { }\n")
+    s.append(f"func f[T: I[W[T, {', '.join(['i64'] * (n - 1))}]]]() {{ }}\n")
+    for i in range(n):
+        s.append(f"struct S{i} {{ x: i64 }}\n\nfunc g{i}() {{\n  call f[S{i}]()\n}}\n")
+    return "\n".join(s)
+
+
+def gen_general_heads(n):
+    # каждая реализация для любого типа сверяется с каждой из частных
+    s = ["ir 1\n", "interface I[X] { }\n\nstruct W[T] { x: T }\n"]
+    for i in range(n):
+        s.append(f"struct K{i} {{ x: i64 }}\n\nimpl I[u8] for W[K{i}] {{ }}\n\nimpl[T] I[K{i}] for T {{ }}\n")
+    return "\n".join(s)
+
+
+# Находки независимого ревью части 3 шага 4: здесь время или память росли квадратом. Произведения
+# других размеров проверяет `probe_pairs.py`.
+
+
+def gen_circular_vars(n):
+    # две реализации, где переменные ведут друг в друга по кругам длины n и n + 1
+    w = lambda k, t: "W[" * k + t + "]" * k
+    return ("ir 1\n\nstruct X { x: i64 }\n\nstruct W[T] { x: T }\n\ninterface I[A, B, C, D, E] { }\n\n"
+            "impl[T, S] I[T, T, T, S, S] for X { }\n\n"
+            f"impl[U, V] I[V, U, {w(n, 'U')}, V, {w(n + 1, 'V')}] for X {{ }}\n")
+
+
+def gen_tests_call_uses(n):
+    # n тестов зовут функцию с n службами
+    s = [f"ir 1\n\nfunc f() uses ({', '.join(f's{i}' for i in range(n))}) {{ }}\n"]
+    s += [f'test "t{i}" {{\n  call f()\n}}\n' for i in range(n)]
+    return "\n".join(s)
+
+
+def gen_long_name(n):
+    # n методов по умолчанию у интерфейса с именем в 30n знаков
+    s = [f"ir 1\n\ninterface {'N' * (30 * n)} {{"] + [f"  func m{i}(self: Self) {{ }}" for i in range(n)]
+    return "\n".join(s) + "\n}\n"
+
+
+def gen_deep_impl(n):
+    # реализация для типа, вложенного n раз
+    t = "W[" * n + "i64" + "]" * n
+    return f"ir 1\n\nstruct W[T] {{ x: T }}\n\ninterface I {{ }}\n\nimpl I for {t} {{ }}\n"
+
+
+def gen_deep_error(n):
+    # ошибка в самой глубине типа: её не повторяет каждый уровень
+    return gen_deep_impl(n).replace("[i64]", "[Nowhere]")
+
+
+def gen_wide_set_in_message(n):
+    # набор из n служб стоит в типе n раз, и тип попадает в сообщение
+    return ("ir 1\n\nstruct A[" + ", ".join(f"uses E{i}" for i in range(n)) + "] { x: i64 }\n\nfunc g[uses E](a: A["
+            + ", ".join(["uses (E)"] * n) + "]) { }\n\nfunc f() {\n  call g[uses ("
+            + ", ".join(f"s{i}" for i in range(n)) + ")](const 1)\n}\n")
+
+
+def gen_wide_inherent(n):
+    # n собственных методов у типа шириной n
+    return ("ir 1\n\nstruct X[T] { x: T }\n\nimpl X[(" + ", ".join(["i64"] * n) + ")] {\n"
+            + "".join(f"  func m{i}() {{ }}\n" for i in range(n)) + "}\n")
+
+
+def gen_self_args(n):
+    # тип шириной n стоит в аргументах интерфейса n раз
+    return ("ir 1\n\ninterface I[" + ", ".join(f"A{i}" for i in range(n)) + "] { }\n\nimpl I["
+            + ", ".join(["Self"] * n) + "] for (" + ", ".join(["i64"] * n) + ") { }\n")
+
+
+def gen_vars_and_bans(n):
+    # n переменных в требованиях против n переменных в запретах
+    e, f = [f"E{i}" for i in range(n)], [f"F{i}" for i in range(n)]
+    ps, args = ", ".join("uses " + x for x in e + f), ", ".join(f"uses ({x})" for x in e + f)
+    sig = f"uses ({', '.join(e)}) without ({', '.join(f)})"
+    return f"ir 1\n\nfunc f[{ps}]() {sig} {{ }}\n\nfunc g[{ps}]() {sig} {{\n  await call f[{args}]()\n}}\n"
+
+
 PROBES = [
     ("вложенные if", [1000, 2000, 3000, 4000, 6000, 10000, 50000, 200000], gen_nested_if),
     ("вложенные циклы", [500, 2000], gen_nested_loop),
@@ -327,6 +563,31 @@ PROBES = [
     ("цикл: выходы через break", [2000, 8000], gen_loop_breaks),
     ("цикл: выходы, имена в теле", [2000, 8000], lambda n: gen_loop_breaks(n, True)),
     ("широкий кортеж", [5000, 20000], gen_wide_tuple),
+    # обобщения шага 4: размер ×4 — время ×4
+    ("реализации одного интерфейса", [5000, 20000], gen_many_impls),
+    ("интерфейсы одного типа", [5000, 20000], gen_many_interfaces),
+    ("похожие заголовки реализаций", [2000, 8000], gen_similar_heads),
+    ("глубокие ограничения", [250, 1000], gen_deep_bounds),
+    ("цепочка подстановок", [2000, 8000], gen_subst_chain),
+    ("обобщённые функции подряд", [10000, 40000], gen_generic_chain),
+    ("широкий список параметров", [2000, 8000], gen_wide_params),
+    ("методы по умолчанию", [5000, 20000], gen_defaults),
+    ("много требований", [5000, 20000], gen_many_reqs),
+    ("переменная требований подряд", [10000, 40000], gen_req_variables),
+    ("переменные по кругу", [10000, 40000], gen_circular_vars),
+    ("тесты и службы", [20000, 80000], gen_tests_call_uses),
+    ("длинное имя", [4000, 16000], gen_long_name),
+    ("реализация для глубокого типа", [17500, 70000], gen_deep_impl),
+    ("ошибка в глубине типа", [17500, 70000], gen_deep_error),
+    # эти модули обрывает бюджет шагов
+    ("бюджет: общие заголовки", [2000, 8000], gen_general_heads),
+    ("бюджет: поиск удваивается", [20, 100], gen_doubling_search),
+    ("бюджет: требуемые удваиваются", [20, 2000], gen_doubling_supers),
+    ("бюджет: широкие подстановки", [3000, 12000], gen_wide_instances),
+    ("бюджет: набор в сообщении", [3000, 12000], gen_wide_set_in_message),
+    ("бюджет: методы широкого типа", [4000, 16000], gen_wide_inherent),
+    ("бюджет: Self в аргументах", [5000, 20000], gen_self_args),
+    ("бюджет: переменные и запреты", [4000, 16000], gen_vars_and_bans),
 ]
 
 

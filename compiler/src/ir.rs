@@ -6,8 +6,7 @@
 //! (`Place::deref`), `Stmt::End`, заёмы в состояниях, вызов с `await`, — и записи шага 4
 //! (`spec/core-interfaces.md`): параметры обобщения, интерфейсы и реализации, аргументы типов,
 //! вызов метода у типа и требования (`Generic`, `InterfaceDecl`, `ImplDecl`, `GenArg`, `Callee`,
-//! `Req`). Интерпретатор исполняет их с части 2 шага, а проверщик пока отвергает модуль с ними
-//! (`step4_feature`), пока не придёт часть 3.
+//! `Req`).
 //!
 //! Тело функции — инструкции в порядке выполнения; ветвления и циклы — вложенные блоки.
 //! Всё выведенное записано: тип каждой переменной, способ каждого использования (копия,
@@ -61,13 +60,13 @@ pub enum Decl {
     Impl(ImplDecl),
 }
 
-/// Запись. `copy` — тип простой: его значения копируются, а не перемещаются.
+/// Запись. Простая — копируется, а не перемещается — та, что реализует `std.Copy`: у одного
+/// смысла одна запись (`spec/core-interfaces.md`, раздел 4).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDecl {
     pub name: String,
     /// Шаг 4: параметры обобщения `[T, uses E]`; у записи шага 2 их нет.
     pub generics: Vec<Generic>,
-    pub copy: bool,
     pub fields: Vec<Field>,
 }
 
@@ -83,7 +82,6 @@ pub struct EnumDecl {
     pub name: String,
     /// Шаг 4: параметры обобщения.
     pub generics: Vec<Generic>,
-    pub copy: bool,
     pub variants: Vec<Variant>,
 }
 
@@ -109,7 +107,8 @@ pub struct Func {
     pub params: Vec<Param>,
     /// Тип результата; у функции без результата — `Type::Unit`.
     pub result: Type,
-    /// Требования `uses`. На шаге 2 всегда пусты; в опыте шага 3 бывает `suspend`.
+    /// Требования `uses`: службы, свойства и переменные. `crash` стоит у каждой функции, где
+    /// возможна авария, — в теле или у той, которую она вызывает.
     pub uses: Vec<Req>,
     /// Шаг 4: запреты `without`.
     pub without: Vec<Req>,
@@ -209,7 +208,7 @@ pub struct Test {
 }
 
 /// Встроенные типы-скаляры.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Scalar {
     I8,
     I16,
@@ -612,138 +611,37 @@ impl Op {
             _ => 2,
         }
     }
-}
 
-// ───────── записи шага 4 ─────────
-
-/// Первая запись шага 4 в модуле (`spec/core-interfaces.md`) — объявление и что в нём. Пока
-/// проверщик их не знает, он отвергает модуль с такой записью, чтобы ничего не прошло молча:
-/// проверять их он научится в части 3 шага 4. Интерпретатор исполняет их с части 2.
-pub fn step4_feature(m: &Module) -> Option<String> {
-    for d in &m.decls {
-        let (what, found) = match d {
-            Decl::Interface(i) => return Some(format!("интерфейс {}", i.name)),
-            Decl::Impl(_) => return Some("реализация impl".to_string()),
-            Decl::Struct(s) => (
-                format!("запись {}", s.name),
-                name_feature(&s.name)
-                    .or_else(|| generics_feature(&s.generics))
-                    .or_else(|| s.fields.iter().find_map(|f| type_feature(&f.ty))),
-            ),
-            Decl::Enum(e) => (
-                format!("перечисление {}", e.name),
-                name_feature(&e.name)
-                    .or_else(|| generics_feature(&e.generics))
-                    .or_else(|| {
-                        e.variants.iter().find_map(|v| match &v.payload {
-                            Payload::None => None,
-                            Payload::One(t) => type_feature(t),
-                            Payload::Fields(fs) => fs.iter().find_map(|f| type_feature(&f.ty)),
-                        })
-                    }),
-            ),
-            Decl::Func(f) => (format!("функция {}", f.name), func_feature(f)),
-            Decl::Test(t) => (format!("тест «{}»", t.name), block_feature(&t.body)),
-        };
-        if let Some(f) = found {
-            return Some(format!("{}: {}", what, f));
+    /// Может ли операция над значениями этого типа дать аварию — при каких-то операндах:
+    /// переполнение, деление на ноль, сдвиг на ширину и больше (9.11–9.13). Дробные считаются
+    /// по IEEE 754, без аварий.
+    pub fn can_crash(self, ty: Scalar) -> bool {
+        match self {
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => ty.int_range().is_some(),
+            Op::Neg => ty.is_signed(),
+            Op::Shl | Op::Shr => true,
+            Op::And | Op::Or | Op::Xor | Op::Not => false,
+            Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => false,
         }
     }
-    None
 }
 
-/// Объявление с именем прелюдии: в шаге 4 его объявляет только модуль прелюдии.
-fn name_feature(name: &str) -> Option<String> {
-    if is_prelude_name(name) {
-        Some("имя прелюдии".to_string())
-    } else {
-        None
-    }
-}
-
-fn generics_feature(g: &[Generic]) -> Option<String> {
-    if g.is_empty() {
-        None
-    } else {
-        Some("параметры обобщения".to_string())
-    }
-}
-
-fn type_feature(t: &Type) -> Option<String> {
-    match t {
-        Type::Named(n, _) if is_prelude_name(n) => Some(format!("тип прелюдии {}", n)),
-        Type::Named(_, args) if !args.is_empty() => Some("аргументы обобщения у типа".to_string()),
-        Type::Param(_) => Some("параметр типа".to_string()),
-        Type::SelfType => Some("Self".to_string()),
-        Type::Tuple(items) => items.iter().find_map(type_feature),
-        Type::Array(elem, _) => type_feature(elem),
-        Type::Ref { target, .. } => type_feature(target),
-        _ => None,
-    }
-}
-
-fn reqs_feature(reqs: &[Req]) -> Option<String> {
-    reqs.iter().find_map(|r| match r {
-        // приостановка — из опыта шага 3, службы — шаг 4
-        Req::Name(n) if n == "suspend" => None,
-        Req::Name(n) => Some(format!("служба {} в требованиях", n)),
-        Req::Crash => Some("crash в требованиях".to_string()),
-        Req::Var(_) => Some("переменная требований".to_string()),
-        Req::Method { .. } => Some("требования метода интерфейса".to_string()),
-    })
-}
-
-fn func_feature(f: &Func) -> Option<String> {
-    generics_feature(&f.generics)
-        .or_else(|| {
-            if f.without.is_empty() {
-                None
-            } else {
-                Some("запреты without".to_string())
-            }
-        })
-        .or_else(|| reqs_feature(&f.uses))
-        .or_else(|| f.params.iter().find_map(|p| type_feature(&p.ty)))
-        .or_else(|| type_feature(&f.result))
-        .or_else(|| block_feature(&f.body))
-}
-
-fn callee_feature(c: &Callee) -> Option<String> {
-    match c {
-        Callee::Func { args, .. } if args.is_empty() => None,
-        Callee::Func { .. } => Some("аргументы обобщения у вызова".to_string()),
-        Callee::Inherent { .. } => Some("вызов собственного метода".to_string()),
-        Callee::Iface { .. } => Some("вызов метода интерфейса".to_string()),
-    }
-}
-
-fn rhs_feature(r: &Rhs) -> Option<String> {
-    match r {
-        Rhs::Call { callee, .. } => callee_feature(callee),
-        Rhs::Make { ty, .. } if is_prelude_name(ty) => Some(format!("make типа прелюдии {}", ty)),
-        Rhs::Make { targs, .. } if !targs.is_empty() => {
-            Some("аргументы обобщения у make".to_string())
+/// Может ли преобразование числа дать аварию: какое-то значение `from` не помещается в `to`
+/// (9.17, 9.18). У символа значения — скалярные значения Unicode.
+pub fn conv_can_crash(from: Scalar, to: Scalar) -> bool {
+    let range = |s: Scalar| match s {
+        Scalar::Char => Some((0, char::MAX as i128)),
+        s => s.int_range(),
+    };
+    match (range(from), range(to)) {
+        // между числами больше D7FF и меньше E000 символов нет
+        (Some((lo, hi)), Some(_)) if to == Scalar::Char && from != Scalar::Char => {
+            lo < 0 || hi > 0xD7FF
         }
-        _ => None,
+        (Some((lo, hi)), Some((min, max))) => lo < min || hi > max,
+        // NaN, бесконечность и большие числа в целое не помещаются
+        (None, Some(_)) => true,
+        // целое в дробное округляется, а `f64` бывает больше любого `f32`
+        (_, None) => from == Scalar::F64 && to == Scalar::F32,
     }
-}
-
-fn block_feature(b: &Block) -> Option<String> {
-    b.stmts.iter().find_map(|s| match s {
-        Stmt::Local { ty, .. } => type_feature(ty),
-        Stmt::Define { ty, value, .. } => type_feature(ty).or_else(|| rhs_feature(value)),
-        Stmt::Assign { value, .. } => rhs_feature(value),
-        Stmt::Call { callee, .. } => callee_feature(callee),
-        Stmt::If {
-            then, otherwise, ..
-        } => block_feature(then).or_else(|| block_feature(otherwise)),
-        Stmt::Switch {
-            cases, otherwise, ..
-        } => cases
-            .iter()
-            .find_map(|c| block_feature(&c.body))
-            .or_else(|| otherwise.as_ref().and_then(block_feature)),
-        Stmt::Loop { body, .. } => block_feature(body),
-        _ => None,
-    })
 }

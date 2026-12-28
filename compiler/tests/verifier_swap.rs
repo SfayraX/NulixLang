@@ -18,6 +18,7 @@
 
 use nulixc::interp::{self, Limits, Stop};
 use nulixc::ir_text::parse;
+use nulixc::lower::infer_crash;
 use nulixc::verify::verify;
 
 const PRE: &str = r##"ir 1
@@ -26,7 +27,9 @@ struct Token { id: i64 }
 struct Pair { a: Token, b: Token }
 struct Wrap { p: Pair, n: i64 }
 enum E2 { A(Token), B(Token), C }
-copy enum D { L(i64), R(i64) }
+enum D { L(i64), R(i64) }
+
+impl std.Copy for D { }
 "##;
 
 struct Case {
@@ -359,13 +362,15 @@ fn swap_cases() {
     );
     for c in cases() {
         let text = format!("{}{}", PRE, c.body);
-        let m = match parse(&text) {
+        let mut m = match parse(&text) {
             Ok(m) => m,
             Err(e) => {
                 problems.push(format!("{}: не читается: {:?}", c.name, e));
                 continue;
             }
         };
+        // о требованиях эти программы не говорят: `crash` дописан, как это делает перевод
+        infer_crash(&mut m);
         let v = verify(&m);
         let invalid = match interp::run_tests(&m, Limits::default()) {
             Ok(rs) => rs

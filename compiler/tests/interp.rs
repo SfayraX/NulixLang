@@ -1124,7 +1124,7 @@ const GENERICS: &str = include_str!("ir/generics.ir");
 fn generic_programs_run() {
     let m = module(GENERICS);
     let results = interp::run_tests(&m, Limits::default()).expect("модуль исполняется");
-    assert_eq!(results.len(), 32);
+    assert_eq!(results.len(), 34);
     for r in &results {
         assert_eq!(r.stop, None, "тест «{}»", r.name);
     }
@@ -1133,44 +1133,76 @@ fn generic_programs_run() {
     // catch, чей блок кончается аварией
     assert_eq!(call(&m, "must", vec![i64v(4)]), Ok(i64v(4)));
     crash_with(call(&m, "must", vec![i64v(-1)]), "не разобрано");
+    // отмена в каждом await: значение ждёт в поле, перемещённое — в переменной, остаток записи —
+    // без забранной части, а у простого типа уничтожать нечего
+    let tok = || Value::Struct("Tok".to_string(), vec![Some(i64v(1))]);
+    let drops = [
+        &["hold: drop x"][..],
+        &["hold: drop w"],
+        &["hold: drop v"],
+        &["rest: drop u"],
+        &["rest: drop u"],
+        &["hold: drop w", "rest: drop u"],
+        &["rest: drop u"],
+    ];
+    for (k, drops) in drops.iter().enumerate() {
+        assert_eq!(
+            cancelled(&m, "rest", vec![i64v(5), tok()], k as u64 + 1),
+            Err(Stop::Cancelled(
+                drops.iter().map(|d| d.to_string()).collect()
+            )),
+            "await №{}",
+            k + 1
+        );
+    }
+    let done = cancelled(&m, "rest", vec![i64v(5), tok()], 8);
+    assert_eq!(done, Ok(i64v(5)));
 }
 
 /// Предел глубины поиска реализаций — 4096 уровней. Итог не зависит от того, что искали до
 /// этого — другой тест или другая инструкция этого же.
 #[test]
 fn impl_search_depth_does_not_depend_on_order() {
-    // простота std.Option[Sk[i64]] требует простоты Sk[i64], а та — поля S(k-1)[i64]: k + 2 уровня
-    let mut text = "ir 1\n\ncopy struct S0[T] { x: T }\n".to_string();
-    for i in 1..=4200 {
-        text += &format!("\ncopy struct S{}[T] {{ x: S{}[T] }}\n", i, i - 1);
+    // I(k) у i64 требует I(k-1), и так до I0, которому нужна встроенная простота: k + 1 уровень
+    let mut text =
+        "ir 1\n\ninterface I0 { }\n\nimpl[T: std.Copy] I0 for T { }\n\nfunc at0[T: I0]() { }\n"
+            .to_string();
+    for k in 1..=4200 {
+        text += &format!(
+            "\ninterface I{0} {{ }}\n\nimpl[T: I{1}] I{0} for T {{ }}\n\nfunc at{0}[T: I{0}]() {{ }}\n",
+            k,
+            k - 1
+        );
     }
     // вход в кортеж внутри поиска — тоже уровень
-    text += "\ncopy struct Tup[T] { x: (S4093[T], i64) }\n";
-    let tests: [&[&str]; 6] = [
-        &["S4094"],
-        &["S4095"],
-        &["S2000", "S4094"],
-        &["S2000", "S4095"],
-        &["S4094", "S4200"],
-        &["S4093", "Tup"],
+    let (one, pair) = ("i64", "(i64, i64)");
+    let tests: [(&[(usize, &str)], bool); 8] = [
+        (&[(4095, one)], false),
+        (&[(4096, one)], true),
+        (&[(2000, one), (4095, one)], false),
+        (&[(2000, one), (4096, one)], true),
+        (&[(4095, one), (4200, one)], true),
+        (&[(4094, pair)], false),
+        (&[(4095, pair)], true),
+        (&[(2000, pair), (4095, pair)], true),
     ];
-    for (i, t) in tests.iter().enumerate() {
+    for (i, (calls, _)) in tests.iter().enumerate() {
         text += &format!("\ntest \"{}\" {{\n", i);
-        for n in *t {
-            text += &format!("  x{n}: std.Option[{n}[i64]] = make std.Option[{n}[i64]].None\n  y{n}: std.Option[{n}[i64]] = copy x{n}\n");
+        for (k, ty) in *calls {
+            text += &format!("  call at{}[{}]()\n", k, ty);
         }
         text += "}\n";
     }
     let r = interp::run_tests(&module(&text), Limits::default()).expect("модуль исполняется");
-    let deep: Vec<bool> = r
-        .iter()
-        .map(|r| match &r.stop {
-            None => false,
-            Some(Stop::InvalidIr(m)) if m.contains("глубже 4096 уровней") => true,
-            r => panic!("{:?}", r),
-        })
-        .collect();
-    assert_eq!(deep, [false, true, false, true, true, true]);
+    for (r, (calls, deep)) in r.iter().zip(tests) {
+        match &r.stop {
+            None => assert!(!deep, "{:?}", calls),
+            Some(Stop::Limit(m)) if m.contains("глубже 4096 уровней") => {
+                assert!(deep, "{:?}", calls)
+            }
+            r => panic!("{:?}: {:?}", calls, r),
+        }
+    }
 }
 
 /// Поиск, который растёт без конца, исчерпывает бюджет.
@@ -1303,6 +1335,38 @@ func entry(which: i64) -> i64 uses (crash, suspend) {
     }
 }
 
+/// Узлы проверенного типа, у параметров которого есть ограничения, — тоже шаги.
+#[test]
+fn checked_types_cost_steps() {
+    const WIDTH: u64 = 5000;
+    let m = module(&format!(
+        "ir 1\n\nstruct B[T: std.Copy] {{ x: T }}\n\ntest \"t\" {{\n  local x: B[({})]\n}}\n",
+        vec!["u8"; WIDTH as usize].join(", ")
+    ));
+    let stop = |steps| {
+        let limits = Limits { steps, depth: 10 };
+        interp::run_tests(&m, limits).unwrap()[0].stop.clone()
+    };
+    assert_eq!(stop(WIDTH), Some(Stop::OutOfSteps));
+    assert_eq!(stop(WIDTH + 100), None);
+}
+
+/// Поиск реализаций идёт поверх кадров вызовов, и стек на него — сверх обычного.
+#[test]
+fn generic_programs_get_stack_for_the_search() {
+    let stack = |text: &str| {
+        let limits = Limits {
+            steps: 0,
+            depth: 5000,
+        };
+        interp::stack_for(&module(text), &limits)
+    };
+    let extra = stack("ir 1\n\nfunc f[T]() {\n}\n") - stack("ir 1\n\nfunc f() {\n}\n");
+    // 4096 уровней; уровень стоит около 6 КБ в выпускной сборке и 17 КБ в отладочной
+    let level = if cfg!(debug_assertions) { 17 } else { 6 };
+    assert!(extra >= 4096 * level * 1024, "{}", extra);
+}
+
 /// Искомое поиска хранится, и его узлы — шаги: много поисков с большим типом исчерпывают бюджет.
 #[test]
 fn searched_types_cost_steps() {
@@ -1335,8 +1399,9 @@ test \"t\" {{
             .stop
             .clone()
     };
-    assert_eq!(run(10_000), Some(Stop::OutOfSteps));
-    assert_eq!(run(50_000), None);
+    // каждое искомое — трижды: столько его копий живёт, пока итог запомнен
+    assert_eq!(run(35_000), Some(Stop::OutOfSteps));
+    assert_eq!(run(45_000), None);
 }
 
 /// Типы полей, которые `make` и путь строят подстановкой, — тоже шаги.
@@ -1366,6 +1431,51 @@ test \"t\" {{
     };
     assert_eq!(run(30_000), Some(Stop::OutOfSteps));
     assert_eq!(run(100_000), None);
+}
+
+/// Полиморфная рекурсия растит тип с каждым вызовом, а обход типа рекурсивный: на 4097-м уровне
+/// вложенности — предел интерпретатора, а не переполнение его стека.
+#[test]
+fn types_built_at_run_time_are_at_most_4096_levels_deep() {
+    let nest = |k: usize, t: &str| format!("{}{}{}", "W[".repeat(k), t, "]".repeat(k));
+    let run = |by: usize, from: usize, calls: usize| {
+        let m = module(&format!(
+            "ir 1
+
+struct W[T] {{ x: T }}
+
+func f[T](n: i64) uses (crash) {{
+  c: bool = le.i64(copy n, const 0)
+  if c {{
+    a: std.Option[T] = make std.Option[T].None
+    drop a
+    return
+  }} else {{ }} [held:]
+  m: i64 = sub.i64(copy n, const 1)
+  call f[{}](copy m)
+}}
+
+func go() uses (crash) {{
+  call f[{}](const {})
+}}
+",
+            nest(by, "T"),
+            nest(from, "i64"),
+            calls
+        ));
+        nulixc::verify::verify(&m).expect("проверщик принимает");
+        call(&m, "go", vec![])
+    };
+    // `Option` — тоже уровень: 8 * 511 + 6 + 2
+    assert_eq!(run(8, 6, 511), Ok(Value::Unit));
+    for (by, from, calls) in [(8, 7, 511), (100, 0, 900)] {
+        match run(by, from, calls) {
+            Err(Stop::Limit(m)) => {
+                assert_eq!(m, "подстановка строит тип глубже 4096 уровней")
+            }
+            r => panic!("{} {} {}: {:?}", by, from, calls, r),
+        }
+    }
 }
 
 /// Типы, которые строит поиск реализаций, — тоже шаги, а их размер ограничен и без бюджета.
@@ -1403,7 +1513,7 @@ fn types_built_by_impl_search_are_bounded() {
     assert_eq!(run(8, 10_000), None);
     assert_eq!(run(20, 10_000), Some(Stop::OutOfSteps));
     match run(30, u64::MAX) {
-        Some(Stop::InvalidIr(m)) => assert!(m.contains("больше 1048576 узлов"), "{}", m),
+        Some(Stop::Limit(m)) => assert!(m.contains("больше 1048576 узлов"), "{}", m),
         r => panic!("{:?}", r),
     }
 }
@@ -1546,6 +1656,397 @@ func entry3() uses (suspend) {
     assert_eq!(call(&m, "entry3", vec![]), Ok(Value::Unit));
 }
 
+/// Проверщик судит о `W[T]` при неизвестном `T`: он не простой. Отмена впервые спрашивает о
+/// `W[A]`, и ответа нет — поиск требует сам себя. Значение уничтожается, а принятая программа не
+/// оказывается неверной.
+#[test]
+fn cancellation_destroys_a_value_whose_simplicity_has_no_answer() {
+    let m = module(
+        "ir 1
+
+struct W[T] { x: T }
+
+struct A { x: i64 }
+
+impl std.Copy for A { }
+
+interface Rel[U]: std.Copy { }
+
+impl[T: Rel[W[T]]] std.Copy for W[T] { }
+
+impl[U: std.Copy] Rel[U] for A { }
+
+func tick() uses (suspend) { }
+
+func hold[T](a: T take) uses (suspend) {
+  w: W[T] = make W[T](x: move a)
+  await call tick()
+  drop w
+}
+
+func entry() uses (suspend) {
+  a: A = make A(x: const 1)
+  await call hold[A](copy a)
+}
+",
+    );
+    nulixc::verify::verify(&m).expect("проверщик принимает");
+    assert_eq!(call(&m, "entry", vec![]), Ok(Value::Unit));
+    assert_eq!(
+        cancelled(&m, "entry", vec![], 2),
+        Err(Stop::Cancelled(vec!["hold: drop w".to_string()]))
+    );
+}
+
+/// Встроенные `eq` и `cmp` кортежей и массивов — по элементам, до первого различия: итог тот же,
+/// что у таких же значений в Rust.
+#[test]
+fn tuples_and_arrays_compare_by_elements() {
+    let m = module(
+        "ir 1
+
+func order(a: (u8, Array[(i64, char), 2]), b: (u8, Array[(i64, char), 2])) -> i64 {
+  o: std.Order = call ((u8, Array[(i64, char), 2]) as std.Ord).cmp(copy a, copy b)
+  switch o {
+    case Less {
+      return const -1
+    }
+    case Equal {
+      return const 0
+    }
+    case Greater {
+      return const 1
+    }
+  }
+}
+
+func same(a: (u8, Array[(i64, char), 2]), b: (u8, Array[(i64, char), 2])) -> bool {
+  t: bool = call ((u8, Array[(i64, char), 2]) as std.Eq).eq(copy a, copy b)
+  return copy t
+}
+
+func empty() -> bool {
+  a: Array[(i64, i64), 0] = array()
+  t: bool = call (Array[(i64, i64), 0] as std.Eq).eq(copy a, copy a)
+  return copy t
+}
+",
+    );
+    nulixc::verify::verify(&m).expect("проверщик принимает");
+    type T = (u8, [(i64, char); 2]);
+    let value = |x: &T| {
+        let cell = |c: &(i64, char)| Value::Tuple(vec![Some(i64v(c.0)), Some(Value::Char(c.1))]);
+        let array = Value::Array(x.1.iter().map(|c| Some(cell(c))).collect());
+        Value::Tuple(vec![Some(Value::Int(Scalar::U8, x.0 as i128)), Some(array)])
+    };
+    let mut all: Vec<T> = Vec::new();
+    for k in 0..64 {
+        let bit = |n: u32| k >> n & 1;
+        let ch = |n: u32| if bit(n) == 0 { 'a' } else { 'я' };
+        let cells = [(bit(1) as i64 - 1, ch(2)), (bit(3) as i64, ch(4))];
+        all.push((bit(0) as u8 + 100 * bit(5) as u8, cells));
+    }
+    for a in &all {
+        for b in &all {
+            let args = || vec![value(a), value(b)];
+            let order = a.cmp(b) as i64;
+            assert_eq!(call(&m, "order", args()), Ok(i64v(order)), "{a:?} и {b:?}");
+            let same = Ok(Value::Bool(a == b));
+            assert_eq!(call(&m, "same", args()), same, "{a:?} и {b:?}");
+        }
+    }
+    assert_eq!(call(&m, "empty", vec![]), Ok(Value::Bool(true)));
+}
+
+/// Элементы сравнивает их реализация: после первого различия она не вызывается, а её авария и
+/// отмена — как у обычного вызова. Каждый элемент — шаг бюджета.
+#[test]
+fn comparison_calls_the_elements_implementation() {
+    let m = module(
+        "ir 1
+
+struct P { x: i64 }
+
+impl std.Eq for P {
+  func eq(self: P, other: P) -> bool uses (crash) {
+    t0: bool = eq.i64(copy self.x, const 13)
+    if t0 {
+      crash \"тринадцать\"
+    } else { } [held:]
+    t1: bool = eq.i64(copy self.x, copy other.x)
+    return copy t1
+  }
+}
+
+func pairs(a: i64, x: i64, b: i64, y: i64) -> bool uses (crash) {
+  p: P = make P(x: copy x)
+  l: (i64, P) = tuple(copy a, move p)
+  q: P = make P(x: copy y)
+  r: (i64, P) = tuple(copy b, move q)
+  t: bool = call ((i64, P) as std.Eq).eq(borrow l, borrow r)
+  drop r
+  drop l
+  return copy t
+}
+
+func waits() -> bool uses (crash) {
+  p: P = make P(x: const 1)
+  l: (i64, P) = tuple(const 1, move p)
+  t: bool = await call ((i64, P) as std.Eq).eq(borrow l, borrow l)
+  drop l
+  return copy t
+}
+
+func long(a: Array[u8, 1000]) -> bool {
+  t: bool = call (Array[u8, 1000] as std.Eq).eq(copy a, copy a)
+  return copy t
+}
+",
+    );
+    nulixc::verify::verify(&m).expect("проверщик принимает");
+    let pairs = |a, x, b, y| call(&m, "pairs", vec![i64v(a), i64v(x), i64v(b), i64v(y)]);
+    assert_eq!(pairs(1, 2, 1, 2), Ok(Value::Bool(true)));
+    assert_eq!(pairs(1, 2, 1, 3), Ok(Value::Bool(false)));
+    assert_eq!(pairs(1, 13, 2, 13), Ok(Value::Bool(false)));
+    crash_with(pairs(1, 13, 1, 2), "тринадцать");
+    assert_eq!(call(&m, "waits", vec![]), Ok(Value::Bool(true)));
+    assert_eq!(
+        cancelled(&m, "waits", vec![], 1),
+        Err(Stop::Cancelled(vec!["waits: drop l".to_string()]))
+    );
+    let row = Value::Array(vec![Some(Value::Int(Scalar::U8, 7)); 1000]);
+    let long = |steps| {
+        let limits = Limits { steps, depth: 1000 };
+        interp::call(&m, "long", vec![row.clone()], limits)
+    };
+    assert_eq!(long(1000), Err(Stop::OutOfSteps));
+    assert_eq!(long(10_000), Ok(Value::Bool(true)));
+}
+
+/// Поиск, в котором тип удваивается с каждым уровнем, кончается пределом размера, а не памятью:
+/// ни бюджета шагов, ни проверщика, который такой модуль отвергает, здесь нет.
+#[test]
+fn doubling_types_reach_the_size_limit() {
+    let cases = [
+        "interface I[X] { }\n\nimpl[X, T: I[(X, X)]] I[X] for T { }\n\nfunc f[T: I[i64]]() { }\n\nfunc go() {\n  call f[i64]()\n}\n",
+        "struct L[T] { n: std.Option[L[(T, T)]] }\n\nimpl[T: std.Copy] std.Copy for L[T] { }\n\nfunc go() {\n  a: std.Option[L[i64]] = make std.Option[L[i64]].None\n  b: std.Option[L[i64]] = copy a\n}\n",
+    ];
+    for text in cases {
+        let m = module(&format!("ir 1\n\n{}", text));
+        let limits = Limits {
+            steps: u64::MAX,
+            depth: 1000,
+        };
+        match interp::call(&m, "go", vec![], limits) {
+            Err(Stop::Limit(e)) => assert!(e.contains("больше 1048576 узлов"), "{}", e),
+            r => panic!("{:?}\n{}", r, text),
+        }
+        let e = nulixc::verify::verify(&m).expect_err("проверщик отвергает");
+        let known = ["(E0275)", "содержит сам себя без косвенности"];
+        assert!(known.iter().any(|k| e.message.contains(k)), "{}", e.message);
+    }
+}
+
+/// Требуемый интерфейс бывает реализован через тот, что его требует: поиск этим не зацикливается,
+/// а чего у типа нет — находится.
+#[test]
+fn required_interfaces_may_be_proved_by_the_one_that_requires_them() {
+    let text = |copy: &str| {
+        format!(
+            "ir 1
+
+struct P {{ x: i64 }}
+{copy}
+interface Partial: std.Copy {{
+  func part(self: Self) -> i64 without (crash)
+}}
+
+interface Complete: Partial {{
+  func whole(self: Self) -> i64 without (crash)
+}}
+
+impl[T: Complete] Partial for T {{
+  func part(self: T) -> i64 {{
+    t: i64 = call (T as Complete).whole(copy self)
+    return copy t
+  }}
+}}
+
+impl Complete for P {{
+  func whole(self: P) -> i64 {{
+    return copy self.x
+  }}
+}}
+
+func twice[T: Complete](x: T) -> (i64, i64) {{
+  a: T = copy x
+  b: i64 = call (T as Partial).part(copy a)
+  c: i64 = call (T as Complete).whole(copy a)
+  t: (i64, i64) = tuple(copy b, copy c)
+  return copy t
+}}
+
+func go() -> (i64, i64) {{
+  p: P = make P(x: const 7)
+  t: (i64, i64) = call twice[P](borrow p)
+  drop p
+  return copy t
+}}
+"
+        )
+    };
+    let m = module(&text("\nimpl std.Copy for P { }\n"));
+    nulixc::verify::verify(&m).expect("проверщик принимает");
+    let both = Value::Tuple(vec![Some(i64v(7)), Some(i64v(7))]);
+    assert_eq!(call(&m, "go", vec![]), Ok(both));
+    let m = module(&text(""));
+    invalid_with(
+        call(&m, "go", vec![]),
+        "P не реализует std.Copy, а его требует Partial (E0277)",
+    );
+    let e = nulixc::verify::verify(&m).expect_err("проверщик отвергает");
+    assert_eq!(e.at, "реализация Complete для P");
+    assert!(
+        e.message
+            .contains("P не реализует std.Copy, а его требует Complete (E0277)"),
+        "{}",
+        e.message
+    );
+}
+
+/// Проверяется то, о чём спросила сама программа, а не всё, что поиск нашёл по дороге: у верной
+/// программы такая цепочка бывает без конца. И неважно, что нашлось раньше.
+#[test]
+fn only_what_the_program_asks_about_is_checked() {
+    // `u8: P[i64]` требует `Q[W[i64]]`, он — `P[W[i64]]`, а тот потребовал бы `Q[W[W[i64]]]` …
+    let m = module(
+        "ir 1
+
+struct W[T] { x: T }
+
+interface Q[X] {
+  func q(self: Self) -> i64 without (crash)
+}
+
+interface P[X]: Q[W[X]] {
+  func p(self: Self) -> i64 without (crash)
+}
+
+impl[X, T] P[X] for T {
+  func p(self: T) -> i64 {
+    return const 1
+  }
+}
+
+impl[X, T: P[X]] Q[X] for T {
+  func q(self: T) -> i64 {
+    a: i64 = call (T as P[X]).p(borrow self)
+    return copy a
+  }
+}
+
+func both[X, T: P[X]](x: T) -> i64 uses (crash) {
+  a: i64 = call (T as P[X]).p(borrow x)
+  b: i64 = call (T as Q[W[X]]).q(borrow x)
+  c: i64 = add.i64(copy a, copy b)
+  return copy c
+}
+
+func go() -> i64 uses (crash) {
+  x: u8 = const 0
+  a: i64 = call both[i64, u8](borrow x)
+  return copy a
+}
+",
+    );
+    nulixc::verify::verify(&m).expect("проверщик принимает");
+    let limits = Limits {
+        steps: 200,
+        depth: 1000,
+    };
+    assert_eq!(interp::call(&m, "go", vec![], limits), Ok(i64v(2)));
+
+    // реализации Low для P и простоты B[…] неверны, но первая найдена по дороге
+    let m = module(
+        "ir 1
+
+struct P { x: i64 }
+
+struct W[T] { x: T }
+
+struct B[T] { x: T, p: P }
+
+interface Low: std.Copy { }
+
+interface J { }
+
+impl Low for P { }
+
+impl[T: Low] J for W[T] { }
+
+impl[T: std.Copy] std.Copy for W[T] { }
+
+impl[T: std.Copy] std.Copy for B[T] { }
+
+func low[T: Low]() { }
+
+func j[T: J]() { }
+
+func simple[T: std.Copy]() { }
+
+test \"по дороге\" {
+  call j[W[P]]()
+}
+
+test \"спрошено\" {
+  call low[P]()
+}
+
+test \"спрошено после\" {
+  call j[W[P]]()
+  call low[P]()
+}
+
+test \"поле поля\" {
+  call simple[W[B[i64]]]()
+}
+",
+    );
+    let stops = interp::run_tests(&m, Limits::default()).expect("исполняется");
+    let stop = |k: usize| format!("{:?}", stops[k].stop);
+    assert_eq!(stop(0), "None");
+    for k in [1, 2] {
+        let why = "P не реализует std.Copy, а его требует Low (E0277)";
+        assert!(stop(k).contains(why), "{}", stop(k));
+    }
+    let why = "поле p типа P не простое (E0204)";
+    assert!(stop(3).contains(why), "{}", stop(3));
+}
+
+/// Требуемые интерфейсы проверяются по одному, а не вглубь: цепочка из них не занимает стек.
+#[test]
+fn a_long_chain_of_required_interfaces_takes_no_stack() {
+    const LONG: usize = 20_000;
+    let mut text = "ir 1\n\ninterface C0 { }\n\nimpl[T] C0 for T { }\n".to_string();
+    for k in 1..LONG {
+        text += &format!(
+            "\ninterface C{0}: C{1} {{ }}\n\nimpl[T] C{0} for T {{ }}\n",
+            k,
+            k - 1
+        );
+    }
+    text += &format!(
+        "\nfunc f[T: C{}]() {{ }}\n\nfunc go() {{\n  call f[i64]()\n}}\n",
+        LONG - 1
+    );
+    let limits = Limits {
+        steps: 1_000_000,
+        depth: 2,
+    };
+    let done = interp::call(&module(&text), "go", vec![], limits);
+    assert_eq!(done, Ok(Value::Unit));
+}
+
 /// Неверный IR шага 4: интерпретатор останавливается с понятным сообщением, а не гадает.
 #[test]
 fn generic_errors_are_invalid_ir() {
@@ -1557,6 +2058,46 @@ fn generic_errors_are_invalid_ir() {
         (
             "test \"t\" {\n  t0: std.Order = call (bool as std.Ord).cmp(const true, const false)\n}",
             "нет реализации std.Ord для bool",
+        ),
+        (
+            "func f[uses E without (suspend)]() { }\n\ntest \"t\" {\n  call f[uses (fs)]()\n  call f[uses (fs, suspend)]()\n}",
+            "функция f[uses (fs, suspend)]: запрет E without (suspend) нарушен",
+        ),
+        (
+            "struct R[uses E without (crash)] { x: i64 }\n\nfunc f[T]() { }\n\ntest \"t\" {\n  call f[R[uses (crash)]]()\n}",
+            "запрет E without (crash) нарушен",
+        ),
+        (
+            "struct R[uses E, uses F] { x: i64 }\n\nimpl[uses E, uses F without (E)] std.Copy for R[uses (E), uses (F)] { }\n\ntest \"t\" {\n  a: R[uses (fs), uses ()] = make R[uses (fs), uses ()](x: const 1)\n  b: R[uses (fs), uses ()] = copy a\n  c: R[uses (fs), uses (fs)] = make R[uses (fs), uses (fs)](x: const 1)\n  d: R[uses (fs), uses (fs)] = copy c\n}",
+            "copy c: тип R[uses (fs), uses (fs)] не простой",
+        ),
+        (
+            "test \"t\" {\n  a: (i64, f64) = tuple(const 1, const 1.0)\n  t0: bool = call ((i64, f64) as std.Eq).eq(copy a, copy a)\n}",
+            "метод ((i64, f64) as std.Eq).eq: нет реализации std.Eq для (i64, f64)",
+        ),
+        (
+            "test \"t\" {\n  a: (i64, bool) = tuple(const 1, const true)\n  t0: std.Order = call ((i64, bool) as std.Ord).cmp(copy a, copy a)\n}",
+            "нет реализации std.Ord для (i64, bool)",
+        ),
+        (
+            "test \"t\" {\n  a: (i64, i64) = tuple(const 1, const 1)\n  t0: bool = call ((i64, i64) as std.Eq).ne(copy a, copy a)\n}",
+            "у интерфейса std.Eq нет такого метода",
+        ),
+        (
+            "test \"t\" {\n  a: (i64, i64) = tuple(const 1, const 1)\n  t0: bool = call ((i64, i64) as std.Eq).eq[i64](copy a, copy a)\n}",
+            "у интерфейса std.Eq нет такого метода",
+        ),
+        (
+            "test \"t\" {\n  a: (i64, i64) = tuple(const 1, const 1)\n  t0: bool = call ((i64, i64) as std.Eq).eq(copy a)\n}",
+            "метод ((i64, i64) as std.Eq).eq берёт аргументов: 2; дано: 1",
+        ),
+        (
+            "test \"t\" {\n  a: (i64, i64) = tuple(const 1, const 1)\n  t0: bool = call ((i64, i64) as std.Eq).eq(copy a, borrow mut a)\n}",
+            "аргумент не подходит к режиму параметра",
+        ),
+        (
+            "test \"t\" {\n  a: (i64, u8) = tuple(const 1, const 1)\n  t0: bool = call ((i64, i64) as std.Eq).eq(borrow a, borrow a)\n}",
+            "не подходит к типу",
         ),
         (
             "struct Pair[T] { a: T, b: T }\n\nimpl[T: std.Eq] std.Eq for Pair[T] {\n  func eq(self: Pair[T], other: Pair[T]) -> bool {\n    return const true\n  }\n}\n\ntest \"t\" {\n  p: Pair[f64] = make Pair[f64](a: const 1.0, b: const 2.0)\n  t0: bool = call (Pair[f64] as std.Eq).eq(borrow p, borrow p)\n  drop p\n}",
@@ -1636,8 +2177,6 @@ fn generic_errors_are_invalid_ir() {
         ),
         ("struct std.X { }", "std.X: имя прелюдии объявляет только прелюдия"),
         ("enum std.Order { Less }", "std.Order: имя прелюдии объявляет только прелюдия"),
-        ("interface I[X] { }\n\nimpl[X, T: I[(X, X)]] I[X] for T { }\n\nfunc f[T: I[i64]]() { }\n\ntest \"t\" {\n  call f[i64]()\n}", "поиск реализации I[i64] для i64 строит тип больше 1048576 узлов"),
-        ("copy struct L[T] { n: std.Option[L[(T, T)]] }\n\ntest \"t\" {\n  a: std.Option[L[i64]] = make std.Option[L[i64]].None\n  b: std.Option[L[i64]] = copy a\n}", "поиск реализации std.Copy для std.Option[L[i64]] строит тип больше 1048576 узлов"),
         ("struct P[T: std.Eq] { a: T }\n\ntest \"t\" {\n  x: std.Option[P[f64]] = make std.Option[P[f64]].None\n}", "тип P[f64]: ограничение T: std.Eq не выполнено для f64"),
         ("struct P[T: std.Eq] { a: T }\n\nfunc g[T]() { }\n\ntest \"t\" {\n  call g[P[f64]]()\n}", "тип P[f64]: ограничение T: std.Eq не выполнено для f64"),
         ("struct P[T: std.Eq] { a: T }\n\ntest \"t\" {\n  local x: P[f64]\n}", "тип P[f64]: ограничение T: std.Eq не выполнено для f64"),
@@ -1668,16 +2207,16 @@ fn generic_errors_are_invalid_ir() {
             "реализация std.Copy для Pair[Tok]: поле a типа Tok не простое (E0204)",
         ),
         (
-            "struct Tok { id: i64 }\n\ncopy struct W[T] { inner: T }\n\ntest \"t\" {\n  t: Tok = make Tok(id: const 1)\n  w: W[Tok] = make W[Tok](inner: move t)\n  v: W[Tok] = copy w\n}",
-            "W[Tok] со словом copy: поле inner типа Tok не простое",
+            "struct Tok { id: i64 }\n\nstruct C { s: Tok }\n\nimpl std.Copy for C { }",
+            "реализация std.Copy для C: поле s типа Tok не простое (E0204)",
         ),
         (
-            "struct Tok { id: i64 }\n\ncopy struct C { s: Tok }",
-            "запись C со словом copy: поле s типа Tok не простое",
+            "struct Tok { id: i64 }\n\nenum E { A(Tok), B }\n\nimpl std.Copy for E { }",
+            "реализация std.Copy для E: значение варианта A типа Tok не простое (E0204)",
         ),
         (
-            "struct Tok { id: i64 }\n\ncopy enum E { A(Tok), B }",
-            "перечисление E со словом copy: значение варианта A типа Tok не простое",
+            "struct C { x: i64 }\n\nimpl std.Copy for C { }\n\nimpl std.Copy for C { }",
+            "к C подходят две реализации std.Copy",
         ),
         (
             "func f[T, T]() { }",

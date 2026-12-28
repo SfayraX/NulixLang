@@ -25,17 +25,17 @@ const ALL_CONSTRUCTS: &str = r##"ir 1
 
 struct Point { x: f64, y: f64 }
 
-copy struct Pair { a: i64, b: i64 }
+struct Pair { a: i64, b: i64 }
 
 struct Empty { }
 
 enum Shape { Circle(f64), Rect(w: f64, h: f64), Dot }
 
-copy enum Dir { North, South }
+enum Dir { North, South }
 
 enum Never { }
 
-func gcd(a: u64, b: u64) -> u64 {
+func gcd(a: u64, b: u64) -> u64 uses (crash) {
   x: u64 = copy a
   y: u64 = copy b
   loop L0 [held: x, y] {
@@ -547,7 +547,8 @@ fn errors_name_the_line() {
         ("", 1, "ожидалось: «ir»; стоит конец текста"),
         ("ir 2\n", 1, "версия IR 2 не поддерживается"),
         ("ir 1\n\nstruct copy { }\n", 3, "«copy» — слово текстовой формы"),
-        ("ir 1\n\ncopy func f() { }\n", 3, "«struct» или «enum» после «copy»"),
+        // простота — реализация std.Copy, а не слово перед типом
+        ("ir 1\n\ncopy struct P { }\n", 3, "ожидалось: объявление"),
         (
             "ir 1\n\nfunc f() {\n  x: (u8) = const 1\n}\n",
             4,
@@ -640,7 +641,6 @@ fn errors_name_the_line() {
         ("ir 1\n\nimpl P {\n  func m()\n}\n", 5, "ожидалось: «{»"),
         ("ir 1\n\nimpl P {\n  func a.b() { }\n}\n", 4, "ожидалось: «(»"),
         ("ir 1\n\ninterface I {\n  x\n}\n", 4, "ожидалось: «}»"),
-        ("ir 1\n\ncopy interface I { }\n", 3, "«struct» или «enum» после «copy»"),
         ("ir 1\n\nstruct std { }\n", 3, "ожидалось: «.»"),
         ("ir 1\n\nfunc f[Self]() { }\n", 3, "«Self» — слово текстовой формы"),
         ("ir 1\n\nfunc f(r: R[uses fs]) { }\n", 3, "ожидалось: «(»"),
@@ -1402,18 +1402,15 @@ fn decl(r: &mut Rng) -> Decl {
         0 => {
             let name = type_ident(r, &sc);
             let generics = generics(r, &mut sc);
-            let copy = r.one_in(2);
             Decl::Struct(StructDecl {
                 name,
                 generics,
-                copy,
                 fields: fields(r, &sc, 0),
             })
         }
         1 => {
             let name = type_ident(r, &sc);
             let generics = generics(r, &mut sc);
-            let copy = r.one_in(2);
             let n = r.below(4);
             let variants = (0..n)
                 .map(|_| {
@@ -1429,7 +1426,6 @@ fn decl(r: &mut Rng) -> Decl {
             Decl::Enum(EnumDecl {
                 name,
                 generics,
-                copy,
                 variants,
             })
         }

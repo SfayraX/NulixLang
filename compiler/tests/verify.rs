@@ -10,6 +10,7 @@
 use nulixc::interp::{self, Limits, Stop, Value};
 use nulixc::ir::*;
 use nulixc::ir_text::{self, parse};
+use nulixc::lower::infer_crash;
 use nulixc::verify::verify;
 use std::collections::HashMap;
 
@@ -24,11 +25,19 @@ const REJECTED: &str = include_str!("ir/rejected.ir");
 
 // ───────── помощники ─────────
 
-fn module(text: &str) -> Module {
+fn written(text: &str) -> Module {
     match parse(text) {
         Ok(m) => m,
         Err(e) => panic!("строка {}: {}\n{}", e.line, e.message, text),
     }
+}
+
+/// Модуль, где `crash` в требования функций дописан, как это делает перевод: правила владения о
+/// требованиях не говорят. Сами требования проверяет `verify_generics.rs`.
+fn module(text: &str) -> Module {
+    let mut m = written(text);
+    infer_crash(&mut m);
+    m
 }
 
 /// Первый пример IR из `spec/ir-core.md` — функция gcd.
@@ -37,18 +46,18 @@ fn gcd_example() -> Module {
     let doc = std::fs::read_to_string(&path).expect("не найден spec/ir-core.md");
     let start = doc.find("```ir\n").expect("в документе нет примера IR") + "```ir\n".len();
     let end = start + doc[start..].find("```").expect("пример не закрыт");
-    module(&doc[start..end])
+    written(&doc[start..end])
 }
 
 /// Правильный IR.
 fn corpus() -> Vec<(&'static str, Module)> {
     vec![
-        ("flow.ir", module(FLOW)),
-        ("data.ir", module(DATA)),
-        ("order.ir", module(ORDER)),
-        ("runner.ir", module(RUNNER)),
-        ("refs.ir", module(REFS)),
-        ("borrows.ir", module(BORROWS)),
+        ("flow.ir", written(FLOW)),
+        ("data.ir", written(DATA)),
+        ("order.ir", written(ORDER)),
+        ("runner.ir", written(RUNNER)),
+        ("refs.ir", written(REFS)),
+        ("borrows.ir", written(BORROWS)),
         ("gcd из spec/ir-core.md", gcd_example()),
     ]
 }
@@ -541,12 +550,12 @@ fn declarations_are_checked() {
         ("struct G { cells: Array[G, 2] }", "тип G содержит сам себя"),
         ("struct P { q: (i64, P) }", "тип P содержит сам себя"),
         (
-            "struct T { id: i64 }\n\ncopy struct C { t: T }",
-            "простая запись с непростым полем t",
+            "struct T { id: i64 }\n\nstruct C { t: T }\n\nimpl std.Copy for C { }",
+            "поле t типа T не простое (E0204)",
         ),
         (
-            "struct T { id: i64 }\n\ncopy enum E { A(T) }",
-            "простое перечисление с непростым значением в варианте A",
+            "struct T { id: i64 }\n\nenum E { A(T) }\n\nimpl std.Copy for E { }",
+            "значение варианта A типа T не простое (E0204)",
         ),
         ("struct P { x: i64, x: i64 }", "поле x повторено"),
         ("enum E { A, A }", "вариант A повторён"),
@@ -558,10 +567,6 @@ fn declarations_are_checked() {
         (
             "func f() -> Q {\n  crash \"нет\"\n}",
             "результат: нет типа Q",
-        ),
-        (
-            "func f() uses (fs) { }",
-            "функция f: служба fs в требованиях — шаг 4 (spec/core-interfaces.md)",
         ),
         ("struct A { }\n\nenum A { }", "тип A объявлен дважды"),
         // повтор имени записи; найдено внешней оценкой проверщика 20 ноября 2026
@@ -753,145 +758,6 @@ fn names_must_have_a_text_form() {
     assert_eq!(parse(&ir_text::print(&m)), Ok(m));
 }
 
-// ───────── шаг 4 ─────────
-
-/// Шаг 4 (`spec/core-interfaces.md`): пока проверки записей шага нет, проверщик отвергает модуль
-/// с любой из них — понятным сообщением, а не молча и не ошибкой о чём-то другом. Проверка
-/// придёт в части 3 шага; исполняет их интерпретатор с части 2 (`tests/interp.rs`).
-#[test]
-fn step4_records_are_rejected_until_the_checks_exist() {
-    let cases: &[(&str, &str)] = &[
-        ("interface I { }", "интерфейс I"),
-        (
-            "enum std.Order { Less }",
-            "перечисление std.Order: имя прелюдии",
-        ),
-        ("struct std.P[T] { a: T }", "запись std.P: имя прелюдии"),
-        (
-            "struct P { o: std.Order }",
-            "запись P: тип прелюдии std.Order",
-        ),
-        (
-            "test \"t\" {\n  local w: std.Order\n}",
-            "тест «t»: тип прелюдии std.Order",
-        ),
-        (
-            "func f() {\n  local w: i64\n  w = make std.Order.Less\n}",
-            "функция f: make типа прелюдии std.Order",
-        ),
-        ("struct P { }\n\nimpl P { }", "реализация impl"),
-        ("struct P[T] { a: T }", "запись P: параметры обобщения"),
-        ("enum E[T] { A(T) }", "перечисление E: параметры обобщения"),
-        (
-            "struct Q { a: P[i64] }",
-            "запись Q: аргументы обобщения у типа",
-        ),
-        ("enum E { A(Self) }", "перечисление E: Self"),
-        ("func f[T](a: T) { }", "функция f: параметры обобщения"),
-        ("func f() without (fs) { }", "функция f: запреты without"),
-        (
-            "func f() uses (crash) { }",
-            "функция f: crash в требованиях",
-        ),
-        (
-            "func f() uses (suspend, fs) { }",
-            "функция f: служба fs в требованиях",
-        ),
-        (
-            "func f() uses ((i64 as std.Eq).eq) { }",
-            "функция f: требования метода интерфейса",
-        ),
-        ("func f(a: Self) { }", "функция f: Self"),
-        (
-            "struct P { }\n\nfunc f() -> P[i64] {\n  crash \"нет\"\n}",
-            "функция f: аргументы обобщения у типа",
-        ),
-        (
-            "struct P { }\n\nfunc f() {\n  local x: P[i64]\n}",
-            "функция f: аргументы обобщения у типа",
-        ),
-        (
-            "func g() { }\n\nfunc f() {\n  call g[i64]()\n}",
-            "функция f: аргументы обобщения у вызова",
-        ),
-        (
-            "func g() -> i64 {\n  return const 1\n}\n\nfunc f() {\n  x: i64 = call g[i64]()\n}",
-            "функция f: аргументы обобщения у вызова",
-        ),
-        (
-            "func f() {\n  call (i64).m()\n}",
-            "функция f: вызов собственного метода",
-        ),
-        (
-            "func f() {\n  x: bool = call (i64 as std.Eq).eq(const 1, const 2)\n}",
-            "функция f: вызов метода интерфейса",
-        ),
-        (
-            "struct P { }\n\nfunc f() {\n  x: P = make P[i64]()\n  drop x\n}",
-            "функция f: аргументы обобщения у make",
-        ),
-        (
-            "func f(c: bool) {\n  if c {\n    local x: Self\n  } else { } [held:]\n}",
-            "функция f: Self",
-        ),
-        ("test \"t\" {\n  local x: Self\n}", "тест «t»: Self"),
-    ];
-    let mut modules: Vec<(String, Module)> = cases
-        .iter()
-        .map(|(text, what)| (what.to_string(), module(&format!("ir 1\n\n{}\n", text))))
-        .collect();
-    // переменная требований и параметр типа без параметров обобщения в тексте не читаются —
-    // только в построенном модуле
-    let mut f = Func {
-        name: "f".to_string(),
-        generics: Vec::new(),
-        params: Vec::new(),
-        result: Type::Unit,
-        uses: vec![Req::Var("E".to_string())],
-        without: Vec::new(),
-        body: Block::default(),
-    };
-    modules.push((
-        "функция f: переменная требований".to_string(),
-        Module {
-            version: VERSION,
-            decls: vec![Decl::Func(f.clone())],
-        },
-    ));
-    f.uses.clear();
-    f.result = Type::Param("T".to_string());
-    modules.push((
-        "функция f: параметр типа".to_string(),
-        Module {
-            version: VERSION,
-            decls: vec![Decl::Func(f)],
-        },
-    ));
-    modules.push(("интерфейс std.Copy".to_string(), module(PRELUDE)));
-    // `std.x` у функции — составное имя шага 2 (метод `x` типа `std`), а не имя прелюдии
-    let step2 = module(
-        "ir 1\n\nstruct `std` { }\n\nfunc `std`.x(s: `std`) { }\n\ntest \"t\" {\n  s: `std` = make `std`()\n  call `std`.x(borrow s)\n  drop s\n}\n",
-    );
-    assert_eq!(step4_feature(&step2), None);
-    assert_eq!(verify(&step2), Ok(()));
-    match interp::run_tests(&step2, Limits::default()) {
-        Ok(results) => assert!(results.iter().all(|r| r.stop.is_none()), "{:?}", results),
-        other => panic!("ожидалось исполнение, а вышло {:?}", other),
-    }
-    for (what, m) in modules {
-        match verify(&m) {
-            Err(e)
-                if e.at == "модуль"
-                    && e.message
-                        == format!(
-                            "{} — шаг 4 (spec/core-interfaces.md): проверщик пока не принимает",
-                            what
-                        ) => {}
-            other => panic!("{}: ожидался отказ проверщика, а вышло {:?}", what, other),
-        }
-    }
-}
-
 // ───────── опыт шага 3: ссылки ─────────
 
 /// Порчи из `spec/ir-borrows.md`, раздел 5: каждая функция — правильная функция с одной
@@ -902,11 +768,17 @@ struct Pair { a: i64, b: i64 }
 
 struct Cell { v: i64 }
 
-copy enum Opt { Some(i64), None }
+enum Opt { Some(i64), None }
 
-copy struct Duo { v: i64, w: i64 }
+impl std.Copy for Opt { }
 
-copy enum Three { X, Y, Z }
+struct Duo { v: i64, w: i64 }
+
+impl std.Copy for Duo { }
+
+enum Three { X, Y, Z }
+
+impl std.Copy for Three { }
 
 struct Tok { id: i64 }
 
@@ -2408,10 +2280,13 @@ fn is_copy(m: &Module, t: &Type) -> bool {
         Type::Scalar(_) | Type::Unit => true,
         Type::Tuple(ts) => ts.iter().all(|t| is_copy(m, t)),
         Type::Array(t, _) => is_copy(m, t),
-        Type::Named(n, _) => struct_decl(m, n)
-            .map(|s| s.copy)
-            .or_else(|| enum_decl(m, n).map(|e| e.copy))
-            .unwrap_or(false),
+        // в корпусе простота — реализация для типа без параметров
+        Type::Named(..) => m.decls.iter().any(|d| match d {
+            Decl::Impl(im) => {
+                im.iface.as_ref().is_some_and(|i| i.name == "std.Copy") && im.for_type == *t
+            }
+            _ => false,
+        }),
         Type::Ref { mutable, .. } => !mutable,
         // шаг 4: в корпусе обобщений нет
         Type::Param(_) | Type::SelfType => false,

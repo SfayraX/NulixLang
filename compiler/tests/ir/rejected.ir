@@ -14,7 +14,7 @@ enum Two { Both(a: Token, b: Token), Neither }
 
 enum Never { }
 
-func stop() -> Never {
+func stop() -> Never uses (crash) {
   crash "стоп"
 }
 
@@ -33,12 +33,12 @@ func `swap`(a: i64 mut, b: i64 mut) { }
 
 ; ── недостижимое ──
 
-func dead_after_return() {
+func dead_after_return() uses (crash) {
   return
   crash "никогда"
 }
 
-func dead_after_never() {
+func dead_after_never() uses (crash) {
   call stop()
   return
 }
@@ -48,7 +48,7 @@ func dead_after_loop() {
   return
 }
 
-func never_as_value() {
+func never_as_value() uses (crash) {
   x: Never = call stop()
 }
 
@@ -269,19 +269,19 @@ func lend_same_twice() {
   drop p
 }
 
-func lend_unknown_elements(i: i64) {
+func lend_unknown_elements(i: i64) uses (crash) {
   xs: Array[i64, 3] = array(const 1, const 2, const 3)
   call `swap`(borrow mut xs[0], borrow mut xs[i])
 }
 
-func lend_same_element() {
+func lend_same_element() uses (crash) {
   xs: Array[i64, 3] = array(const 1, const 2, const 3)
   call `swap`(borrow mut xs[1], borrow mut xs[1])
 }
 
 ; ── массивы ──
 
-func move_element() {
+func move_element() uses (crash) {
   t0: Token = make Token(id: const 1)
   t1: Token = make Token(id: const 2)
   xs: Array[Token, 2] = array(move t0, move t1)
@@ -290,7 +290,7 @@ func move_element() {
   drop xs
 }
 
-func drop_element() {
+func drop_element() uses (crash) {
   t0: Token = make Token(id: const 1)
   t1: Token = make Token(id: const 2)
   xs: Array[Token, 2] = array(move t0, move t1)
@@ -298,7 +298,7 @@ func drop_element() {
   drop xs
 }
 
-func replace_element() {
+func replace_element() uses (crash) {
   t0: Token = make Token(id: const 1)
   t1: Token = make Token(id: const 2)
   xs: Array[Token, 2] = array(move t0, move t1)
@@ -310,7 +310,7 @@ func replace_mut_part(p: Pair mut) {
   p.a = make Token(id: const 3)
 }
 
-func index_not_i64(xs: Array[i64, 2], k: i32) -> i64 {
+func index_not_i64(xs: Array[i64, 2], k: i32) -> i64 uses (crash) {
   v: i64 = copy xs[k]
   return copy v
 }
@@ -375,22 +375,22 @@ func char_arithmetic(c: char) -> char {
   return copy r
 }
 
-func operand_type(f: f64) -> i64 {
+func operand_type(f: f64) -> i64 uses (crash) {
   r: i64 = add.i64(copy f, const 1)
   return copy r
 }
 
-func result_type(a: i64) -> bool {
+func result_type(a: i64) -> bool uses (crash) {
   r: bool = add.i64(copy a, const 1)
   return copy r
 }
 
-func shift_by_float(x: i64, f: f64) -> i64 {
+func shift_by_float(x: i64, f: f64) -> i64 uses (crash) {
   r: i64 = shl.i64(copy x, copy f)
   return copy r
 }
 
-func conv_bool(b: bool) -> i64 {
+func conv_bool(b: bool) -> i64 uses (crash) {
   r: i64 = conv.bool.i64(copy b)
   return copy r
 }
