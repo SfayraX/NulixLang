@@ -9,14 +9,16 @@
 //!   * требования вызываемого есть у вызывающего (7.13) и не встречают запретов (7.19);
 //!   * вызов с приостановкой помечен `await` (12.72), а метод языкового интерфейса не
 //!     приостанавливается;
-//!   * ограничения параметров выполнены, а запреты переменных не нарушены.
+//!   * ограничения параметров выполнены — и границы требований у них, — а запреты переменных не
+//!     нарушены.
 //!
 //! Проверщик принял модуль, а модель нашла нарушение — дыра.
 //!
 //! Модули растут случайно: к принятому добавляется реализация, интерфейс или функция. Чего не
-//! хватает новой функции, подсказывает сам отказ проверщика — недостающее требование или `await`
-//! дописывается, поэтому тела получаются содержательными. Принятый модуль потом портится по одному
-//! пункту: требование, запрет или `await` убран или добавлен.
+//! хватает новой функции, подсказывает сам отказ проверщика — недостающее требование, `await` или
+//! граница ограничения дописывается, поэтому тела получаются содержательными. Принятый модуль
+//! потом портится по одному пункту: требование, запрет, пункт границы, она сама или `await` убраны
+//! или добавлены.
 //!
 //! Переменные окружения: REQ_N — сколько модулей (по умолчанию 12), REQ_SEED — зерно.
 
@@ -271,12 +273,9 @@ impl<'m> Model<'m> {
         generics
             .iter()
             .find_map(|g| match (g, env.args.get(name_of(g))) {
-                (Generic::Type { name, bounds }, Some(GenArg::Type(t))) => {
-                    let bounds = bounds.iter().map(|b| self.iref(b, env));
-                    let mut unmet = bounds.filter(|b| !self.implements(t, b));
-                    let b = unmet.next()?;
-                    Some(format!("{}: {} у {}", name, b.name, show(t)))
-                }
+                (Generic::Type { name, bounds }, Some(GenArg::Type(t))) => bounds
+                    .iter()
+                    .find_map(|b| Some(format!("{}: {}", name, self.fails(b, t, env)?))),
                 (Generic::Reqs { name, without }, Some(GenArg::Reqs(r))) => {
                     let (set, without) = (self.reqs(r, env), self.reqs(without, env));
                     let both = set.intersection(&without).next()?;
@@ -284,6 +283,26 @@ impl<'m> Model<'m> {
                 }
                 _ => panic!("параметр {} без аргумента", name_of(g)),
             })
+    }
+
+    /// Чем тип не подходит к ограничению: не реализует интерфейс или его методам нужно больше,
+    /// чем в границе.
+    fn fails(&self, b: &Bound, t: &Type, env: &Env) -> Option<String> {
+        let i = self.iref(&b.iface, env);
+        if !self.implements(t, &i) {
+            return Some(format!("{} у {}", i.name, show(t)));
+        }
+        let allowed = self.reqs(b.uses.as_ref()?, env);
+        self.iface(&i.name).methods.iter().find_map(|m| {
+            let method = Req::Method {
+                ty: t.clone(),
+                iface: i.clone(),
+                method: m.func.name.clone(),
+            };
+            let uses = self.reqs(&[method], &Env::default());
+            let q = uses.difference(&allowed).next()?;
+            Some(format!("{} у {} требует {}", i.name, show(t), q))
+        })
     }
 
     /// Правильно ли записан тип: ограничения и запреты его параметров выполнены на любой глубине.
@@ -746,7 +765,8 @@ struct Piece {
     head: String,
     uses: Vec<String>,
     without: Vec<String>,
-    body: Vec<String>,
+    /// Инструкции — группами: группа стоит или уходит целиком.
+    body: Vec<Vec<String>>,
     tail: String,
 }
 
@@ -763,6 +783,7 @@ impl Piece {
             list("without", &self.without),
             self.body
                 .iter()
+                .flatten()
                 .chain([&self.tail])
                 .cloned()
                 .collect::<Vec<_>>()
@@ -849,6 +870,21 @@ impl Made {
         format!("uses ({})", items.join(", "))
     }
 
+    /// `std.Eq` — изредка с границей: службы, `crash`, переменные и методы других параметров.
+    fn eq(&self, r: &mut Rng, s: &Scope) -> String {
+        if !r.chance(40) {
+            return "std.Eq".to_string();
+        }
+        let mut items = r.some(&["a", "b", "crash"], 35);
+        items.extend(s.vars.iter().filter(|_| r.chance(25)).cloned());
+        for t in s.types.iter().filter(|t| t.starts_with('T')) {
+            if r.chance(15) {
+                items.push(format!("({} as std.Eq).eq", t));
+            }
+        }
+        format!("std.Eq uses ({})", items.join(", "))
+    }
+
     fn ty(&self, r: &mut Rng, s: &Scope, depth: usize) -> String {
         if !s.types.is_empty() && r.chance(50) {
             return r.pick(&s.types).clone();
@@ -878,7 +914,10 @@ impl Made {
         for _ in 0..r.below(most + 1) {
             if r.chance(50) {
                 let name = self.fresh("T");
-                let mut bounds = r.some(&["std.Eq"], 60);
+                let mut bounds = Vec::new();
+                if r.chance(70) {
+                    bounds.push(self.eq(r, &scope));
+                }
                 if !self.methods.is_empty() && r.chance(60) {
                     let m = r.pick(&self.methods).clone();
                     bounds.push(self.evidence(r, &m));
@@ -958,10 +997,8 @@ impl Made {
         vec![make, call, drop]
     }
 
-    fn body(&mut self, r: &mut Rng, s: &Scope, most: usize) -> Vec<String> {
-        (0..r.below(most + 1))
-            .flat_map(|_| self.stmt(r, s))
-            .collect()
+    fn body(&mut self, r: &mut Rng, s: &Scope, most: usize) -> Vec<Vec<String>> {
+        (0..r.below(most + 1)).map(|_| self.stmt(r, s)).collect()
     }
 }
 
@@ -975,8 +1012,9 @@ struct Proposal {
 
 const ALL: [&str; 4] = ["a", "b", "crash", "suspend"];
 
-/// Случайное объявление; `first` — реализация `Eq`: с неё модуль начинается, чтобы было что звать.
-fn propose(made: &mut Made, r: &mut Rng, first: bool) -> Proposal {
+/// Случайное объявление номер `step`. Модуль начинается с реализаций `Eq`: у известных типов,
+/// чтобы ограничения чаще выполнялись, и случайных, — чтобы было что звать.
+fn propose(made: &mut Made, r: &mut Rng, step: usize) -> Proposal {
     let nothing = Scope {
         types: Vec::new(),
         vars: Vec::new(),
@@ -994,7 +1032,26 @@ fn propose(made: &mut Made, r: &mut Rng, first: bool) -> Proposal {
         call: None,
         method: None,
     };
-    match if first { 0 } else { r.below(12) } {
+    if step < 3 && r.chance(80) {
+        let (g, t) = [("", "P0"), ("", "P1"), ("[T: std.Eq]", "W[T]")][step];
+        let mut uses = r.some(&ALL[..3], 30);
+        let mut body = Vec::new();
+        if step == 2 {
+            uses.push("(T as std.Eq).eq".to_string());
+            body.push(vec![
+                "t: bool = call (T as std.Eq).eq(borrow self.x, borrow other.x)".to_string(),
+            ]);
+        }
+        let piece = Piece {
+            head: format!("func eq(self: {}, other: {}) -> bool", t, t),
+            uses,
+            without: Vec::new(),
+            body,
+            tail: "return const true".to_string(),
+        };
+        return plain(format!("impl{} std.Eq for {} {{\n{{}}\n}}", g, t), piece);
+    }
+    match if step < 8 { 0 } else { r.below(12) } {
         // реализация Eq
         0 | 1 => {
             let (g, mut scope, _) = made.params(r, 1, &nothing);
@@ -1023,7 +1080,7 @@ fn propose(made: &mut Made, r: &mut Rng, first: bool) -> Proposal {
             let mut g = String::new();
             if takes_type {
                 let x = made.fresh("X");
-                g = format!("[{}: std.Eq]", x);
+                g = format!("[{}: {}]", x, made.eq(r, &nothing));
                 if r.chance(60) {
                     uses.push(format!("({} as std.Eq).eq", x));
                 }
@@ -1054,7 +1111,7 @@ fn propose(made: &mut Made, r: &mut Rng, first: bool) -> Proposal {
                 piece.tail = "БЕЗ ТЕЛА".to_string();
             }
             let sup = match r.below(5) {
-                0 | 1 => ": std.Eq".to_string(),
+                0 | 1 => format!(": {}", made.eq(r, &nothing)),
                 2 if !made.methods.is_empty() => {
                     let m = r.pick(&made.methods).clone();
                     format!(": {}", made.evidence(r, &m))
@@ -1169,12 +1226,49 @@ fn with(made: &Made, wrap: &str, piece: &Piece) -> String {
     format!("{}\n{}\n", made.text, text)
 }
 
-/// Дописывает то, на что жалуется отказ: требование или `await`. `false` — помочь нечем.
-fn repair(piece: &mut Piece, error: &str) -> bool {
+/// Дописывает то, на что жалуется отказ: требование, `await` или границу у ограничения параметра.
+/// `false` — помочь нечем.
+fn repair(wrap: &mut String, piece: &mut Piece, error: &str) -> bool {
+    // методу параметра здесь нельзя требовать больше: это условие на его аргументы
+    let limit = if let Some((_, rest)) = error.split_once(", а граница — uses (") {
+        rest.rsplit_once(')').map(|(set, _)| set)
+    } else if error.contains(" за границей интерфейса") {
+        Some(CRASH)
+    } else if error.contains(" встречает запрет crash") {
+        Some("")
+    } else {
+        None
+    };
+    let asked = [" требует ", "требование "];
+    let method = asked.iter().find_map(|w| error.split_once(w));
+    let param = method.and_then(|(_, q)| q.strip_prefix('(')?.split_once(" as std.Eq).eq"));
+    if let (Some(limit), Some((param, _))) = (limit, param) {
+        let own = match param {
+            "Self" => ": std.Eq".to_string(),
+            param => format!("{}: std.Eq", param),
+        };
+        let limit = format!(" uses ({})", limit);
+        for text in [&mut piece.head, wrap] {
+            let Some(k) = text.find(&own).map(|k| k + own.len()) else {
+                continue;
+            };
+            // границ у одного ограничения бывает несколько: выполнены должны быть все
+            let more = match text[k..].starts_with(" uses") {
+                true => format!("{} and std.Eq", limit),
+                false => limit,
+            };
+            if text.contains(&more) {
+                return false;
+            }
+            text.insert_str(k, &more);
+            return true;
+        }
+        return false;
+    }
     if let Some(rest) = error.strip_prefix("вызов ") {
         if let Some((call, _)) = rest.split_once(" без await") {
             let call = format!("call {}(", call);
-            for s in &mut piece.body {
+            for s in piece.body.iter_mut().flatten() {
                 if s.contains(&call) && !s.contains("await") {
                     *s = s.replace("call ", "await call ");
                     return true;
@@ -1193,6 +1287,23 @@ fn repair(piece: &mut Piece, error: &str) -> bool {
     false
 }
 
+/// Начало границы у ограничения.
+const LIMIT: &str = "std.Eq uses (";
+
+/// Убирает группу инструкций, на которую указывает отказ: остальное тело ещё может пригодиться.
+fn cut(piece: &mut Piece, at: &str) -> bool {
+    let Some((_, line)) = at.rsplit_once(" › ") else {
+        return false;
+    };
+    let line: usize = line.parse().unwrap_or(0);
+    let mut last = 0;
+    let found = piece.body.iter().position(|group| {
+        last += group.len();
+        line <= last
+    });
+    found.map(|k| piece.body.remove(k)).is_some()
+}
+
 #[derive(Default, Debug)]
 struct Tally {
     accepted: usize,
@@ -1200,6 +1311,9 @@ struct Tally {
     spoiled: usize,
     spoils_accepted: usize,
     bodies: usize,
+    /// Сколько границ у ограничений — в принятых модулях — и сколько из них дописала починка.
+    limits: usize,
+    raised: usize,
 }
 
 fn holes(t: &mut Tally, text: &str) -> bool {
@@ -1218,7 +1332,8 @@ fn holes(t: &mut Tally, text: &str) -> bool {
     }
 }
 
-/// Порчи одного принятого модуля: пункт требований или запретов и `await` убран или добавлен.
+/// Порчи одного принятого модуля: пункт требований, запретов или границы и `await` убран или
+/// добавлен, граница убрана.
 fn spoils(text: &str, r: &mut Rng) -> Vec<String> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -1247,6 +1362,11 @@ fn spoils(text: &str, r: &mut Rng) -> Vec<String> {
                 }
             }
             cuts.push(end);
+            // граница ограничения — ещё и целиком
+            let whole = from + k;
+            if text[..whole].ends_with("std.Eq ") {
+                out.push(format!("{}{}", &text[..whole - 1], &text[end + 1..]));
+            }
             for w in cuts.windows(2) {
                 let (a, b) = if w[0] == open && w[1] != end {
                     (w[0], w[1] + 2)
@@ -1291,15 +1411,17 @@ fn requirements_hold_for_every_argument() {
         };
         for step in 0..45 {
             let Proposal {
-                wrap,
+                mut wrap,
                 mut piece,
                 call,
                 method,
-            } = propose(&mut made, &mut r, step < 8);
-            for _ in 0..12 {
+            } = propose(&mut made, &mut r, step);
+            let mut raised = 0;
+            for _ in 0..16 {
                 let text = with(&made, &wrap, &piece);
                 if holes(&mut t, &text) {
                     t.accepted += 1;
+                    t.raised += raised;
                     made.text = text.trim_end().to_string() + "\n";
                     made.calls.extend(call);
                     made.methods.extend(method);
@@ -1308,7 +1430,11 @@ fn requirements_hold_for_every_argument() {
                 t.rejected += 1;
                 let m = parse(&text).expect("читается");
                 let e = verify(&m).expect_err("отвергнут");
-                if !repair(&mut piece, &e.message) {
+                let limits = |w: &str, p: &Piece| (w.to_string() + &p.head).matches(LIMIT).count();
+                let before = limits(&wrap, &piece);
+                let repaired = repair(&mut wrap, &mut piece, &e.message);
+                raised += limits(&wrap, &piece) - before;
+                if !repaired {
                     // невыполненное ограничение и пересечение сверяет rustc (`cmp_rustc.py`)
                     let known = ["(E0", " и в запретах without"];
                     if !known.iter().any(|k| e.message.contains(k)) && model(&m).is_ok() {
@@ -1323,10 +1449,13 @@ fn requirements_hold_for_every_argument() {
                         let shape = words.map(word).collect::<Vec<_>>().join(" ");
                         *stricter.entry(shape).or_insert(0) += 1;
                     }
-                    break;
+                    if !cut(&mut piece, &e.at) {
+                        break;
+                    }
                 }
             }
         }
+        t.limits += made.text.matches(LIMIT).count();
         for text in spoils(&made.text, &mut r) {
             if parse(&text).is_ok() {
                 t.spoiled += 1;
@@ -1346,4 +1475,5 @@ fn requirements_hold_for_every_argument() {
         "{:?}",
         t
     );
+    assert!(t.limits as u64 >= n && t.raised > 0, "границ мало: {:?}", t);
 }

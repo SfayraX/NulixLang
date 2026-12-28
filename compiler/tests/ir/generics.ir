@@ -495,6 +495,55 @@ func must(x: i64) -> i64 uses (crash) {
   return copy v
 }
 
+interface Twins {
+  func twins(self: Self) -> bool
+}
+
+impl[T: std.Eq uses (crash)] Twins for Pair[T] {
+  func twins(self: Pair[T]) -> bool uses ((T as std.Eq).eq) {
+    t0: bool = call (T as std.Eq).eq(borrow self.a, borrow self.b)
+    return copy t0
+  }
+}
+
+struct Note { id: i64 }
+
+impl std.Eq for Note {
+  func eq(self: Note, other: Note) -> bool uses (fs) {
+    t0: bool = eq.i64(copy self.id, copy other.id)
+    return copy t0
+  }
+}
+
+func alike[T: Twins](x: T) -> bool uses (crash) {
+  t0: bool = call (T as Twins).twins(borrow x)
+  return copy t0
+}
+
+func matched[T: std.Eq uses ((U as std.Eq).eq), U: std.Eq uses (crash)](a: Pair[T], b: Pair[U]) -> bool uses (crash) {
+  t0: bool = call alike[Pair[T]](borrow a)
+  if t0 {
+    t1: bool = call alike[Pair[U]](borrow b)
+    return copy t1
+  } else {
+    return const false
+  }
+}
+
+interface Even: std.Eq uses (crash) {
+  func even(self: Self, other: Self) -> bool uses ((Self as std.Eq).eq) {
+    t0: bool = call (Self as std.Eq).eq(borrow self, borrow other)
+    return copy t0
+  }
+}
+
+impl Even for Point { }
+
+func all_even[T: Even](p: Pair[T]) -> bool uses ((T as std.Eq).eq) {
+  t0: bool = call (Pair[T] as Twins).twins(borrow p)
+  return copy t0
+}
+
 func check(b: bool) uses (crash) {
   if b { } else {
     crash "проверка не прошла"
@@ -935,4 +984,26 @@ test "значения типов с параметрами живы при awai
   a: i64 = await call rest(const 5, move t)
   t0: bool = eq.i64(copy a, const 5)
   call check(copy t0)
+}
+
+test "граница требований у ограничения" {
+  a: Pair[i64] = make Pair[i64](a: const 5, b: const 5)
+  t0: bool = call (Pair[i64] as Twins).twins(borrow a)
+  call check(copy t0)
+  p: Point = make Point(x: const 1, y: const 2)
+  b: Pair[Point] = make Pair[Point](a: copy p, b: copy p)
+  t1: bool = call matched[i64, Point](borrow a, borrow b)
+  call check(copy t1)
+  t2: bool = call (Point as Even).even(copy p, copy p)
+  call check(copy t2)
+  t3: bool = call all_even[Point](borrow b)
+  call check(copy t3)
+  drop a
+  drop b
+  x: Note = make Note(id: const 1)
+  y: Note = make Note(id: const 1)
+  n: Pair[Note] = make Pair[Note](a: move x, b: move y)
+  t4: bool = call (Pair[Note] as std.Eq).eq(borrow n, borrow n)
+  call check(copy t4)
+  drop n
 }

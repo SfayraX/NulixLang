@@ -119,13 +119,23 @@ pub struct Func {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Generic {
     /// Параметр типа с ограничениями: `T: Eq and Ord`.
-    Type { name: String, bounds: Vec<IfaceRef> },
+    Type { name: String, bounds: Vec<Bound> },
     /// Переменная требований с запретами: `uses E without (suspend)`.
     Reqs { name: String, without: Vec<Req> },
 }
 
-/// Шаг 4: интерфейс с аргументами — ограничение, требуемый интерфейс или интерфейс реализации:
-/// `From[i64]`.
+/// Шаг 4: ограничение параметра типа или требуемый интерфейс.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Bound {
+    pub iface: IfaceRef,
+    /// Граница требований, `T: Eq uses (crash)`: методам этого интерфейса у типа нужно не больше
+    /// записанного в ней. Бывает у языкового интерфейса с методами — у своего интерфейса
+    /// требования записаны у самого метода; без границы — `None`.
+    pub uses: Option<Vec<Req>>,
+}
+
+/// Шаг 4: интерфейс с аргументами — в ограничении, среди требуемых интерфейсов, у реализации и у
+/// вызова метода: `From[i64]`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IfaceRef {
     pub name: String,
@@ -162,7 +172,7 @@ pub struct InterfaceDecl {
     pub name: String,
     pub generics: Vec<Generic>,
     /// Требуемые интерфейсы: `interface Ord: Eq`.
-    pub supers: Vec<IfaceRef>,
+    pub supers: Vec<Bound>,
     pub methods: Vec<IfaceMethod>,
 }
 

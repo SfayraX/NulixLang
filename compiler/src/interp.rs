@@ -1705,18 +1705,119 @@ impl<'m> Program<'m> {
                 None => return Ok(Some(format!("у параметра {} нет аргумента", name))),
             };
             for b in bounds {
-                let b = self.subst_iface(s, b)?;
-                if !self.satisfies(t, &b)? {
+                let i = self.subst_iface(s, &b.iface)?;
+                if !self.satisfies(t, &i)? {
                     return Ok(Some(format!(
                         "ограничение {}: {} не выполнено для {}",
                         name,
-                        ir_text::iface_ref(&b),
+                        ir_text::iface_ref(&i),
                         ir_text::ty(t)
                     )));
+                }
+                if let Some(why) = self.outside(t, &i, b, s)? {
+                    return Ok(Some(format!("ограничение {}: {}", name, why)));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// Требование метода интерфейса `i` у типа `t`, который его реализует, за границей
+    /// ограничения `b` — словами; `None` — требования в границе или границы нет.
+    fn outside(
+        &self,
+        t: &Type,
+        i: &IfaceRef,
+        b: &Bound,
+        s: &Subst,
+    ) -> Result<Option<String>, Stop> {
+        let (Some(uses), Some(decl)) = (&b.uses, self.interfaces.get(i.name.as_str())) else {
+            return Ok(None);
+        };
+        let uses = self.within(|room| s.reqs_in(uses, 1, room))?;
+        let allowed: HashSet<Req> = self.raised(uses.clone())?.into_iter().collect();
+        for m in &decl.methods {
+            let method = Req::Method {
+                ty: t.clone(),
+                iface: i.clone(),
+                method: m.func.name.clone(),
+            };
+            let needs = self.raised(vec![method.clone()])?;
+            if let Some(q) = needs.iter().find(|q| !allowed.contains(*q)) {
+                let uses: Vec<String> = uses.iter().map(ir_text::req).collect();
+                return Ok(Some(format!(
+                    "{} требует {}, а граница — uses ({})",
+                    ir_text::req(&method),
+                    ir_text::req(q),
+                    uses.join(", ")
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Что требуют эти пункты без параметров: службы и свойства. Вместо `(T as I).m` — требования
+    /// найденного метода, у `eq` и `cmp` кортежей и массивов — требования элементов (план,
+    /// раздел 5).
+    fn raised(&self, mut work: Vec<Req>) -> Result<Vec<Req>, Stop> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        while let Some(q) = work.pop() {
+            self.charge(req_size(&q).0)?;
+            if !seen.insert(q.clone()) {
+                continue;
+            }
+            let Req::Method { ty, iface, method } = &q else {
+                out.push(q);
+                continue;
+            };
+            if compared_by_parts(iface, ty) {
+                let parts: &[Type] = match ty {
+                    Type::Tuple(ts) => ts,
+                    Type::Array(t, _) => std::slice::from_ref(t.as_ref()),
+                    _ => &[],
+                };
+                work.extend(parts.iter().map(|t| Req::Method {
+                    ty: t.clone(),
+                    iface: iface.clone(),
+                    method: method.clone(),
+                }));
+                continue;
+            }
+            let (found, decl) = match (
+                self.find_impl(iface, ty)?,
+                self.interfaces.get(iface.name.as_str()),
+            ) {
+                (Lookup::Found(found), Some(decl)) => (found, *decl),
+                _ => {
+                    return invalid(format!(
+                        "{}: {} не реализует {}",
+                        ir_text::req(&q),
+                        ir_text::ty(ty),
+                        ir_text::iface_ref(iface)
+                    ))
+                }
+            };
+            let mut s = found.subst;
+            let own = found.decl.methods.iter().find(|f| f.name == *method);
+            let default = decl.methods.iter().find(|m| m.func.name == *method);
+            let uses = match (own, default) {
+                (Some(f), _) => &f.uses,
+                (None, Some(m)) => {
+                    s = bind(&decl.generics, &iface.args, &ImplFor(iface, ty))?;
+                    &m.func.uses
+                }
+                (None, None) => {
+                    return invalid(format!(
+                        "{}: у интерфейса нет такого метода",
+                        ir_text::req(&q)
+                    ))
+                }
+            };
+            s.self_ty = Some(ty.clone());
+            work.extend(self.within(|room| s.reqs_in(uses, 1, room))?);
+        }
+        Ok(out)
     }
 
     /// Ограничения вызываемого выполнены: иначе IR неверен (план, раздел 4, правило 4).
@@ -1948,8 +2049,8 @@ impl<'m> Program<'m> {
         let what = ImplFor(iface, t);
         let mut s = bind(&decl.generics, &iface.args, &what)?;
         s.self_ty = Some(t.clone());
-        for sup in &decl.supers {
-            let sup = self.subst_iface(&s, sup)?;
+        for b in &decl.supers {
+            let sup = self.subst_iface(&s, &b.iface)?;
             if !self.satisfies(t, &sup)? {
                 return invalid(format!(
                     "{}: {} не реализует {}, а его требует {} (E0277)",
@@ -1958,6 +2059,9 @@ impl<'m> Program<'m> {
                     ir_text::iface_ref(&sup),
                     ir_text::iface_ref(iface)
                 ));
+            }
+            if let Some(why) = self.outside(t, &sup, b, &s)? {
+                return invalid(format!("{}: {}", what, why));
             }
         }
         Ok(())

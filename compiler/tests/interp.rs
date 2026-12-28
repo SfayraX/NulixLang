@@ -1124,7 +1124,7 @@ const GENERICS: &str = include_str!("ir/generics.ir");
 fn generic_programs_run() {
     let m = module(GENERICS);
     let results = interp::run_tests(&m, Limits::default()).expect("модуль исполняется");
-    assert_eq!(results.len(), 34);
+    assert_eq!(results.len(), 35);
     for r in &results {
         assert_eq!(r.stop, None, "тест «{}»", r.name);
     }
@@ -2048,6 +2048,123 @@ fn a_long_chain_of_required_interfaces_takes_no_stack() {
 }
 
 /// Неверный IR шага 4: интерпретатор останавливается с понятным сообщением, а не гадает.
+/// Граница требований у ограничения — часть ограничения: аргумент, методам которого нужно больше,
+/// не подходит, как и тип, который интерфейса не реализует. Проверщик в модуль с такой ошибкой
+/// не пропустит, а интерпретатор смотрит сам.
+#[test]
+fn limits_of_bounds_are_checked() {
+    let base = "
+struct Log { n: i64 }
+
+impl std.Eq for Log {
+  func eq(self: Log, other: Log) -> bool uses (fs) {
+    return const true
+  }
+}
+
+struct Pair[T] { a: T, b: T }
+
+impl[T: std.Eq] std.Eq for Pair[T] {
+  func eq(self: Pair[T], other: Pair[T]) -> bool uses ((T as std.Eq).eq, crash) {
+    return const true
+  }
+}
+
+func calm[T: std.Eq uses ()]() { }
+
+func known[T: std.Eq uses (E, crash), uses E]() { }
+
+func than[T: std.Eq uses ((U as std.Eq).eq), U: std.Eq]() { }
+
+struct Only[T: std.Eq uses (crash)] { x: T }
+
+interface Mark: std.Eq uses (crash) {
+  func mark(self: Self)
+}
+
+impl[T: std.Eq] Mark for Pair[T] {
+  func mark(self: Pair[T]) { }
+}
+
+interface Same { }
+
+impl[T: std.Eq uses (crash)] Same for Array[T, 2] { }
+
+func same[T: Same]() { }
+
+interface Own {
+  func own(self: Self) uses (net, (Self as std.Eq).eq) { }
+}
+
+impl[T: std.Eq] Own for Pair[T] { }
+
+func owned[T: Own uses (net, crash)]() { }
+
+test \"t\" {
+  call calm[(i64, bool)]()
+  call known[Log, uses (fs)]()
+  call known[Pair[Log], uses (fs)]()
+  call than[Pair[u8], Pair[i64]]()
+  call than[(Log, Log), Array[Log, 3]]()
+  local o: Only[Pair[i64]]
+  call same[Array[Pair[i64], 2]]()
+  call owned[Pair[i64]]()
+}
+";
+    let run = |text: &str| {
+        let m = module(&format!("ir 1\n{}", text));
+        interp::run_tests(&m, Limits::default()).expect("модуль исполняется")[0]
+            .stop
+            .clone()
+    };
+    assert_eq!(run(base), None);
+    for (from, to, why) in [
+        (
+            "calm[(i64, bool)]",
+            "calm[(i64, Pair[bool])]",
+            "функция calm[(i64, Pair[bool])]: ограничение T: ((i64, Pair[bool]) as std.Eq).eq требует crash, а граница — uses ()",
+        ),
+        (
+            "known[Log, uses (fs)]",
+            "known[Log, uses (net)]",
+            "ограничение T: (Log as std.Eq).eq требует fs, а граница — uses (net, crash)",
+        ),
+        (
+            "than[(Log, Log), Array[Log, 3]]",
+            "than[(Log, Log), Array[i64, 3]]",
+            "ограничение T: ((Log, Log) as std.Eq).eq требует fs, а граница — uses ((Array[i64, 3] as std.Eq).eq)",
+        ),
+        (
+            "local o: Only[Pair[i64]]",
+            "local o: Only[Pair[Log]]",
+            "тип Only[Pair[Log]]: ограничение T: (Pair[Log] as std.Eq).eq требует fs, а граница — uses (crash)",
+        ),
+        (
+            "same[Array[Pair[i64], 2]]",
+            "same[Array[Pair[Log], 2]]",
+            "ограничение T: Same не выполнено для Array[Pair[Log], 2]",
+        ),
+        // метод по умолчанию требует то, что записано у интерфейса
+        (
+            "owned[Pair[i64]]",
+            "owned[Pair[Log]]",
+            "ограничение T: (Pair[Log] as Own).own требует fs, а граница — uses (net, crash)",
+        ),
+        // требуемый интерфейс со своей границей
+        (
+            "local o: Only[Pair[i64]]",
+            "local l: Pair[Log]\n  call (Pair[Log] as Mark).mark(borrow l)",
+            "реализация Mark для Pair[Log]: (Pair[Log] as std.Eq).eq требует fs, а граница — uses (crash)",
+        ),
+    ] {
+        assert!(base.contains(from), "{}", from);
+        match run(&base.replacen(from, to, 1)) {
+            Some(Stop::InvalidIr(m)) if m.contains(why) => {}
+            stop => panic!("{}: {:?}", to, stop),
+        }
+    }
+}
+
 #[test]
 fn generic_errors_are_invalid_ir() {
     let cases: &[(&str, &str)] = &[

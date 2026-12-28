@@ -349,6 +349,12 @@ func convert[T: std.From[i64] and std.Copy](x: i64) -> T uses ((T as std.From[i6
   return copy t0
 }
 
+interface Same: std.Eq uses (crash) and std.Copy {
+  func same(self: Self) -> bool uses ((Self as std.Eq).eq)
+}
+
+func alike[T: std.Eq uses (crash, E, (U as std.Ord).cmp) and std.Copy, U: std.Ord uses (), uses E](x: T, y: U) { }
+
 struct Router[uses E] { hits: u64 }
 
 func wait[uses E]() uses (E) { }
@@ -393,7 +399,7 @@ interface std.`два слова`[`uses`]: and and std.and {
   func `a.b`(self: Self, x: `uses`) -> std.`std`
 }
 
-func `std`.new[T: and and and, uses `crash`, uses T](x: `std`, y: T take) -> `T x`[T, `std`] uses (crash, `crash`, T, fs) without (`std`) {
+func `std`.new[T: and and and uses (crash, `crash`, T, fs), uses `crash`, uses T](x: `std`, y: T take) -> `T x`[T, `std`] uses (crash, `crash`, T, fs) without (`std`) {
   t0: `T x`[T, `std`] = make `T x`[T, `std`](a: move y, b: move x)
   t1: bool = call (`std` as and).m(borrow t0)
   call (std.`std`).`m n`[uses (`crash`)]()
@@ -443,7 +449,7 @@ fn step4_names_are_read_by_scope() {
         panic!("четвёртое объявление — интерфейс");
     };
     assert_eq!(i.name, "std.два слова");
-    let supers: Vec<&str> = i.supers.iter().map(|s| s.name.as_str()).collect();
+    let supers: Vec<&str> = i.supers.iter().map(|s| s.iface.name.as_str()).collect();
     assert_eq!(supers, ["and", "std.and"]);
     assert_eq!(i.methods[0].func.name, "a.b");
     assert!(!i.methods[0].default);
@@ -472,6 +478,13 @@ fn step4_names_are_read_by_scope() {
         ]
     );
     assert_eq!(f.without, [Req::Name("std".to_string())]);
+    // граница — у последнего названного интерфейса, и имена в ней — той же области
+    let Generic::Type { bounds, .. } = &f.generics[0] else {
+        panic!("первый параметр — параметр типа");
+    };
+    assert_eq!(bounds.len(), 2);
+    assert_eq!(bounds[0].uses, None);
+    assert_eq!(bounds[1].uses.as_ref(), Some(&f.uses));
     // имя прелюдии параметром не бывает, даже если параметр назван так же
     let Decl::Struct(s) = &m.decls[5] else {
         panic!("шестое объявление — запись");
@@ -487,7 +500,7 @@ fn step4_names_are_read_by_scope() {
     let Generic::Type { bounds, .. } = &g.generics[1] else {
         panic!("второй параметр — параметр типа");
     };
-    assert_eq!(bounds[0].name, "std.Eq");
+    assert_eq!(bounds[0].iface.name, "std.Eq");
     assert_eq!(g.params[0].ty, Type::Param("std.Eq".to_string()));
     // параметр метода с тем же именем, что у параметра реализации, снимается с концом метода,
     // а параметр реализации остаётся виден
@@ -655,6 +668,14 @@ fn errors_name_the_line() {
             "ожидалось: «.»",
         ),
         ("ir 1\n\nfunc f[T: Eq or Ord]() { }\n", 3, "ожидалось: «]»"),
+        ("ir 1\n\nfunc f[T: Eq uses crash]() { }\n", 3, "ожидалось: «(»"),
+        ("ir 1\n\nfunc f[T uses (crash)]() { }\n", 3, "ожидалось: «]»"),
+        (
+            "ir 1\n\nfunc f[T: Eq uses (crash) uses (fs)]() { }\n",
+            3,
+            "ожидалось: «]»",
+        ),
+        ("ir 1\n\ninterface I: Eq uses { }\n", 3, "ожидалось: «(»"),
         (
             "ir 1 ; заголовок\n; комментарий\n\nfunc f() {\n  ; ещё комментарий\n\n  return copy\n}\n",
             8,
@@ -1023,6 +1044,18 @@ fn iface_ref(r: &mut Rng, sc: &Scope, depth: u32) -> IfaceRef {
     }
 }
 
+/// Шаг 4: ограничения параметра или требуемые интерфейсы — с границей требований и без неё.
+fn bounds(r: &mut Rng, sc: &Scope, depth: u32) -> Vec<Bound> {
+    let n = r.below(3);
+    (0..n)
+        .map(|_| {
+            let iface = iface_ref(r, sc, depth);
+            let uses = r.one_in(3).then(|| reqs(r, sc, depth));
+            Bound { iface, uses }
+        })
+        .collect()
+}
+
 /// Шаг 4: требования или запреты.
 fn reqs(r: &mut Rng, sc: &Scope, depth: u32) -> Vec<Req> {
     let n = r.below(4);
@@ -1068,8 +1101,7 @@ fn generics(r: &mut Rng, sc: &mut Scope) -> Vec<Generic> {
                 };
                 Generic::Reqs { name, without }
             } else {
-                let k = r.below(3);
-                let bounds = (0..k).map(|_| iface_ref(r, sc, 1)).collect();
+                let bounds = bounds(r, sc, 1);
                 Generic::Type { name, bounds }
             }
         })
@@ -1441,8 +1473,7 @@ fn decl(r: &mut Rng) -> Decl {
         4 => {
             let name = type_ident(r, &sc);
             let generics = generics(r, &mut sc);
-            let k = r.below(3);
-            let supers = (0..k).map(|_| iface_ref(r, &sc, 2)).collect();
+            let supers = bounds(r, &sc, 2);
             let n = r.below(3);
             let methods = (0..n)
                 .map(|_| {
