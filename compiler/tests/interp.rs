@@ -1124,7 +1124,7 @@ const GENERICS: &str = include_str!("ir/generics.ir");
 fn generic_programs_run() {
     let m = module(GENERICS);
     let results = interp::run_tests(&m, Limits::default()).expect("модуль исполняется");
-    assert_eq!(results.len(), 33);
+    assert_eq!(results.len(), 34);
     for r in &results {
         assert_eq!(r.stop, None, "тест «{}»", r.name);
     }
@@ -1133,6 +1133,30 @@ fn generic_programs_run() {
     // catch, чей блок кончается аварией
     assert_eq!(call(&m, "must", vec![i64v(4)]), Ok(i64v(4)));
     crash_with(call(&m, "must", vec![i64v(-1)]), "не разобрано");
+    // отмена в каждом await: значение ждёт в поле, перемещённое — в переменной, остаток записи —
+    // без забранной части, а у простого типа уничтожать нечего
+    let tok = || Value::Struct("Tok".to_string(), vec![Some(i64v(1))]);
+    let drops = [
+        &["hold: drop x"][..],
+        &["hold: drop w"],
+        &["hold: drop v"],
+        &["rest: drop u"],
+        &["rest: drop u"],
+        &["hold: drop w", "rest: drop u"],
+        &["rest: drop u"],
+    ];
+    for (k, drops) in drops.iter().enumerate() {
+        assert_eq!(
+            cancelled(&m, "rest", vec![i64v(5), tok()], k as u64 + 1),
+            Err(Stop::Cancelled(
+                drops.iter().map(|d| d.to_string()).collect()
+            )),
+            "await №{}",
+            k + 1
+        );
+    }
+    let done = cancelled(&m, "rest", vec![i64v(5), tok()], 8);
+    assert_eq!(done, Ok(i64v(5)));
 }
 
 /// Предел глубины поиска реализаций — 4096 уровней. Итог не зависит от того, что искали до
@@ -1343,8 +1367,9 @@ test \"t\" {{
             .stop
             .clone()
     };
-    assert_eq!(run(10_000), Some(Stop::OutOfSteps));
-    assert_eq!(run(50_000), None);
+    // каждое искомое — трижды: столько его копий живёт, пока итог запомнен
+    assert_eq!(run(35_000), Some(Stop::OutOfSteps));
+    assert_eq!(run(45_000), None);
 }
 
 /// Типы полей, которые `make` и путь строят подстановкой, — тоже шаги.
@@ -1374,6 +1399,51 @@ test \"t\" {{
     };
     assert_eq!(run(30_000), Some(Stop::OutOfSteps));
     assert_eq!(run(100_000), None);
+}
+
+/// Полиморфная рекурсия растит тип с каждым вызовом, а обход типа рекурсивный: на 4097-м уровне
+/// вложенности — предел интерпретатора, а не переполнение его стека.
+#[test]
+fn types_built_at_run_time_are_at_most_4096_levels_deep() {
+    let nest = |k: usize, t: &str| format!("{}{}{}", "W[".repeat(k), t, "]".repeat(k));
+    let run = |by: usize, from: usize, calls: usize| {
+        let m = module(&format!(
+            "ir 1
+
+struct W[T] {{ x: T }}
+
+func f[T](n: i64) uses (crash) {{
+  c: bool = le.i64(copy n, const 0)
+  if c {{
+    a: std.Option[T] = make std.Option[T].None
+    drop a
+    return
+  }} else {{ }} [held:]
+  m: i64 = sub.i64(copy n, const 1)
+  call f[{}](copy m)
+}}
+
+func go() uses (crash) {{
+  call f[{}](const {})
+}}
+",
+            nest(by, "T"),
+            nest(from, "i64"),
+            calls
+        ));
+        nulixc::verify::verify(&m).expect("проверщик принимает");
+        call(&m, "go", vec![])
+    };
+    // `Option` — тоже уровень: 8 * 511 + 6 + 2
+    assert_eq!(run(8, 6, 511), Ok(Value::Unit));
+    for (by, from, calls) in [(8, 7, 511), (100, 0, 900)] {
+        match run(by, from, calls) {
+            Err(Stop::Limit(m)) => {
+                assert_eq!(m, "подстановка строит тип глубже 4096 уровней")
+            }
+            r => panic!("{} {} {}: {:?}", by, from, calls, r),
+        }
+    }
 }
 
 /// Типы, которые строит поиск реализаций, — тоже шаги, а их размер ограничен и без бюджета.
@@ -1552,6 +1622,48 @@ func entry3() uses (suspend) {
         log(&["(Tok).park: drop self"])
     );
     assert_eq!(call(&m, "entry3", vec![]), Ok(Value::Unit));
+}
+
+/// Проверщик судит о `W[T]` при неизвестном `T`: он не простой. Отмена впервые спрашивает о
+/// `W[A]`, и ответа нет — поиск требует сам себя. Значение уничтожается, а принятая программа не
+/// оказывается неверной.
+#[test]
+fn cancellation_destroys_a_value_whose_simplicity_has_no_answer() {
+    let m = module(
+        "ir 1
+
+struct W[T] { x: T }
+
+struct A { x: i64 }
+
+impl std.Copy for A { }
+
+interface Rel[U]: std.Copy { }
+
+impl[T: Rel[W[T]]] std.Copy for W[T] { }
+
+impl[U: std.Copy] Rel[U] for A { }
+
+func tick() uses (suspend) { }
+
+func hold[T](a: T take) uses (suspend) {
+  w: W[T] = make W[T](x: move a)
+  await call tick()
+  drop w
+}
+
+func entry() uses (suspend) {
+  a: A = make A(x: const 1)
+  await call hold[A](copy a)
+}
+",
+    );
+    nulixc::verify::verify(&m).expect("проверщик принимает");
+    assert_eq!(call(&m, "entry", vec![]), Ok(Value::Unit));
+    assert_eq!(
+        cancelled(&m, "entry", vec![], 2),
+        Err(Stop::Cancelled(vec!["hold: drop w".to_string()]))
+    );
 }
 
 /// Встроенные `eq` и `cmp` кортежей и массивов — по элементам, до первого различия: итог тот же,
@@ -1768,6 +1880,139 @@ func go() -> (i64, i64) {{
         "{}",
         e.message
     );
+}
+
+/// Проверяется то, о чём спросила сама программа, а не всё, что поиск нашёл по дороге: у верной
+/// программы такая цепочка бывает без конца. И неважно, что нашлось раньше.
+#[test]
+fn only_what_the_program_asks_about_is_checked() {
+    // `u8: P[i64]` требует `Q[W[i64]]`, он — `P[W[i64]]`, а тот потребовал бы `Q[W[W[i64]]]` …
+    let m = module(
+        "ir 1
+
+struct W[T] { x: T }
+
+interface Q[X] {
+  func q(self: Self) -> i64 without (crash)
+}
+
+interface P[X]: Q[W[X]] {
+  func p(self: Self) -> i64 without (crash)
+}
+
+impl[X, T] P[X] for T {
+  func p(self: T) -> i64 {
+    return const 1
+  }
+}
+
+impl[X, T: P[X]] Q[X] for T {
+  func q(self: T) -> i64 {
+    a: i64 = call (T as P[X]).p(borrow self)
+    return copy a
+  }
+}
+
+func both[X, T: P[X]](x: T) -> i64 uses (crash) {
+  a: i64 = call (T as P[X]).p(borrow x)
+  b: i64 = call (T as Q[W[X]]).q(borrow x)
+  c: i64 = add.i64(copy a, copy b)
+  return copy c
+}
+
+func go() -> i64 uses (crash) {
+  x: u8 = const 0
+  a: i64 = call both[i64, u8](borrow x)
+  return copy a
+}
+",
+    );
+    nulixc::verify::verify(&m).expect("проверщик принимает");
+    let limits = Limits {
+        steps: 200,
+        depth: 1000,
+    };
+    assert_eq!(interp::call(&m, "go", vec![], limits), Ok(i64v(2)));
+
+    // реализации Low для P и простоты B[…] неверны, но первая найдена по дороге
+    let m = module(
+        "ir 1
+
+struct P { x: i64 }
+
+struct W[T] { x: T }
+
+struct B[T] { x: T, p: P }
+
+interface Low: std.Copy { }
+
+interface J { }
+
+impl Low for P { }
+
+impl[T: Low] J for W[T] { }
+
+impl[T: std.Copy] std.Copy for W[T] { }
+
+impl[T: std.Copy] std.Copy for B[T] { }
+
+func low[T: Low]() { }
+
+func j[T: J]() { }
+
+func simple[T: std.Copy]() { }
+
+test \"по дороге\" {
+  call j[W[P]]()
+}
+
+test \"спрошено\" {
+  call low[P]()
+}
+
+test \"спрошено после\" {
+  call j[W[P]]()
+  call low[P]()
+}
+
+test \"поле поля\" {
+  call simple[W[B[i64]]]()
+}
+",
+    );
+    let stops = interp::run_tests(&m, Limits::default()).expect("исполняется");
+    let stop = |k: usize| format!("{:?}", stops[k].stop);
+    assert_eq!(stop(0), "None");
+    for k in [1, 2] {
+        let why = "P не реализует std.Copy, а его требует Low (E0277)";
+        assert!(stop(k).contains(why), "{}", stop(k));
+    }
+    let why = "поле p типа P не простое (E0204)";
+    assert!(stop(3).contains(why), "{}", stop(3));
+}
+
+/// Требуемые интерфейсы проверяются по одному, а не вглубь: цепочка из них не занимает стек.
+#[test]
+fn a_long_chain_of_required_interfaces_takes_no_stack() {
+    const LONG: usize = 20_000;
+    let mut text = "ir 1\n\ninterface C0 { }\n\nimpl[T] C0 for T { }\n".to_string();
+    for k in 1..LONG {
+        text += &format!(
+            "\ninterface C{0}: C{1} {{ }}\n\nimpl[T] C{0} for T {{ }}\n",
+            k,
+            k - 1
+        );
+    }
+    text += &format!(
+        "\nfunc f[T: C{}]() {{ }}\n\nfunc go() {{\n  call f[i64]()\n}}\n",
+        LONG - 1
+    );
+    let limits = Limits {
+        steps: 1_000_000,
+        depth: 2,
+    };
+    let done = interp::call(&module(&text), "go", vec![], limits);
+    assert_eq!(done, Ok(Value::Unit));
 }
 
 /// Неверный IR шага 4: интерпретатор останавливается с понятным сообщением, а не гадает.

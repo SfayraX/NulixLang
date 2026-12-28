@@ -9,7 +9,7 @@
 use nulixc::interp::{self, Limits, Stop};
 use nulixc::ir::*;
 use nulixc::ir_text::{self, parse};
-use nulixc::verify::{verify, verify_prelude, VerifyError};
+use nulixc::verify::{verify, verify_prelude, verify_with_steps, VerifyError};
 
 // ───────── помощники ─────────
 
@@ -42,7 +42,11 @@ fn accepted(text: &str) {
 
 #[track_caller]
 fn rejected_module(m: &Module, at: &str, message: &str, shown: &str) {
-    match verify(m) {
+    let verdict = verify(m);
+    if m.decls.len() < 100 {
+        assert_eq!(verify(m), verdict, "отказ зависит от запуска\n{}", shown);
+    }
+    match verdict {
         Err(VerifyError { at: a, message: e }) if a.contains(at) && e.contains(message) => {}
         other => panic!(
             "{}\nожидался отказ «{}: {}», а вышло {:?}",
@@ -1807,6 +1811,301 @@ fn work_is_bounded_by_the_size_of_the_module() {
     };
     accepted(&heads(100));
     rejected(&heads(700), "реализация I[K", out_of_steps);
+    // указатель: заголовок шириной `n` — у каждого из `n` методов, а `Self` — у `n` аргументов
+    let list = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join(", ");
+    let bytes = |n: usize| vec!["u8"; n].join(", ");
+    let methods = |n: usize| {
+        let all: String = (0..n).map(|k| format!("  func m{}() {{ }}\n", k)).collect();
+        format!(
+            "struct X[T] {{ x: T }}\n\nimpl X[({})] {{\n{}}}",
+            bytes(n),
+            all
+        )
+    };
+    accepted(&methods(100));
+    rejected(&methods(900), "собственные методы X[(u8", out_of_steps);
+    let selves = |n: usize| {
+        format!(
+            "interface I[{}] {{ }}\n\nimpl I[{}] for ({}) {{ }}",
+            list(n, &|k| format!("A{}", k)),
+            vec!["Self"; n].join(", "),
+            bytes(n)
+        )
+    };
+    accepted(&selves(100));
+    rejected(&selves(1200), "реализация I[Self", out_of_steps);
+    // запреты: каждая из `n` переменных в требованиях — с каждой из `n` в запретах, у каждого из
+    // `calls` методов
+    let bans = |n: usize, calls: usize| {
+        let (uses, without) = (
+            list(n, &|k| format!("E{}", k)),
+            list(n, &|k| format!("F{}", k)),
+        );
+        let params = list(2 * n, &|k| match k.checked_sub(n) {
+            None => format!("uses E{}", k),
+            Some(k) => format!("uses F{}", k),
+        });
+        let args = list(2 * n, &|k| match k.checked_sub(n) {
+            None => format!("uses (E{})", k),
+            Some(k) => format!("uses (F{})", k),
+        });
+        let methods: String = (0..calls)
+            .map(|k| format!("  func g{k}() uses ({uses}) without ({without}) {{\n    await call f[{args}]()\n  }}\n"))
+            .collect();
+        format!("func f[{params}]() uses ({uses}) without ({without}) {{ }}\n\nstruct R[{params}] {{ x: i64 }}\n\nimpl[{params}] R[{args}] {{\n{methods}}}")
+    };
+    accepted(&bans(100, 3));
+    rejected(&bans(1600, 1), "g0 › 1", out_of_steps);
+    rejected(&bans(600, 12), "g", out_of_steps);
+    // набор из `n` служб вместо переменной, которая стоит в типе `n` раз
+    let sets = |n: usize| {
+        format!(
+            "struct A[{}] {{ x: i64 }}\n\ninterface I[X] {{ }}\n\nimpl[X, T] I[X] for T {{ }}\n\nfunc need[uses E, T: I[A[{}]]]() {{ }}\n\nfunc ask() {{\n  call need[uses ({}), i64]()\n}}",
+            list(n, &|k| format!("uses E{}", k)),
+            vec!["uses (E)"; n].join(", "),
+            list(n, &|k| format!("s{}", k))
+        )
+    };
+    accepted(&sets(100));
+    rejected(&sets(1300), "функция ask › 1", out_of_steps);
+    // и наоборот: переменная стоит в наборе с `n` службами, а подставляют в него `n` раз
+    let mixed = |n: usize| {
+        let mut s = format!(
+            "struct R[uses E] {{ x: i64 }}\n\ninterface I[X] {{ }}\n\nimpl[X, T] I[X] for T {{ }}\n\nfunc need[T: I[R[uses (E, {})]], uses E]() {{ }}\n",
+            list(n, &|k| format!("s{}", k))
+        );
+        for k in 0..n {
+            s += &format!(
+                "\nstruct K{0} {{ }}\n\nfunc ask{0}() {{\n  call need[K{0}, uses ()]()\n}}\n",
+                k
+            );
+        }
+        s
+    };
+    accepted(&mixed(100));
+    rejected(&mixed(1700), "функция ask", out_of_steps);
+    // требования и запреты вызываемого сверяются один раз, сколько бы тестов его ни звало
+    let services = |n: usize| {
+        let all = list(n, &|k| format!("s{}", k));
+        let tests: String = (0..n)
+            .map(|k| format!("\ntest \"t{}\" {{\n  call f()\n}}\n", k))
+            .collect();
+        format!("func f() uses ({all}) {{ }}\n{tests}")
+    };
+    accepted(&services(1300));
+    // вопрос — шаг, и когда ответ известен: у каждого из `n` интерфейсов — те же `n` ограничений
+    let bounds = |n: usize| {
+        let all: String = (0..n)
+            .map(|k| {
+                format!(
+                    "interface B{k} {{ }}\n\nimpl[T] B{k} for T {{ }}\n\ninterface I{k} {{ }}\n\n"
+                )
+            })
+            .collect();
+        let need: Vec<String> = (0..n).map(|k| format!("B{}", k)).collect();
+        let need = need.join(" and ");
+        let impls: String = (0..n)
+            .map(|k| format!("impl[T: {need}] I{k} for T {{ }}\n\nfunc need{k}[T: I{k}]() {{ }}\n\nfunc ask{k}() {{\n  call need{k}[i64]()\n}}\n\n"))
+            .collect();
+        all + &impls
+    };
+    let m = module(&bounds(60));
+    assert_eq!(verify(&m), Ok(()));
+    // 60 × 60 вопросов — и у реализации, и у вызова
+    let e = verify_with_steps(&m, 9000).expect_err("шагов не хватает");
+    assert!(e.message.contains(out_of_steps), "{}", e.message);
+}
+
+/// Два заголовка сверяются за время по их размеру, как бы ни были связаны переменные.
+#[test]
+fn heads_are_compared_in_linear_time() {
+    let list = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join(", ");
+    // переменные ведут друг в друга по кругам длины 300 и 301: перебор пар занял бы 90 300 шагов
+    let w = |n: usize, t: &str| format!("{}{}{}", "W[".repeat(n), t, "]".repeat(n));
+    let circles = format!(
+        "struct X {{ }}\n\nstruct W[T] {{ x: T }}\n\ninterface I[A, B, C, D, E] {{ }}\n\nimpl[T, S] I[T, T, T, S, S] for X {{ }}\n\nimpl[U, V] I[V, U, {}, V, {}] for X {{ }}",
+        w(300, "U"),
+        w(301, "V")
+    );
+    accepted(&circles);
+    assert_eq!(verify_with_steps(&module(&circles), 10_000), Ok(()));
+    // все переменные равны одной: у каждой следующей путь к ней был бы длиннее
+    let equal = |n: usize| {
+        format!(
+            "struct X {{ }}\n\ninterface I[A] {{ }}\n\nimpl[{}] I[({})] for X {{ }}\n\nimpl[T] I[({})] for X {{ }}",
+            list(n, &|k| format!("U{}", k)),
+            list(n, &|k| format!("U{}", k)),
+            vec!["T"; n].join(", ")
+        )
+    };
+    rejected(&equal(2000), "реализация I[(T", "(E0119)");
+    // каждая — пара следующих: путей в таком типе 2^60, а частей 60
+    let pairs = format!(
+        "struct X {{ }}\n\ninterface I[A, B] {{ }}\n\nimpl[{}] I[({}), ({})] for X {{ }}\n\nimpl[{}] I[({}), ({})] for X {{ }}",
+        list(61, &|k| format!("T{}", k)),
+        list(60, &|k| format!("T{}", k)),
+        list(61, &|k| format!("T{}", k)),
+        list(61, &|k| format!("U{}", k)),
+        list(60, &|k| format!("(U{0}, U{0})", k + 1)),
+        list(61, &|k| format!("U{}", k))
+    );
+    rejected(&pairs, "реализация I[((U1", "(E0119)");
+}
+
+/// Слова отказа ограничены, какими бы ни были имена и типы: место повторяется у каждого метода, а
+/// построенный тип бывает огромным.
+#[test]
+fn the_words_of_a_refusal_are_bounded() {
+    let list = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join(", ");
+    let long = "N".repeat(50_000);
+    let bytes = vec!["u8"; 50_000].join(", ");
+    let services = list(5000, &|k| format!("s{}", k));
+    let cases = [
+        // имя интерфейса, перечисления, типа, аргумента и службы
+        format!("interface {long} {{\n  func m(self: Self) -> i64 {{ }}\n}}"),
+        format!("enum {long} {{ A(x: i64, x: i64) }}"),
+        format!("struct {long} {{ }}\n\nfunc f(x: {long}) -> i64 {{\n  return copy x\n}}"),
+        format!("func f[{long}](x: {long}) -> i64 {{\n  return copy x\n}}"),
+        format!("func f() uses ({long}) {{ }}\n\nfunc g() {{\n  call f()\n}}"),
+        // широкий тип — в сообщении, в месте и в имени вызываемого
+        format!("func f(x: ({bytes})) -> i64 {{\n  return copy x\n}}"),
+        format!("struct W[T] {{ x: T }}\n\nimpl W[({bytes})] {{\n  func m() -> i64 {{ }}\n}}"),
+        format!("interface I {{ }}\n\nfunc f[T: I]() {{ }}\n\nfunc g() {{\n  call f[({bytes})]()\n}}"),
+        format!("struct W[T] {{ x: T }}\n\nfunc f(x: W[({bytes}), u8]) {{ }}"),
+        format!("struct W[T] {{ x: T }}\n\ntest \"t\" {{\n  x: W[({bytes})] = make W[({bytes})]()\n}}"),
+        // набор требований — в аргументе типа
+        format!("struct R[uses E] {{ x: i64 }}\n\nfunc f(x: R[uses ({services})]) -> i64 {{\n  return copy x\n}}"),
+        format!("struct R[uses E without (s7)] {{ x: i64 }}\n\nfunc f(x: R[uses ({services})]) {{ }}"),
+    ];
+    for text in cases {
+        let e = verify(&module(&text)).expect_err("отвергнут");
+        let size = (e.at.chars().count(), e.message.chars().count());
+        let start: String = text.chars().take(80).collect();
+        assert!(size.0 < 1000 && size.1 < 3000, "{:?}\n{}…", size, start);
+    }
+}
+
+/// На каком бы шаге работа ни оборвалась, вердикт тот же, что без предела, или «не хватило шагов»:
+/// недосчитанное не становится ни ответом, ни другой ошибкой.
+#[test]
+fn no_shortage_of_steps_changes_the_verdict() {
+    // тело проверяется после всех объявлений и заметило бы нехватку за них — поэтому в первой
+    // половине тел нет вовсе
+    let decls = "
+struct P { x: i64 }
+
+struct W[T] { x: T }
+
+struct Q[T: Same] { x: T }
+
+struct R[uses E] { x: i64 }
+
+interface Same { }
+
+interface Low: std.Copy { }
+
+interface High: Low { }
+
+impl[T: High] Low for T { }
+
+impl[uses E without (log)] Same for R[uses (E)] { }
+
+impl[A: Same] Same for (A, i64) { }
+";
+    let code = "
+func same[T: Same](x: T) { }
+
+func eq[T: std.Eq](x: T) uses ((T as std.Eq).eq) { }
+
+impl[uses E without (log, suspend)] std.Eq for R[uses (E)] {
+  func eq(self: R[uses (E)], other: R[uses (E)]) -> bool uses (E) {
+    return const true
+  }
+}
+";
+    // неверное — в конце модуля: что проверяется последним, то последним и обрывается
+    let bare = [
+        ("impl High for P { }", false),
+        ("impl std.Copy for P { }\n\nimpl High for P { }", true),
+        (
+            "impl[T: std.Copy] std.Copy for W[T] { }\n\nimpl[T: Low] High for W[T] { }",
+            true,
+        ),
+        (
+            "impl[T: std.Copy] std.Copy for W[T] { }\n\nimpl[T: Same] High for W[T] { }",
+            false,
+        ),
+        ("impl[T] std.Copy for W[T] { }", false),
+        (
+            "impl[T: std.Copy] std.Copy for W[T] { }\n\nimpl std.Copy for W[P] { }",
+            false,
+        ),
+        ("struct Last { x: Q[W[P]] }", false),
+        ("struct Last { x: Q[R[uses (log)]] }", false),
+        ("struct Last { x: Q[(R[uses (net)], i64)] }", true),
+        ("interface B: Same { }\n\nimpl[T] B for (T, i64) { }", false),
+        (
+            "interface B {\n  func m(self: Self, x: Q[(P, i64)])\n}",
+            false,
+        ),
+        (
+            "interface B[T: Same] { }\n\ninterface C[T: High]: B[T] { }",
+            false,
+        ),
+        (
+            "interface B[T: Same] { }\n\ninterface C: B[(R[uses (net)], i64)] { }",
+            true,
+        ),
+    ];
+    let full = [
+        (
+            "interface B {
+  func m[T: std.Eq](self: Self, x: T) uses ((T as std.Eq).eq) without (log)
+}
+
+impl B for P {
+  func m[T: std.Eq](self: P, x: T) uses ((T as std.Eq).eq, net) without (log) { }
+}",
+            false,
+        ),
+        ("test \"t\" {\n  local a: Q[(R[uses (net)], i64)]\n}", true),
+        ("test \"t\" {\n  local a: Q[(R[uses (log)], i64)]\n}", false),
+        (
+            "func f(x: (R[uses (net)], i64)) uses (net) {\n  call eq[(R[uses (net)], i64)](borrow x)\n}",
+            true,
+        ),
+        (
+            "func f(x: (R[uses (net)], i64)) {\n  call eq[(R[uses (net)], i64)](borrow x)\n}",
+            false,
+        ),
+        (
+            "func f(x: ((P, i64), i64)) {\n  call same[((P, i64), i64)](borrow x)\n}",
+            false,
+        ),
+        (
+            "func f(x: W[W[W[i64]]] take) {\n  y: W[W[W[i64]]] = move x\n  drop y\n}",
+            true,
+        ),
+    ];
+    let bare = bare.map(|(end, ok)| (format!("{}\n{}", decls, end), ok));
+    let full = full.map(|(end, ok)| (format!("{}{}\n{}", decls, code, end), ok));
+    for (text, ok) in bare.iter().chain(&full) {
+        let m = module(text);
+        let verdict = verify(&m);
+        assert_eq!(verdict.is_ok(), *ok, "{:?}\n{}", verdict, text);
+        let mut steps = 0;
+        loop {
+            match verify_with_steps(&m, steps) {
+                r if r == verdict => break,
+                Err(e) if e.message.contains("не хватило шагов") => steps += 1,
+                r => panic!(
+                    "шагов {}: {:?}, а без предела {:?}\n{}",
+                    steps, r, verdict, text
+                ),
+            }
+        }
+        assert!(steps > 0, "{}", text);
+    }
 }
 
 /// `Eq` и `Ord` у кортежей и массивов — по элементам, как простота; у `()`, дробных и `bool`
@@ -2774,17 +3073,18 @@ fn every_single_spoil_of_generic_ir_is_rejected() {
         args: Vec::new(),
     };
 
-    // пропущенный пункт требований, в том числе `crash`; у двух функций тело пусто
+    // пропущенный пункт требований, в том числе `crash`; у трёх функций тело пусто
     let (total, passed) = spoil_each(&m, &|s, k| match s {
         Site::Uses(u) if k < u.len() => Some(format!("без {:?}", u.remove(k))),
         _ => None,
     });
-    assert_eq!(total, 24);
+    assert_eq!(total, 27);
     assert_eq!(
         passed,
         [
             "функция wait: без Var(\"E\")",
-            "функция quick: без Var(\"F\")"
+            "функция quick: без Var(\"F\")",
+            "функция tick: без Name(\"suspend\")",
         ]
     );
 
@@ -2796,7 +3096,7 @@ fn every_single_spoil_of_generic_ir_is_rejected() {
         }
         _ => None,
     });
-    assert_eq!((total, passed.len()), (1, 0));
+    assert_eq!((total, passed.len()), (7, 0));
 
     // чужой аргумент типа и лишний пункт в наборе — в каждом записанном типе, `make` и вызове
     let (total, passed) = spoil_each(&m, &|s, k| match s {
@@ -2810,7 +3110,7 @@ fn every_single_spoil_of_generic_ir_is_rejected() {
         }
         _ => None,
     });
-    assert_eq!((total, passed.len()), (251, 0), "{:#?}", passed);
+    assert_eq!((total, passed.len()), (263, 0), "{:#?}", passed);
 
     // недостающее ограничение; три ограничения лишь сужают применение, и без них IR верен
     let (total, passed) = spoil_each(&m, &|s, k| match s {
@@ -2835,7 +3135,7 @@ fn every_single_spoil_of_generic_ir_is_rejected() {
         }
         _ => None,
     });
-    assert_eq!((total, passed.len()), (30, 0), "{:#?}", passed);
+    assert_eq!((total, passed.len()), (31, 0), "{:#?}", passed);
 
     // недостающий требуемый интерфейс
     let mut total = 0;
@@ -2863,7 +3163,7 @@ fn every_single_spoil_of_generic_ir_is_rejected() {
         },
         _ => None,
     });
-    assert_eq!(total, 78);
+    assert_eq!(total, 85);
     assert_eq!(passed, ["функция dup › 2: copy t0"]);
 
     // объявления: каждое нужно, а реализация, записанная дважды, пересекается сама с собой

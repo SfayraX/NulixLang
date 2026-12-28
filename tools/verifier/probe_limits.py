@@ -469,6 +469,69 @@ def gen_general_heads(n):
     return "\n".join(s)
 
 
+# Находки независимого ревью части 3 шага 4: здесь время или память росли квадратом. Произведения
+# других размеров проверяет `probe_pairs.py`.
+
+
+def gen_circular_vars(n):
+    # две реализации, где переменные ведут друг в друга по кругам длины n и n + 1
+    w = lambda k, t: "W[" * k + t + "]" * k
+    return ("ir 1\n\nstruct X { x: i64 }\n\nstruct W[T] { x: T }\n\ninterface I[A, B, C, D, E] { }\n\n"
+            "impl[T, S] I[T, T, T, S, S] for X { }\n\n"
+            f"impl[U, V] I[V, U, {w(n, 'U')}, V, {w(n + 1, 'V')}] for X {{ }}\n")
+
+
+def gen_tests_call_uses(n):
+    # n тестов зовут функцию с n службами
+    s = [f"ir 1\n\nfunc f() uses ({', '.join(f's{i}' for i in range(n))}) {{ }}\n"]
+    s += [f'test "t{i}" {{\n  call f()\n}}\n' for i in range(n)]
+    return "\n".join(s)
+
+
+def gen_long_name(n):
+    # n методов по умолчанию у интерфейса с именем в 30n знаков
+    s = [f"ir 1\n\ninterface {'N' * (30 * n)} {{"] + [f"  func m{i}(self: Self) {{ }}" for i in range(n)]
+    return "\n".join(s) + "\n}\n"
+
+
+def gen_deep_impl(n):
+    # реализация для типа, вложенного n раз
+    t = "W[" * n + "i64" + "]" * n
+    return f"ir 1\n\nstruct W[T] {{ x: T }}\n\ninterface I {{ }}\n\nimpl I for {t} {{ }}\n"
+
+
+def gen_deep_error(n):
+    # ошибка в самой глубине типа: её не повторяет каждый уровень
+    return gen_deep_impl(n).replace("[i64]", "[Nowhere]")
+
+
+def gen_wide_set_in_message(n):
+    # набор из n служб стоит в типе n раз, и тип попадает в сообщение
+    return ("ir 1\n\nstruct A[" + ", ".join(f"uses E{i}" for i in range(n)) + "] { x: i64 }\n\nfunc g[uses E](a: A["
+            + ", ".join(["uses (E)"] * n) + "]) { }\n\nfunc f() {\n  call g[uses ("
+            + ", ".join(f"s{i}" for i in range(n)) + ")](const 1)\n}\n")
+
+
+def gen_wide_inherent(n):
+    # n собственных методов у типа шириной n
+    return ("ir 1\n\nstruct X[T] { x: T }\n\nimpl X[(" + ", ".join(["i64"] * n) + ")] {\n"
+            + "".join(f"  func m{i}() {{ }}\n" for i in range(n)) + "}\n")
+
+
+def gen_self_args(n):
+    # тип шириной n стоит в аргументах интерфейса n раз
+    return ("ir 1\n\ninterface I[" + ", ".join(f"A{i}" for i in range(n)) + "] { }\n\nimpl I["
+            + ", ".join(["Self"] * n) + "] for (" + ", ".join(["i64"] * n) + ") { }\n")
+
+
+def gen_vars_and_bans(n):
+    # n переменных в требованиях против n переменных в запретах
+    e, f = [f"E{i}" for i in range(n)], [f"F{i}" for i in range(n)]
+    ps, args = ", ".join("uses " + x for x in e + f), ", ".join(f"uses ({x})" for x in e + f)
+    sig = f"uses ({', '.join(e)}) without ({', '.join(f)})"
+    return f"ir 1\n\nfunc f[{ps}]() {sig} {{ }}\n\nfunc g[{ps}]() {sig} {{\n  await call f[{args}]()\n}}\n"
+
+
 PROBES = [
     ("вложенные if", [1000, 2000, 3000, 4000, 6000, 10000, 50000, 200000], gen_nested_if),
     ("вложенные циклы", [500, 2000], gen_nested_loop),
@@ -511,11 +574,20 @@ PROBES = [
     ("методы по умолчанию", [5000, 20000], gen_defaults),
     ("много требований", [5000, 20000], gen_many_reqs),
     ("переменная требований подряд", [10000, 40000], gen_req_variables),
+    ("переменные по кругу", [10000, 40000], gen_circular_vars),
+    ("тесты и службы", [20000, 80000], gen_tests_call_uses),
+    ("длинное имя", [4000, 16000], gen_long_name),
+    ("реализация для глубокого типа", [17500, 70000], gen_deep_impl),
+    ("ошибка в глубине типа", [17500, 70000], gen_deep_error),
     # эти модули обрывает бюджет шагов
     ("бюджет: общие заголовки", [2000, 8000], gen_general_heads),
     ("бюджет: поиск удваивается", [20, 100], gen_doubling_search),
     ("бюджет: требуемые удваиваются", [20, 2000], gen_doubling_supers),
     ("бюджет: широкие подстановки", [3000, 12000], gen_wide_instances),
+    ("бюджет: набор в сообщении", [3000, 12000], gen_wide_set_in_message),
+    ("бюджет: методы широкого типа", [4000, 16000], gen_wide_inherent),
+    ("бюджет: Self в аргументах", [5000, 20000], gen_self_args),
+    ("бюджет: переменные и запреты", [4000, 16000], gen_vars_and_bans),
 ]
 
 

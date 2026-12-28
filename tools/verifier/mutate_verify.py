@@ -18,15 +18,17 @@
 правкой делает копию `….orig` и при обрыве восстанавливает её при следующем запуске):
     python3 tools/verifier/mutate_verify.py checks
     python3 tools/verifier/mutate_verify.py operators --file compiler/src/verify/decls.rs
-Без --file берутся все три файла, --lines ограничивает строки одного файла, например изменённые. Если оболочка ограничивает
-время, задайте --budget СЕКУНД: скрипт остановится, сохранит прогресс в файл состояния и продолжит при
-повторном запуске той же командой. Прогон детерминирован: перебираются все кандидаты по порядку строк.
+Без --file берутся все три файла, --lines ограничивает строки одного файла, например изменённые. Если
+оболочка ограничивает время, задайте --budget СЕКУНД: скрипт остановится, сохранит прогресс в файл
+состояния и продолжит при повторном запуске той же командой. Прогон детерминирован: перебираются все
+кандидаты по порядку строк.
 """
 import argparse
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -40,7 +42,6 @@ OPS = [(" && ", " || "), (" || ", " && "), (" == ", " != "), (" != ", " == "),
 def fails(lines, i):
     """Возвращает ли тело, которое начинается после строки `i`, ошибку."""
     body = " ".join(x.strip() for x in lines[i + 1:i + 7])
-    body = re.sub(r"^self\.settled\(.*?\)\?; ", "", body)
     cut = re.split(r"[;}]", body)[0]
     return re.search(r"return (Some\()?(self\.fail|decl_err|Err)\(|return self\.(no_answer|too_deep)\(", cut)
 
@@ -76,12 +77,15 @@ def cands_operators(lines):
 
 
 def run(cmd, crate, timeout):
+    p = subprocess.Popen(cmd, shell=True, cwd=crate, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, start_new_session=True)
     try:
-        r = subprocess.run(cmd, shell=True, cwd=crate, capture_output=True, text=True, timeout=timeout)
+        out = "\n".join(p.communicate(timeout=timeout))
     except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)  # вместе с зависшим тестом: он в той же группе процессов
+        p.communicate()
         return "убит", ""  # тесты зависли — правка замечена
-    out = r.stdout + "\n" + r.stderr
-    if r.returncode == 0:
+    if p.returncode == 0:
         return "ВЫЖИЛ", out  # собралось, и все тесты прошли
     if "could not compile" in out or "error[" in out:
         return "не собралось", out

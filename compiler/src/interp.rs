@@ -73,9 +73,9 @@ pub enum Stop {
     InvalidIr(String),
     /// Исчерпан бюджет шагов.
     OutOfSteps,
-    /// Предел самого интерпретатора: поиск реализаций глубже `SEARCH_DEPTH` уровней или тип
-    /// больше `TYPE_NODES` узлов. IR при этом правильный: проверщик ищет по записанным
-    /// ограничениям, а типы с аргументами строит только исполнение.
+    /// Предел самого интерпретатора: поиск реализаций глубже `SEARCH_DEPTH` уровней, тип больше
+    /// `TYPE_NODES` узлов или глубже `TYPE_LEVELS` уровней. IR при этом правильный: проверщик
+    /// ищет по записанным ограничениям, а типы с аргументами строит только исполнение.
     Limit(String),
     /// Задача отменена тестовым крючком на n-м `await` (`call_cancelled_at`): что уничтожено,
     /// по порядку, — `функция: end заём` и `функция: drop переменная`.
@@ -123,7 +123,7 @@ fn over_limit<T>(message: String) -> Result<T, Stop> {
 // ───────── входы ─────────
 
 /// Стек потока интерпретатора. Рекурсия идёт по вызовам и по вложенности блоков в каждом вызове,
-/// а уровень блока стоит до 1,3 КБ стека в выпускной сборке и около 10 КБ в отладочной
+/// а уровень блока стоит до 1,3 КБ стека в выпускной сборке и около 12 КБ в отладочной
 /// (`ir-core.md`, «Тесты и пределы»). Стек берётся по программе: глубина вызовов на наибольшую
 /// вложенность блоков, с запасом — у программ с обобщениями и на поиск реализаций, — но не
 /// меньше `STACK_BYTES` и не больше `INTERP_STACK_MAX`.
@@ -592,6 +592,26 @@ pub fn eval_conv(from: Scalar, to: Scalar, v: &Value) -> Result<Value, Stop> {
 
 // ───────── модуль ─────────
 
+/// Мера построенного подстановкой: сколько узлов ещё можно построить и до какого уровня
+/// вложенности дошло.
+struct Room {
+    left: u64,
+    deepest: usize,
+}
+
+impl Room {
+    fn new(left: u64) -> Self {
+        Room { left, deepest: 0 }
+    }
+
+    /// На уровень `level` встаёт то, в чём столько узлов и уровней.
+    fn take(&mut self, (nodes, levels): Size, level: usize) -> Option<()> {
+        self.left = self.left.checked_sub(nodes)?;
+        self.deepest = self.deepest.max(level + levels - 1);
+        Some(())
+    }
+}
+
 /// Подстановка в кадре обобщённого кода (шаг 4): аргументы параметров типов и переменных
 /// требований, а у метода — тип `Self`. У кадра без обобщений она пуста, и типы берутся как
 /// записаны.
@@ -609,14 +629,12 @@ impl Subst {
 
     /// Параметр, которого в подстановке нет, остаётся параметром: его отвергнет `check_type`.
     fn apply(&self, t: &Type) -> Type {
-        let mut unlimited = u64::MAX;
-        self.apply_in(t, &mut unlimited)
+        self.apply_in(t, 1, &mut Room::new(u64::MAX))
             .expect("без предела тип строится всегда")
     }
 
     fn args(&self, args: &[GenArg]) -> Vec<GenArg> {
-        let mut unlimited = u64::MAX;
-        self.args_in(args, &mut unlimited)
+        self.args_in(args, 1, &mut Room::new(u64::MAX))
             .expect("без предела аргументы строятся всегда")
     }
 
@@ -631,32 +649,33 @@ impl Subst {
     /// убираются, порядок первого появления сохраняется. Наборы — множества: сравнивает их
     /// `same_set`.
     fn reqs(&self, r: &[Req]) -> Vec<Req> {
-        let mut unlimited = u64::MAX;
-        self.reqs_in(r, &mut unlimited)
+        self.reqs_in(r, 1, &mut Room::new(u64::MAX))
             .expect("без предела набор строится всегда")
     }
 
-    /// `apply`, где каждый построенный узел списывается с `left`. Если узлов не хватает, тип
-    /// дальше не строится — `None`: так подстановка не займёт памяти больше бюджета.
-    fn apply_in(&self, t: &Type, left: &mut u64) -> Option<Type> {
+    /// `apply`, где каждый построенный узел списывается с `room`; `level` — на каком уровне
+    /// вложенности тип встаёт. Если узлов не хватает, тип дальше не строится — `None`: так
+    /// подстановка не займёт памяти больше бюджета.
+    fn apply_in(&self, t: &Type, level: usize, room: &mut Room) -> Option<Type> {
         let bound = match t {
             Type::Param(n) => self.types.get(n),
             Type::SelfType => self.self_ty.as_ref(),
             _ => None,
         };
         if let Some(b) = bound {
-            *left = left.checked_sub(type_nodes(b))?;
+            room.take(type_size(b), level)?;
             return Some(b.clone());
         }
-        *left = left.checked_sub(1)?;
+        room.take(NODE, level)?;
+        let inner = level + 1;
         Some(match t {
-            Type::Named(n, args) => Type::Named(n.clone(), self.args_in(args, left)?),
+            Type::Named(n, args) => Type::Named(n.clone(), self.args_in(args, inner, room)?),
             Type::Tuple(ts) => Type::Tuple(
                 ts.iter()
-                    .map(|t| self.apply_in(t, left))
+                    .map(|t| self.apply_in(t, inner, room))
                     .collect::<Option<_>>()?,
             ),
-            Type::Array(t, n) => Type::Array(Box::new(self.apply_in(t, left)?), *n),
+            Type::Array(t, n) => Type::Array(Box::new(self.apply_in(t, inner, room)?), *n),
             Type::Ref {
                 mutable,
                 source,
@@ -664,58 +683,58 @@ impl Subst {
             } => Type::Ref {
                 mutable: *mutable,
                 source: source.clone(),
-                target: Box::new(self.apply_in(target, left)?),
+                target: Box::new(self.apply_in(target, inner, room)?),
             },
             Type::Scalar(_) | Type::Unit | Type::Param(_) | Type::SelfType => t.clone(),
         })
     }
 
-    fn args_in(&self, args: &[GenArg], left: &mut u64) -> Option<Vec<GenArg>> {
+    fn args_in(&self, args: &[GenArg], level: usize, room: &mut Room) -> Option<Vec<GenArg>> {
         args.iter()
             .map(|a| {
                 Some(match a {
-                    GenArg::Type(t) => GenArg::Type(self.apply_in(t, left)?),
-                    GenArg::Reqs(r) => GenArg::Reqs(self.reqs_in(r, left)?),
+                    GenArg::Type(t) => GenArg::Type(self.apply_in(t, level, room)?),
+                    GenArg::Reqs(r) => GenArg::Reqs(self.reqs_in(r, level, room)?),
                 })
             })
             .collect()
     }
 
-    fn reqs_in(&self, r: &[Req], left: &mut u64) -> Option<Vec<Req>> {
-        fn add(out: &mut Vec<Req>, q: Req, left: &mut u64) -> Option<()> {
+    fn reqs_in(&self, r: &[Req], level: usize, room: &mut Room) -> Option<Vec<Req>> {
+        let add = |out: &mut Vec<Req>, q: Req, room: &mut Room| {
             if !out.iter().any(|x| same_req(x, &q)) {
-                *left = left.checked_sub(req_nodes(&q))?;
+                room.take(req_size(&q), level)?;
                 out.push(q);
             }
             Some(())
-        }
+        };
         let mut out = Vec::new();
         for q in r {
             match q {
                 Req::Var(v) => match self.reqs.get(v) {
                     Some(set) => {
                         for x in set {
-                            add(&mut out, x.clone(), left)?;
+                            add(&mut out, x.clone(), room)?;
                         }
                     }
-                    None => add(&mut out, q.clone(), left)?,
+                    None => add(&mut out, q.clone(), room)?,
                 },
                 Req::Method { ty, iface, method } => {
                     let q = Req::Method {
-                        ty: self.apply_in(ty, left)?,
+                        ty: self.apply_in(ty, level + 1, room)?,
                         iface: IfaceRef {
                             name: iface.name.clone(),
-                            args: self.args_in(&iface.args, left)?,
+                            args: self.args_in(&iface.args, level + 1, room)?,
                         },
                         method: method.clone(),
                     };
                     // узлы пункта уже списаны, пока он строился
                     if !out.iter().any(|x| same_req(x, &q)) {
-                        *left = left.checked_sub(1)?;
+                        room.take(NODE, level)?;
                         out.push(q);
                     }
                 }
-                Req::Name(_) | Req::Crash => add(&mut out, q.clone(), left)?,
+                Req::Name(_) | Req::Crash => add(&mut out, q.clone(), room)?,
             }
         }
         Some(out)
@@ -1010,30 +1029,48 @@ fn req_has_params(q: &Req) -> bool {
     }
 }
 
-/// Узлы типа: он сам, его части и пункты наборов требований — мера работы подстановки для
-/// бюджета шагов.
-fn type_nodes(t: &Type) -> u64 {
+/// Узлы и уровни вложенности. Узлы — сам тип, его части и пункты наборов требований — мера работы
+/// подстановки для бюджета шагов.
+type Size = (u64, usize);
+
+/// Узел без частей.
+const NODE: Size = (1, 1);
+
+fn type_size(t: &Type) -> Size {
     match t {
-        Type::Scalar(_) | Type::Unit | Type::Param(_) | Type::SelfType => 1,
-        Type::Tuple(ts) => 1 + ts.iter().map(type_nodes).sum::<u64>(),
-        Type::Array(t, _) | Type::Ref { target: t, .. } => 1 + type_nodes(t),
-        Type::Named(_, args) => 1 + args_nodes(args),
+        Type::Scalar(_) | Type::Unit | Type::Param(_) | Type::SelfType => NODE,
+        Type::Tuple(ts) => over(ts.iter().map(type_size)),
+        Type::Array(t, _) | Type::Ref { target: t, .. } => over([type_size(t)]),
+        Type::Named(_, args) => over(args.iter().map(arg_size)),
     }
 }
 
-fn args_nodes(args: &[GenArg]) -> u64 {
-    args.iter()
-        .map(|a| match a {
-            GenArg::Type(t) => type_nodes(t),
-            GenArg::Reqs(r) => r.iter().map(req_nodes).sum(),
-        })
-        .sum()
+/// Узел над такими частями.
+fn over(parts: impl IntoIterator<Item = Size>) -> Size {
+    let (nodes, levels) = beside(parts);
+    (nodes + 1, levels + 1)
 }
 
-fn req_nodes(q: &Req) -> u64 {
+/// Такие части рядом.
+fn beside(parts: impl IntoIterator<Item = Size>) -> Size {
+    parts
+        .into_iter()
+        .fold((0, 0), |all, part| (all.0 + part.0, all.1.max(part.1)))
+}
+
+fn arg_size(a: &GenArg) -> Size {
+    match a {
+        GenArg::Type(t) => type_size(t),
+        GenArg::Reqs(r) => beside(r.iter().map(req_size)),
+    }
+}
+
+fn req_size(q: &Req) -> Size {
     match q {
-        Req::Method { ty, iface, .. } => 1 + type_nodes(ty) + args_nodes(&iface.args),
-        Req::Name(_) | Req::Crash | Req::Var(_) => 1,
+        Req::Method { ty, iface, .. } => {
+            over(std::iter::once(type_size(ty)).chain(iface.args.iter().map(arg_size)))
+        }
+        Req::Name(_) | Req::Crash | Req::Var(_) => NODE,
     }
 }
 
@@ -1054,6 +1091,17 @@ enum Lookup<'m> {
     Unmet(String),
 }
 
+/// Запомненный итог поиска реализации.
+struct Known<'m> {
+    lookup: Lookup<'m>,
+    /// Сколько уровней поиска на него нужно: предел глубины не зависит от того, что запомнено
+    /// раньше.
+    levels: usize,
+    /// Спрашивала ли об этом сама программа, а не поиск по дороге к другому: спрошенное
+    /// проверяется (`check_found`).
+    asked: bool,
+}
+
 /// Модуль прелюдии.
 fn std() -> Result<&'static Module, Stop> {
     ir_text::prelude().or_else(invalid)
@@ -1072,9 +1120,8 @@ struct Program<'m> {
     /// Собственные методы типов.
     inherent: Vec<&'m ImplDecl>,
     /// Найденные реализации: интерфейс с аргументами и тип — что найдено («найденное
-    /// запоминает», план, раздел 4) и сколько уровней поиска на это нужно: предел глубины не
-    /// зависит от того, что запомнено раньше.
-    found: RefCell<HashMap<Sought, (Lookup<'m>, usize)>>,
+    /// запоминает», план, раздел 4).
+    found: RefCell<HashMap<Sought, Known<'m>>>,
     /// Что ищется сейчас: поиск, который требует сам себя, — неверный IR.
     searching: RefCell<HashSet<Sought>>,
     /// Искомое, с которого поиск начался, — для сообщений.
@@ -1083,7 +1130,7 @@ struct Program<'m> {
     level: Cell<usize>,
     /// Самый глубокий уровень, до которого он доходил.
     reach: Cell<usize>,
-    /// Найденные реализации, у которых ещё не проверено, что тип реализует и требуемые
+    /// Спрошенное и найденное, у которого ещё не проверено, что тип реализует и требуемые
     /// интерфейсы, а у `std.Copy` — что части простые (`check_found`).
     unchecked: RefCell<Vec<Sought>>,
     /// Идёт ли эта проверка.
@@ -1115,6 +1162,11 @@ type Sought = Rc<(IfaceRef, Type)>;
 /// Предел узлов одного типа, построенного подстановкой, как у rustc предел длины типа;
 /// превышение — `Stop::Limit`. Действует и там, где бюджета шагов нет, — в `nulixc run`.
 const TYPE_NODES: u64 = 1 << 20;
+
+/// Предел вложенности такого типа — тоже `Stop::Limit`. Обход типа рекурсивный, а полиморфная
+/// рекурсия растит тип с каждым вызовом: уровень стоит до 0,7 КБ стека в выпускной сборке и до
+/// 7 КБ в отладочной, запас `stack_for` на поиск реализаций и этот предел выдерживает вместе.
+const TYPE_LEVELS: usize = 4096;
 
 fn payload_types(p: &Payload) -> Vec<&Type> {
     match p {
@@ -1358,32 +1410,33 @@ impl<'m> Program<'m> {
     }
 
     /// Строит подстановкой то, чьи узлы списываются с бюджета по ходу: если шагов не хватит или
-    /// узлов больше `TYPE_NODES`, строить дальше не нужно, и память не растёт.
-    fn within<T>(&self, build: impl FnOnce(&mut u64) -> Option<T>) -> Result<T, Stop> {
+    /// узлов больше `TYPE_NODES`, строить дальше не нужно, и память не растёт. Глубже
+    /// `TYPE_LEVELS` построенное не идёт дальше.
+    fn within<T>(&self, build: impl FnOnce(&mut Room) -> Option<T>) -> Result<T, Stop> {
         let steps = self.steps.get();
         let limit = steps.min(TYPE_NODES);
-        let mut left = limit;
-        match build(&mut left) {
-            Some(built) => {
-                self.steps.set(steps - (limit - left));
-                Ok(built)
+        let mut room = Room::new(limit);
+        let built = build(&mut room);
+        let beyond = match built {
+            Some(built) if room.deepest <= TYPE_LEVELS => {
+                self.steps.set(steps - (limit - room.left));
+                return Ok(built);
             }
+            Some(_) => format!("глубже {} уровней", TYPE_LEVELS),
             None if steps <= TYPE_NODES => {
                 self.steps.set(0);
-                Err(Stop::OutOfSteps)
+                return Err(Stop::OutOfSteps);
             }
-            None => match self.root.borrow().as_deref() {
-                Some((i, t)) => over_limit(format!(
-                    "поиск реализации {} для {} строит тип больше {} узлов",
-                    ir_text::iface_ref(i),
-                    ir_text::ty(t),
-                    TYPE_NODES
-                )),
-                None => over_limit(format!(
-                    "подстановка строит тип больше {} узлов",
-                    TYPE_NODES
-                )),
-            },
+            None => format!("больше {} узлов", TYPE_NODES),
+        };
+        match self.root.borrow().as_deref() {
+            Some((i, t)) => over_limit(format!(
+                "поиск реализации {} для {} строит тип {}",
+                ir_text::iface_ref(i),
+                ir_text::ty(t),
+                beyond
+            )),
+            None => over_limit(format!("подстановка строит тип {}", beyond)),
         }
     }
 
@@ -1392,7 +1445,7 @@ impl<'m> Program<'m> {
         if sub.is_empty() || !has_params(t) {
             return Ok(Cow::Borrowed(t));
         }
-        self.within(|left| sub.apply_in(t, left)).map(Cow::Owned)
+        self.within(|room| sub.apply_in(t, 1, room)).map(Cow::Owned)
     }
 
     /// Аргументы обобщения после подстановки; построенное — шаги бюджета.
@@ -1400,7 +1453,8 @@ impl<'m> Program<'m> {
         if sub.is_empty() || !args_have_params(args) {
             return Ok(Cow::Borrowed(args));
         }
-        self.within(|left| sub.args_in(args, left)).map(Cow::Owned)
+        self.within(|room| sub.args_in(args, 1, room))
+            .map(Cow::Owned)
     }
 
     fn subst_iface<'a>(&self, sub: &Subst, i: &'a IfaceRef) -> Result<Cow<'a, IfaceRef>, Stop> {
@@ -1451,7 +1505,7 @@ impl<'m> Program<'m> {
                         }
                     }
                     if bounded {
-                        self.charge(type_nodes(t))?;
+                        self.charge(type_size(t).0)?;
                         let s = bind(g, args, &TypeWhat(t))?;
                         self.check_bounds(g, &s, &TypeWhat(t))?;
                         self.well_formed.borrow_mut().insert(t.clone());
@@ -1635,7 +1689,7 @@ impl<'m> Program<'m> {
                     let Some(set) = s.reqs.get(name) else {
                         return Ok(Some(format!("у переменной {} нет аргумента", name)));
                     };
-                    let without = self.within(|left| s.reqs_in(without, left))?;
+                    let without = self.within(|room| s.reqs_in(without, 1, room))?;
                     let banned = |q: &&Req| without.iter().any(|w| same_req(w, q));
                     match set.iter().find(banned) {
                         Some(q) => {
@@ -1687,7 +1741,8 @@ impl<'m> Program<'m> {
         find: impl FnOnce() -> Result<T, Stop>,
     ) -> Result<(T, usize), Stop> {
         // искомое живёт в ключе, в подстановке реализации и как Self — это тоже шаги
-        self.charge(3 * (args_nodes(&key.0.args) + type_nodes(&key.1)))?;
+        let (nodes, _) = beside(key.0.args.iter().map(arg_size).chain([type_size(&key.1)]));
+        self.charge(3 * nodes)?;
         if self.searching.borrow().contains(key) {
             return invalid(format!(
                 "поиск реализации {} для {} требует сам себя",
@@ -1746,7 +1801,8 @@ impl<'m> Program<'m> {
     /// заголовок совпадает с ними при подстановке её параметров; две подходящие — неверный IR
     /// (решение 2), как и параметр реализации, который не получил аргумента. Если ограничение
     /// подошедшей не выполнено, тип интерфейс не реализует. Глубина поиска ограничена
-    /// (`SEARCH_DEPTH`); итог запоминается, а найденное проверяет `check_found`.
+    /// (`SEARCH_DEPTH`); итог запоминается, а найденное для самой программы проверяет
+    /// `check_found`.
     fn find_impl(&self, iface: &IfaceRef, t: &Type) -> Result<Lookup<'m>, Stop> {
         let candidates = match self.impls.get(iface.name.as_str()) {
             Some(c) => c,
@@ -1757,28 +1813,43 @@ impl<'m> Program<'m> {
             return Ok(Lookup::Missing);
         }
         let key = Rc::new((iface.clone(), t.clone()));
-        let known = self.found.borrow().get(&key).cloned();
-        if let Some((lookup, levels)) = known {
-            self.known_search(levels)?;
-            return Ok(lookup);
+        let asks = self.level.get() == 0;
+        let known = self.found.borrow_mut().get_mut(&key).map(|k| {
+            let new = asks && !k.asked;
+            k.asked |= asks;
+            (k.lookup.clone(), k.levels, new)
+        });
+        let (lookup, new) = match known {
+            Some((lookup, levels, new)) => {
+                self.known_search(levels)?;
+                (lookup, new)
+            }
+            None => {
+                let (lookup, levels) =
+                    self.in_search(&key, || self.search(iface, t, candidates))?;
+                let known = Known {
+                    lookup: lookup.clone(),
+                    levels,
+                    asked: asks,
+                };
+                self.found.borrow_mut().insert(key.clone(), known);
+                (lookup, asks)
+            }
+        };
+        if new && matches!(lookup, Lookup::Found(_)) {
+            self.unchecked.borrow_mut().push(key);
+            self.check_found()?;
         }
-        let (lookup, levels) = self.in_search(&key, || self.search(iface, t, candidates))?;
-        if let Lookup::Found(_) = lookup {
-            self.unchecked.borrow_mut().push(key.clone());
-        }
-        self.found
-            .borrow_mut()
-            .insert(key, (lookup.clone(), levels));
-        self.check_found()?;
         Ok(lookup)
     }
 
-    /// Проверяет найденные реализации: тип реализует и интерфейсы, которые требует найденный
-    /// (E0277), а у реализации `Copy` части типа простые (E0204) — иначе IR неверен. Проверка
-    /// ждёт конца внешнего поиска: внутри него требуемый интерфейс бывает тем, который как раз
-    /// ищется, — `impl[T: Complete] Partial for T`, где `Complete` требует `Partial`.
+    /// Проверяет найденное для программы, когда поиск кончился: тип реализует и интерфейсы, которые
+    /// требует найденный (E0277), а у реализации `Copy` части типа простые (E0204) — иначе IR
+    /// неверен. О них программа тем самым спрашивает тоже, а о найденном по дороге к ним — нет: у
+    /// `P[X]`, который требует `Q[W[X]]`, и `impl[X, T: P[X]] Q[X] for T` верная программа
+    /// проверялась бы без конца.
     fn check_found(&self) -> Result<(), Stop> {
-        if self.level.get() > 0 || self.checking.replace(true) {
+        if self.checking.replace(true) {
             return Ok(());
         }
         let mut out = Ok(());
@@ -3231,7 +3302,13 @@ impl<'p, 'm> Machine<'p, 'm> {
                 continue;
             }
             let owned = match (&var.mode, &var.slot) {
-                (None | Some(Mode::Take), Some(v)) => self.prog.owns(v, &var.ty)?,
+                (None | Some(Mode::Take), Some(v)) => match self.prog.owns(v, &var.ty) {
+                    // о простоте значения здесь спрашивают впервые: проверщик судил о типе с
+                    // параметрами и простым его не нашёл, а у типа с аргументами ответа может и
+                    // не быть — поиск требует сам себя
+                    Err(Stop::InvalidIr(_)) => true,
+                    owned => owned?,
+                },
                 _ => false,
             };
             if owned {
@@ -4598,5 +4675,75 @@ impl<'p, 'm> Machine<'p, 'm> {
             parent: arg.via,
         });
         Ok(Value::Ref(Ptr { loan: id, ..ptr }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Подстановка ведёт счёт того же, что получается у построенного: узлов и уровней столько же,
+    /// где бы параметр ни стоял и что бы ни было рядом.
+    #[test]
+    fn substitution_measures_what_it_builds() {
+        let named = |args: Vec<GenArg>| Type::Named("W".to_string(), args);
+        let deep = |k: usize| (0..k).fold(Type::Unit, |t, _| named(vec![GenArg::Type(t)]));
+        let method = |ty: Type, arg: Type| Req::Method {
+            ty,
+            iface: IfaceRef {
+                name: "I".to_string(),
+                args: vec![GenArg::Type(arg)],
+            },
+            method: "m".to_string(),
+        };
+        let s = Subst {
+            types: HashMap::from([("T".to_string(), deep(5))]),
+            reqs: HashMap::from([(
+                "E".to_string(),
+                vec![
+                    Req::Crash,
+                    method(deep(2), deep(7)),
+                    method(deep(8), Type::Unit),
+                ],
+            )]),
+            self_ty: Some(deep(3)),
+        };
+        let (t, unit) = (|| Type::Param("T".to_string()), || Type::Unit);
+        let set = |r: Vec<Req>| named(vec![GenArg::Reqs(r), GenArg::Type(Type::Unit)]);
+        let patterns = [
+            t(),
+            Type::SelfType,
+            deep(4),
+            Type::Tuple(vec![t(), unit(), Type::SelfType]),
+            Type::Tuple(vec![unit(), t()]),
+            Type::Tuple(vec![unit(), t(), unit()]),
+            Type::Array(Box::new(t()), 2),
+            Type::Ref {
+                mutable: false,
+                source: None,
+                target: Box::new(t()),
+            },
+            named(vec![GenArg::Type(unit()), GenArg::Type(t())]),
+            set(vec![Req::Var("E".to_string()), Req::Name("s".to_string())]),
+            set(vec![Req::Var("F".to_string())]),
+            set(vec![method(t(), unit())]),
+            set(vec![method(unit(), t()), Req::Crash]),
+        ];
+        for p in &patterns {
+            let mut room = Room::new(1000);
+            let built = s.apply_in(p, 1, &mut room).expect("узлов хватает");
+            let size = (1000 - room.left, room.deepest);
+            assert_eq!(
+                size,
+                type_size(&built),
+                "{} → {}",
+                ir_text::ty(p),
+                ir_text::ty(&built)
+            );
+            // узлов ровно столько, сколько построено: на один меньше — уже не хватает
+            let exact = s.apply_in(p, 1, &mut Room::new(size.0));
+            assert_eq!(exact.as_ref(), Some(&built));
+            assert_eq!(s.apply_in(p, 1, &mut Room::new(size.0 - 1)), None);
+        }
     }
 }

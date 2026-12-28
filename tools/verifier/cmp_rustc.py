@@ -507,13 +507,20 @@ RUSTC_TIME = 15
 
 
 def verify(exe, path, text):
+    """Почему проверщик отверг модуль; `None` — принял. Упавший проверщик ничего не отверг: сверка
+    останавливается, а модуль остаётся рядом с временными файлами."""
     with open(path, 'w', encoding='utf-8') as f:
         f.write(text)
-    out = subprocess.run([exe, path], capture_output=True, text=True).stdout
-    if 'verify: принято' in out:
+    r = subprocess.run([exe, path], capture_output=True, text=True)
+    if 'verify: принято' in r.stdout:
         return None
-    m = re.search(r'verify: отвергнуто «(.*)» за', out, re.S)
-    return m[1] if m else 'НЕ ЧИТАЕТСЯ: ' + out
+    m = re.search(r'verify: отвергнуто «(.*)» за', r.stdout, re.S)
+    if m:
+        return m[1]
+    kept = os.path.join(tempfile.gettempdir(), 'cmp_rustc_no_verdict.ir')
+    with open(kept, 'w', encoding='utf-8') as f:
+        f.write(text)
+    raise RuntimeError(f'проверщик не дал вердикта, код {r.returncode}, модуль — {kept}\n{r.stdout[-300:]}{r.stderr[-700:]}')
 
 
 def rustc(path, text, solver=()):

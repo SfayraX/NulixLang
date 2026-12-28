@@ -253,36 +253,177 @@ fn and_list(items: &[IfaceRef]) -> String {
         .join(" and ")
 }
 
+/// Запись типов и всего, что из них состоит. Пишется подряд в одну строку: тип бывает вложен
+/// глубоко, и собирать его из строк частей на каждом уровне стоило бы квадрат от глубины.
+struct Out {
+    text: String,
+    /// Сколько ещё знаков можно записать; у полной записи предела нет.
+    room: usize,
+    /// Запись не поместилась: дальше ничего не пишется.
+    cut: bool,
+}
+
+/// Сколько знаков имени, типа или вызова называют слова о месте и сообщения проверщика: запись
+/// бывает огромной, а место повторяется у каждого метода.
+const SHOWN: usize = 200;
+
+impl Out {
+    fn text(room: usize, write: impl FnOnce(&mut Out)) -> String {
+        let mut out = Out {
+            text: String::new(),
+            room,
+            cut: false,
+        };
+        write(&mut out);
+        if out.cut {
+            out.text.push('…');
+        }
+        out.text
+    }
+
+    fn put(&mut self, s: &str) {
+        if self.cut {
+            return;
+        }
+        match s.char_indices().nth(self.room) {
+            Some((end, _)) => {
+                self.text.push_str(&s[..end]);
+                self.cut = true;
+            }
+            None => {
+                self.text.push_str(s);
+                self.room -= s.chars().count();
+            }
+        }
+    }
+
+    fn list<T>(&mut self, items: &[T], write: impl Fn(&mut Out, &T)) {
+        for (k, item) in items.iter().enumerate() {
+            if self.cut {
+                return;
+            }
+            if k > 0 {
+                self.put(", ");
+            }
+            write(self, item);
+        }
+    }
+
+    fn ty(&mut self, t: &Type) {
+        if self.cut {
+            return;
+        }
+        match t {
+            Type::Scalar(s) => self.put(s.name()),
+            Type::Unit => self.put("()"),
+            Type::Tuple(items) => {
+                self.put("(");
+                self.list(items, Out::ty);
+                self.put(")");
+            }
+            Type::Array(elem, n) => {
+                self.put("Array[");
+                self.ty(elem);
+                self.put(&format!(", {}]", n));
+            }
+            Type::Named(n, args) => {
+                self.put(&type_name(n));
+                self.gen_args(args);
+            }
+            Type::Param(n) => self.put(&name(n)),
+            Type::SelfType => self.put("Self"),
+            Type::Ref {
+                mutable,
+                source,
+                target,
+            } => {
+                self.put(if *mutable { "mut ref" } else { "ref" });
+                if let Some(s) = source {
+                    self.put(&format!("({})", name(s)));
+                }
+                self.put(" ");
+                self.ty(target);
+            }
+        }
+    }
+
+    /// Аргументы обобщения `[i64, uses (fs)]`; без аргументов — ничего.
+    fn gen_args(&mut self, args: &[GenArg]) {
+        if args.is_empty() {
+            return;
+        }
+        self.put("[");
+        self.list(args, |out, a| match a {
+            GenArg::Type(t) => out.ty(t),
+            GenArg::Reqs(r) => {
+                out.put("uses (");
+                out.list(r, Out::req);
+                out.put(")");
+            }
+        });
+        self.put("]");
+    }
+
+    fn iface_ref(&mut self, r: &IfaceRef) {
+        self.put(&type_name(&r.name));
+        self.gen_args(&r.args);
+    }
+
+    fn req(&mut self, r: &Req) {
+        match r {
+            Req::Name(n) | Req::Var(n) => self.put(&name(n)),
+            Req::Crash => self.put("crash"),
+            Req::Method { ty, iface, method } => {
+                self.put("(");
+                self.ty(ty);
+                self.put(" as ");
+                self.iface_ref(iface);
+                self.put(&format!(").{}", name(method)));
+            }
+        }
+    }
+
+    /// Кого вызывают: `f[…]`, `(T).m[…]` или `(T as I).m[…]`.
+    fn callee(&mut self, c: &Callee) {
+        let args = match c {
+            Callee::Func { name: n, args } => {
+                self.put(&func_name(n));
+                args
+            }
+            Callee::Inherent { ty, method, args } => {
+                self.put("(");
+                self.ty(ty);
+                self.put(&format!(").{}", name(method)));
+                args
+            }
+            Callee::Iface {
+                ty,
+                iface,
+                method,
+                args,
+            } => {
+                self.put("(");
+                self.ty(ty);
+                self.put(" as ");
+                self.iface_ref(iface);
+                self.put(&format!(").{}", name(method)));
+                args
+            }
+        };
+        self.gen_args(args);
+    }
+}
+
 pub(crate) fn iface_ref(r: &IfaceRef) -> String {
-    format!("{}{}", type_name(&r.name), gen_args(&r.args))
+    Out::text(usize::MAX, |out| out.iface_ref(r))
 }
 
-/// Аргументы обобщения `[i64, uses (fs)]`; без аргументов — ничего.
 pub(crate) fn gen_args(a: &[GenArg]) -> String {
-    if a.is_empty() {
-        String::new()
-    } else {
-        format!("[{}]", join(a, gen_arg))
-    }
-}
-
-fn gen_arg(a: &GenArg) -> String {
-    match a {
-        GenArg::Type(t) => ty(t),
-        GenArg::Reqs(r) => format!("uses ({})", join(r, req)),
-    }
+    Out::text(usize::MAX, |out| out.gen_args(a))
 }
 
 pub(crate) fn req(r: &Req) -> String {
-    match r {
-        Req::Name(n) | Req::Var(n) => name(n),
-        Req::Crash => "crash".to_string(),
-        Req::Method {
-            ty: t,
-            iface,
-            method,
-        } => format!("({} as {}).{}", ty(t), iface_ref(iface), name(method)),
-    }
+    Out::text(usize::MAX, |out| out.req(r))
 }
 
 fn variant(v: &Variant) -> String {
@@ -302,30 +443,35 @@ fn param(p: &Param) -> String {
     format!("{}: {}{}", name(&p.name), ty(&p.ty), mode)
 }
 
-/// Тип в текстовой форме — для сообщений.
+/// Тип в текстовой форме.
 pub(crate) fn ty(t: &Type) -> String {
-    match t {
-        Type::Scalar(s) => s.name().to_string(),
-        Type::Unit => "()".to_string(),
-        Type::Tuple(items) => format!("({})", join(items, ty)),
-        Type::Array(elem, n) => format!("Array[{}, {}]", ty(elem), n),
-        Type::Named(n, args) => format!("{}{}", type_name(n), gen_args(args)),
-        Type::Param(n) => name(n),
-        Type::SelfType => "Self".to_string(),
-        Type::Ref {
-            mutable,
-            source,
-            target,
-        } => format!(
-            "{}ref{} {}",
-            if *mutable { "mut " } else { "" },
-            match source {
-                Some(s) => format!("({})", name(s)),
-                None => String::new(),
-            },
-            ty(target)
-        ),
-    }
+    Out::text(usize::MAX, |out| out.ty(t))
+}
+
+/// Начало записи типа — для сообщений.
+pub(crate) fn brief_ty(t: &Type) -> String {
+    Out::text(SHOWN, |out| out.ty(t))
+}
+
+pub(crate) fn brief_iface(r: &IfaceRef) -> String {
+    Out::text(SHOWN, |out| out.iface_ref(r))
+}
+
+pub(crate) fn brief_args(a: &[GenArg]) -> String {
+    Out::text(SHOWN, |out| out.gen_args(a))
+}
+
+pub(crate) fn brief_req(r: &Req) -> String {
+    Out::text(SHOWN, |out| out.req(r))
+}
+
+pub(crate) fn brief_callee(c: &Callee) -> String {
+    Out::text(SHOWN, |out| out.callee(c))
+}
+
+/// Начало имени, как оно есть.
+pub(crate) fn brief_name(n: &str) -> String {
+    Out::text(SHOWN, |out| out.put(n))
 }
 
 fn indent(level: usize) -> String {
@@ -385,28 +531,8 @@ fn call(callee: &Callee, args: &[Operand], awaited: bool) -> String {
     )
 }
 
-/// Кого вызывают: `f[…]`, `(T).m[…]` или `(T as I).m[…]`.
 pub(crate) fn callee_text(c: &Callee) -> String {
-    match c {
-        Callee::Func { name: n, args } => format!("{}{}", func_name(n), gen_args(args)),
-        Callee::Inherent {
-            ty: t,
-            method,
-            args,
-        } => format!("({}).{}{}", ty(t), name(method), gen_args(args)),
-        Callee::Iface {
-            ty: t,
-            iface,
-            method,
-            args,
-        } => format!(
-            "({} as {}).{}{}",
-            ty(t),
-            iface_ref(iface),
-            name(method),
-            gen_args(args)
-        ),
-    }
+    Out::text(usize::MAX, |out| out.callee(c))
 }
 
 fn stmt(s: &Stmt, level: usize) -> String {

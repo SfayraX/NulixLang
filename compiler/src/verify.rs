@@ -47,6 +47,17 @@ const REF_PLACES: &str =
 /// рекурсивна по вложенности блоков и типов, поэтому идёт на потоке с большим стеком
 /// (`stack::run_scoped`), как разбор и интерпретатор.
 pub fn verify(m: &Module) -> R<()> {
+    verify_within(m, None)
+}
+
+/// То же, но шагов поиска и подстановки — ровно столько, а не по размеру модуля. Для тестов: ни
+/// при каком остатке шагов неверный модуль не принят.
+#[doc(hidden)]
+pub fn verify_with_steps(m: &Module, steps: u64) -> R<()> {
+    verify_within(m, Some(steps))
+}
+
+fn verify_within(m: &Module, steps: Option<u64>) -> R<()> {
     crate::stack::run_scoped(|| {
         let std = match ir_text::prelude() {
             Ok(std) => std,
@@ -54,20 +65,20 @@ pub fn verify(m: &Module) -> R<()> {
         };
         static CHECKED: OnceLock<R<()>> = OnceLock::new();
         CHECKED
-            .get_or_init(|| verify_module(None, std))
+            .get_or_init(|| verify_module(None, std, None))
             .clone()
             .or_else(|e| decl_err(&format!("прелюдия, {}", e.at), e.message))?;
-        verify_module(Some(std), m)
+        verify_module(Some(std), m, steps)
     })
 }
 
 /// Проверяет модуль прелюдии: он сам объявляет имена `std.…`.
 pub fn verify_prelude(m: &Module) -> R<()> {
-    crate::stack::run_scoped(|| verify_module(None, m))
+    crate::stack::run_scoped(|| verify_module(None, m, None))
 }
 
-fn verify_module(std: Option<&Module>, m: &Module) -> R<()> {
-    let d = Decls::new(std, m)?;
+fn verify_module(std: Option<&Module>, m: &Module, steps: Option<u64>) -> R<()> {
+    let d = Decls::new(std, m, steps)?;
     for decl in &m.decls {
         match decl {
             Decl::Func(f) => {
@@ -681,10 +692,7 @@ impl<'d, 'm> Body<'d, 'm> {
         b.body(st, &sig.func.body)
     }
 
-    /// Отказ. Если поиск реализаций не дал ответа, причина — он: то, что следует из ответа
-    /// «не реализует», могло быть и не так.
     fn fail<T>(&self, message: String) -> R<T> {
-        let message = self.d.trouble().unwrap_or(message);
         let mut at = self.what.clone();
         for p in &self.path {
             at.push_str(" › ");
@@ -693,8 +701,14 @@ impl<'d, 'm> Body<'d, 'm> {
         Err(VerifyError { at, message })
     }
 
-    /// Тело целиком: если конец достижим, это возврат `()`.
-    fn body(mut self, mut st: St, b: &'m Block) -> R<()> {
+    /// Тело целиком.
+    fn body(mut self, st: St, b: &'m Block) -> R<()> {
+        let verdict = self.whole(st, b);
+        self.d.settle(&self.what, verdict)
+    }
+
+    /// Если конец тела достижим, это возврат `()`.
+    fn whole(&mut self, mut st: St, b: &'m Block) -> R<()> {
         if self.block(&mut st, b)? {
             if self.result != UNIT {
                 return self.fail(format!(
@@ -705,15 +719,7 @@ impl<'d, 'm> Body<'d, 'm> {
             self.no_owned(&st)?;
             self.no_loans(&st, None, "концу тела")?;
         }
-        self.answered()
-    }
-
-    /// Поиск реализаций и подстановка, которых потребовала инструкция, кончились ответом.
-    fn answered(&self) -> R<()> {
-        match self.d.trouble() {
-            Some(why) => self.fail(why),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// Тип результата словами — как в заголовке: у ссылки назван источник.
@@ -757,15 +763,12 @@ impl<'d, 'm> Body<'d, 'm> {
         if !self.met.insert((f.uses, f.without)) {
             return Ok(());
         }
-        if let Some(own) = self.contract {
-            let missing = |q: &&_| !own.uses.contains(q);
-            if let Some(q) = self.d.items(f.uses).iter().find(missing) {
-                return self.fail(format!(
-                    "вызов {} требует {}, а в требованиях функции этого нет",
-                    f.name,
-                    self.d.show_req(*q)
-                ));
-            }
+        if let Some(q) = self.contract.and_then(|own| self.d.missing(f.uses, own)) {
+            return self.fail(format!(
+                "вызов {} требует {}, а в требованиях функции этого нет",
+                f.name,
+                self.d.show_req(q)
+            ));
         }
         let nothing = Contract::default();
         let own = self.contract.unwrap_or(&nothing);
@@ -2642,8 +2645,8 @@ impl<'d, 'm> Body<'d, 'm> {
                 args,
             } => {
                 let what = match variant {
-                    Some(v) => format!("make {}{}.{}", ty, ir_text::gen_args(targs), v),
-                    None => format!("make {}{}", ty, ir_text::gen_args(targs)),
+                    Some(v) => format!("make {}{}.{}", ty, ir_text::brief_args(targs), v),
+                    None => format!("make {}{}", ty, ir_text::brief_args(targs)),
                 };
                 let made = self.d.made(&self.scope, ty, targs);
                 let made = match self.ok(made.map_err(|e| format!("{}: {}", what, e)))? {
@@ -2874,7 +2877,10 @@ impl<'d, 'm> Body<'d, 'm> {
             self.path.push((i + 1).to_string());
             self.d.earn(1);
             let reach = self.stmt(st, s)?;
-            self.answered()?;
+            // поиск без ответа отвергает модуль; дальше место было бы уже не то
+            if let Some(why) = self.d.trouble() {
+                return self.fail(why);
+            }
             self.path.pop();
             if !reach {
                 if i + 1 < n {

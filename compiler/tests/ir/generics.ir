@@ -908,3 +908,31 @@ test "требуемый интерфейс реализован через то
   d: (Iron, i64) = tuple(copy c, const 1)
   e: (Iron, i64) = copy d
 }
+
+func tick() uses (suspend) { }
+
+func hold[T](x: T take) -> T uses (suspend) {
+  w: Wrap[T] = make Wrap[T](inner: move x)
+  await call tick()
+  v: T = move w.inner
+  drop w
+  await call tick()
+  return move v
+}
+
+func rest(n: i64, t: Tok take) -> i64 uses (suspend) {
+  m: Mix[Tok, i64] = make Mix[Tok, i64](a: move t, b: copy n)
+  k: Mix[Tok, i64] = await call hold[Mix[Tok, i64]](move m)
+  u: Tok = move k.a
+  await call tick()
+  c: i64 = await call hold[i64](copy k.b)
+  drop u
+  return copy c
+}
+
+test "значения типов с параметрами живы при await" {
+  t: Tok = make Tok(id: const 1)
+  a: i64 = await call rest(const 5, move t)
+  t0: bool = eq.i64(copy a, const 5)
+  call check(copy t0)
+}

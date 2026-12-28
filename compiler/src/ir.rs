@@ -208,7 +208,7 @@ pub struct Test {
 }
 
 /// Встроенные типы-скаляры.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Scalar {
     I8,
     I16,

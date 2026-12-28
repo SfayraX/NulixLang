@@ -860,6 +860,7 @@ struct Stats {
     run_ok: usize,
     run_crash: usize,
     run_steps: usize,
+    cancelled: usize,
     invalid_hits: usize,
 }
 
@@ -960,6 +961,7 @@ fn verifier_accepts_nothing_the_interpreter_finds_invalid() {
             Err(Stop::InvalidIr(msg)) => report("модуль".to_string(), msg),
             Err(_) => {}
         }
+        let awaits = mtext.contains("await ");
         for d in &m.decls {
             if let Decl::Func(f) = d {
                 // ссылку-результат из интерпретатора вернуть некуда: такие функции вызывает IR
@@ -983,6 +985,19 @@ fn verifier_accepts_nothing_the_interpreter_finds_invalid() {
                     }
                     if !okargs {
                         break;
+                    }
+                    // отмена уничтожает то, что держат кадры, и спрашивает о типах значений
+                    for at in 1..=3 {
+                        if !awaits {
+                            break;
+                        }
+                        match interp::call_cancelled_at(&m, &f.name, args.clone(), at, lim) {
+                            Err(Stop::Cancelled(_)) => st.cancelled += 1,
+                            Err(Stop::InvalidIr(msg)) => {
+                                report(format!("функция {}, отмена {}", f.name, at), msg)
+                            }
+                            _ => break,
+                        }
                     }
                     match interp::call(&m, &f.name, args, lim) {
                         Err(Stop::InvalidIr(msg)) => report(format!("функция {}", f.name), msg),
@@ -1008,8 +1023,8 @@ fn verifier_accepts_nothing_the_interpreter_finds_invalid() {
         }
     }
     println!(
-        "ИТОГ: всего {} | испорчено {} | разобрано {} | принято проверщиком {}, из них обобщённых {} | паник проверщика {} | паник чтения {} | исполнено ok {} crash {} шаги {} | ДЫР {}",
-        st.total, st.mutated, st.parsed, st.verified, generic, st.verify_panics, st.parse_panics, st.run_ok, st.run_crash, st.run_steps, st.invalid_hits
+        "ИТОГ: всего {} | испорчено {} | разобрано {} | принято проверщиком {}, из них обобщённых {} | паник проверщика {} | паник чтения {} | исполнено ok {} crash {} шаги {} отмен {} | ДЫР {}",
+        st.total, st.mutated, st.parsed, st.verified, generic, st.verify_panics, st.parse_panics, st.run_ok, st.run_crash, st.run_steps, st.cancelled, st.invalid_hits
     );
     assert_eq!(
         st.invalid_hits, 0,

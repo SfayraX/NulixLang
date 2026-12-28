@@ -21,8 +21,8 @@ use std::rc::Rc;
 /// ошибка E0275).
 const PROOF_DEPTH: usize = 128;
 
-/// Сколько узлов типа называет сообщение: типы, построенные подстановкой, бывают огромными. От
-/// записанного в заголовке реализации берётся столько же знаков.
+/// Сколько узлов типа и пунктов требований называет сообщение: типы, построенные подстановкой,
+/// бывают огромными.
 const SHOWN: usize = 200;
 
 /// Приостановка: свойство, которое помечает `await`.
@@ -159,6 +159,8 @@ struct Impl<'m> {
     first: usize,
     iface: Option<Ifc>,
     for_type: Ty,
+    /// Заголовок: тип и аргументы интерфейса.
+    head: Args,
     methods: Vec<Sig<'m>>,
     index: HashMap<&'m str, usize>,
 }
@@ -216,6 +218,11 @@ enum Key<'m> {
 /// Итог поиска: чем доказано, `None` — не реализует, — и сколько реализаций подряд применили.
 type Found = (Option<Proof>, usize);
 
+/// Требование и запрет, которые могут встретиться, — и все такие пары у набора требований и
+/// набора запретов.
+type Meeting = (Rq, Rq);
+type Meetings = HashMap<(Set, Set), Rc<[Meeting]>>;
+
 pub(super) struct Decls<'m> {
     t: RefCell<Table<'m>>,
     /// Читаются объявления прелюдии: имён программы они не видят.
@@ -251,6 +258,7 @@ pub(super) struct Decls<'m> {
     /// Типы, у которых ограничения параметров выполнены.
     fit: RefCell<HashSet<Ty>>,
     targets: RefCell<HashMap<Key<'m>, Rc<Target<'m>>>>,
+    meetings: RefCell<Meetings>,
     /// Поиск, который не кончился: требует сам себя или превысил предел. Ответа «не реализует»
     /// он не даёт, поэтому модуль отвергнут, кто бы ни спрашивал.
     trouble: RefCell<Option<String>>,
@@ -264,13 +272,31 @@ fn param_of(g: &Generic) -> (&str, Kind) {
     }
 }
 
-/// Начало записи для слов о месте: они повторяются у каждого метода, а запись типа бывает
-/// огромной.
-fn brief(text: String) -> String {
-    match text.char_indices().nth(SHOWN) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text,
+/// Аргументов обобщения столько, сколько параметров, и каждый своего вида: параметру типа — тип,
+/// переменной требований — набор.
+fn kinds_match(generics: &[Generic], args: &[GenArg]) -> Result<(), String> {
+    if generics.len() != args.len() {
+        return Err(format!(
+            "аргументов обобщения {}, а параметров {}",
+            args.len(),
+            generics.len()
+        ));
     }
+    for (g, a) in generics.iter().zip(args) {
+        match (param_of(g), a) {
+            ((n, Kind::Reqs), GenArg::Type(_)) => {
+                return Err(format!("{} — переменная требований, а аргумент — тип", n))
+            }
+            ((n, Kind::Type), GenArg::Reqs(_)) => {
+                return Err(format!(
+                    "{} — параметр типа, а аргумент — набор требований",
+                    n
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Первый узел, с которого обход возвращается к самому себе; `next` — куда ведёт узел.
@@ -303,13 +329,13 @@ fn find_cycle(n: usize, next: &dyn Fn(usize) -> Vec<usize>) -> Option<usize> {
 
 impl<'m> Decls<'m> {
     /// Объявления модуля `m`. `std` — модуль прелюдии, на объявления которого он ссылается; у
-    /// самой прелюдии его нет.
-    pub(super) fn new(std: Option<&'m Module>, m: &'m Module) -> R<Self> {
+    /// самой прелюдии его нет. `steps` — число шагов работы вместо обычного бюджета.
+    pub(super) fn new(std: Option<&'m Module>, m: &'m Module, steps: Option<u64>) -> R<Self> {
         let modules: Vec<(&'m Module, bool)> = match std {
             Some(s) => vec![(s, true), (m, false)],
             None => vec![(m, true)],
         };
-        let mut table = Table::new();
+        let mut table = Table::new(steps);
         let none: Args = Rc::new([]);
         let suspend = table.rq(Item::Name(SUSPEND));
         let crash = table.rq(Item::Crash);
@@ -339,6 +365,7 @@ impl<'m> Decls<'m> {
             children: RefCell::new(HashMap::new()),
             fit: RefCell::new(HashSet::new()),
             targets: RefCell::new(HashMap::new()),
+            meetings: RefCell::new(HashMap::new()),
             trouble: RefCell::new(None),
         };
         for (module, std) in &modules {
@@ -488,7 +515,7 @@ impl<'m> Decls<'m> {
     }
 
     fn declare_enum(&mut self, e: &'m EnumDecl) -> R<()> {
-        let at = format!("перечисление {}", e.name);
+        let at = format!("перечисление {}", ir_text::brief_name(&e.name));
         self.check_type_name(&at, "перечисление", &e.name)?;
         let (first, scope) = self.declare_params(&at, &e.generics, None)?;
         let mut variants = HashMap::new();
@@ -705,7 +732,7 @@ impl<'m> Decls<'m> {
             } => (*mutable, source, target),
             t => return Ok((resolved(t)?, None)),
         };
-        let what = format!("результат {}", ir_text::ty(&f.result));
+        let what = format!("результат {}", ir_text::brief_ty(&f.result));
         if scope.generic {
             return decl_err(at, format!("{} — {}", what, NO_REFS));
         }
@@ -733,7 +760,7 @@ impl<'m> Decls<'m> {
     }
 
     fn declare_iface(&mut self, i: &'m InterfaceDecl) -> R<()> {
-        let at = format!("интерфейс {}", i.name);
+        let at = format!("интерфейс {}", ir_text::brief_name(&i.name));
         self.check_type_name(&at, "интерфейс", &i.name)?;
         let id = self.iface_ids[i.name.as_str()];
         // `Self` — параметр, чьё ограничение — сам интерфейс; за ним подряд параметры интерфейса
@@ -781,13 +808,9 @@ impl<'m> Decls<'m> {
     }
 
     fn declare_impl(&mut self, im: &'m ImplDecl) -> R<()> {
-        let for_type = brief(ir_text::ty(&im.for_type));
+        let for_type = ir_text::brief_ty(&im.for_type);
         let at = match &im.iface {
-            Some(i) => format!(
-                "реализация {} для {}",
-                brief(ir_text::iface_ref(i)),
-                for_type
-            ),
+            Some(i) => format!("реализация {} для {}", ir_text::brief_iface(i), for_type),
             None => format!("собственные методы {}", for_type),
         };
         let (first, scope) = self.name_params(&at, &im.generics, None)?;
@@ -812,6 +835,7 @@ impl<'m> Decls<'m> {
             None => None,
         };
         let (methods, index) = self.methods(&at, im.methods.iter(), &inner)?;
+        let head = self.head(for_type, iface).into();
         self.impls.push(Impl {
             decl: im,
             std: self.declaring_std,
@@ -819,6 +843,7 @@ impl<'m> Decls<'m> {
             first,
             iface,
             for_type,
+            head,
             methods,
             index,
         });
@@ -868,10 +893,9 @@ impl<'m> Decls<'m> {
                 let Some(&id) = self.type_ids.get(n.as_str()) else {
                     return Err(format!("нет типа {}", n));
                 };
-                let args = self
-                    .resolve_args(scope, self.types[id].generics, args)
-                    .map_err(|e| format!("тип {}: {}", ir_text::ty(t), e))?;
-                Node::Named(id, args)
+                kinds_match(self.types[id].generics, args)
+                    .map_err(|e| format!("тип {}: {}", ir_text::brief_ty(t), e))?;
+                Node::Named(id, self.resolve_args(scope, args)?)
             }
             Type::Param(n) => match scope.param(n) {
                 Some(p) if self.params[p].kind == Kind::Type => Node::Param(p),
@@ -882,41 +906,22 @@ impl<'m> Decls<'m> {
                     .self_ty
                     .ok_or_else(|| "Self вне интерфейса и реализации".to_string())
             }
-            Type::Ref { .. } => return Err(format!("тип {} — {}", ir_text::ty(t), REF_PLACES)),
+            Type::Ref { .. } => {
+                return Err(format!("тип {} — {}", ir_text::brief_ty(t), REF_PLACES))
+            }
         };
         Ok(self.t.borrow_mut().ty(node))
     }
 
-    /// Аргументы обобщения: параметру типа — тип, переменной требований — набор.
-    fn resolve_args(
-        &self,
-        scope: &Scope<'m>,
-        generics: &[Generic],
-        args: &'m [GenArg],
-    ) -> Result<Args, String> {
-        if generics.len() != args.len() {
-            return Err(format!(
-                "аргументов обобщения {}, а параметров {}",
-                args.len(),
-                generics.len()
-            ));
-        }
-        generics
-            .iter()
-            .zip(args)
-            .map(|(g, a)| match (param_of(g), a) {
-                ((_, Kind::Reqs), GenArg::Reqs(r)) => {
+    /// Аргументы обобщения — своего вида каждый (`kinds_match`).
+    fn resolve_args(&self, scope: &Scope<'m>, args: &'m [GenArg]) -> Result<Args, String> {
+        args.iter()
+            .map(|a| match a {
+                GenArg::Type(t) => Ok(Arg::Ty(self.resolve(scope, t)?)),
+                GenArg::Reqs(r) => {
                     let r = self.resolve_reqs(scope, r, false)?;
                     Ok(Arg::Reqs(self.t.borrow_mut().set_of(r)))
                 }
-                ((n, Kind::Reqs), GenArg::Type(_)) => {
-                    Err(format!("{} — переменная требований, а аргумент — тип", n))
-                }
-                (_, GenArg::Type(t)) => Ok(Arg::Ty(self.resolve(scope, t)?)),
-                ((n, _), GenArg::Reqs(_)) => Err(format!(
-                    "{} — параметр типа, а аргумент — набор требований",
-                    n
-                )),
             })
             .collect()
     }
@@ -929,9 +934,9 @@ impl<'m> Decls<'m> {
         if r.name == "std.Drop" {
             return Err(DROP_LATER.to_string());
         }
-        let args = self
-            .resolve_args(scope, &self.ifaces[id].decl.generics, &r.args)
-            .map_err(|e| format!("интерфейс {}: {}", ir_text::iface_ref(r), e))?;
+        kinds_match(&self.ifaces[id].decl.generics, &r.args)
+            .map_err(|e| format!("интерфейс {}: {}", ir_text::brief_iface(r), e))?;
+        let args = self.resolve_args(scope, &r.args)?;
         Ok(self.t.borrow_mut().ifc(id, args))
     }
 
@@ -970,11 +975,11 @@ impl<'m> Decls<'m> {
                 }
                 Req::Method { ty, iface, method } => (ty, iface, method),
             };
-            let text = ir_text::req(q);
+            let text = || ir_text::brief_req(q);
             if !methods {
                 return Err(format!(
                     "{}: требования метода пишут только в uses и without функции",
-                    text
+                    text()
                 ));
             }
             let ty = self.resolve(scope, ty)?;
@@ -983,13 +988,13 @@ impl<'m> Decls<'m> {
             if !matches!(self.t.borrow().node(ty), Node::Param(_)) {
                 return Err(format!(
                     "{}: тип известен, и вместо пункта пишут требования найденного метода",
-                    text
+                    text()
                 ));
             }
             if !decl.std {
                 return Err(format!(
                     "{}: так пишут только требования языкового интерфейса — у своего они записаны у метода",
-                    text
+                    text()
                 ));
             }
             // имя метода — из объявления: одинаковые пункты получают один номер
@@ -1001,7 +1006,9 @@ impl<'m> Decls<'m> {
                 }),
                 None => Err(format!(
                     "{}: у интерфейса {} нет метода {}",
-                    text, decl.decl.name, method
+                    text(),
+                    decl.decl.name,
+                    method
                 )),
             }
         };
@@ -1025,12 +1032,12 @@ impl<'m> Decls<'m> {
             } => {
                 return Err(format!(
                     "тип {}: источник ({}) пишется только у результата функции",
-                    ir_text::ty(t),
+                    ir_text::brief_ty(t),
                     s
                 ))
             }
             Type::Ref { .. } if scope.generic => {
-                return Err(format!("тип {} — {}", ir_text::ty(t), NO_REFS))
+                return Err(format!("тип {} — {}", ir_text::brief_ty(t), NO_REFS))
             }
             Type::Ref {
                 mutable, target, ..
@@ -1054,7 +1061,8 @@ impl<'m> Decls<'m> {
         let Some(&id) = self.type_ids.get(name) else {
             return Ok(None);
         };
-        let args = self.resolve_args(scope, self.types[id].generics, args)?;
+        kinds_match(self.types[id].generics, args)?;
+        let args = self.resolve_args(scope, args)?;
         Ok(Some(self.t.borrow_mut().ty(Node::Named(id, args))))
     }
 
@@ -1095,11 +1103,12 @@ impl<'m> Decls<'m> {
                 Type::Tuple(out)
             }
             Node::Array(t, n) => Type::Array(Box::new(self.type_ir(t, left)), n),
-            Node::Named(d, args) => {
-                Type::Named(self.types[d].name.to_string(), self.args_ir(&args, left))
-            }
+            Node::Named(d, args) => Type::Named(
+                ir_text::brief_name(self.types[d].name),
+                self.args_ir(&args, left),
+            ),
             Node::Param(p) if self.params[p].kind == Kind::SelfType => Type::SelfType,
-            Node::Param(p) => Type::Param(self.params[p].name.to_string()),
+            Node::Param(p) => Type::Param(ir_text::brief_name(self.params[p].name)),
             Node::Ref(mutable, t) => Type::Ref {
                 mutable,
                 source: None,
@@ -1119,9 +1128,21 @@ impl<'m> Decls<'m> {
                 Arg::Ty(t) => GenArg::Type(self.type_ir(*t, left)),
                 Arg::Reqs(s) => {
                     let set = self.t.borrow().set(*s).clone();
-                    GenArg::Reqs(set.iter().map(|q| self.req_ir(*q, left)).collect())
+                    GenArg::Reqs(self.reqs_ir(&set, left))
                 }
             });
+        }
+        out
+    }
+
+    fn reqs_ir(&self, set: &[Rq], left: &Cell<usize>) -> Vec<Req> {
+        let mut out = Vec::new();
+        for q in set {
+            if left.get() == 0 {
+                out.push(Req::Name("…".to_string()));
+                break;
+            }
+            out.push(self.req_ir(*q, left));
         }
         out
     }
@@ -1129,17 +1150,18 @@ impl<'m> Decls<'m> {
     fn iface_ir(&self, i: Ifc, left: &Cell<usize>) -> IfaceRef {
         let (id, args) = self.t.borrow().iface(i);
         IfaceRef {
-            name: self.ifaces[id].decl.name.clone(),
+            name: ir_text::brief_name(&self.ifaces[id].decl.name),
             args: self.args_ir(&args, left),
         }
     }
 
     fn req_ir(&self, q: Rq, left: &Cell<usize>) -> Req {
+        left.set(left.get().saturating_sub(1));
         let item = self.t.borrow().item(q);
         match item {
-            Item::Name(n) => Req::Name(n.to_string()),
+            Item::Name(n) => Req::Name(ir_text::brief_name(n)),
             Item::Crash => Req::Crash,
-            Item::Var(p) => Req::Var(self.params[p].name.to_string()),
+            Item::Var(p) => Req::Var(ir_text::brief_name(self.params[p].name)),
             Item::Method { ty, iface, method } => Req::Method {
                 ty: self.type_ir(ty, left),
                 iface: self.iface_ir(iface, left),
@@ -1185,7 +1207,8 @@ impl<'m> Decls<'m> {
             }
         }
         for k in 0..self.impls.len() {
-            self.check_head(k)?;
+            let verdict = self.check_head(k);
+            self.settle(&self.impls[k].at, verdict)?;
         }
         Ok(())
     }
@@ -1248,7 +1271,7 @@ impl<'m> Decls<'m> {
         out
     }
 
-    /// Аргументы заголовка реализации: её тип и аргументы интерфейса.
+    /// Заголовок: тип и аргументы интерфейса.
     fn head(&self, for_type: Ty, iface: Option<Ifc>) -> Vec<Arg> {
         let mut head = vec![Arg::Ty(for_type)];
         if let Some(i) = iface {
@@ -1294,7 +1317,7 @@ impl<'m> Decls<'m> {
                 "у этого типа правило встроено: скаляры, кортежи и массивы".to_string(),
             );
         }
-        let head = self.head(im.for_type, im.iface);
+        let head = im.head.clone();
         let used = self.mentioned(head.iter().copied());
         for (p, g) in im.generics().zip(&im.decl.generics) {
             if !used.params.contains(&p) {
@@ -1317,8 +1340,6 @@ impl<'m> Decls<'m> {
             );
         }
         self.no_overlap(im, &head)?;
-        // без шагов сверка с прежними обрывается
-        self.settled(&im.at)?;
         let table = self.t.borrow();
         match iface {
             Some(i) => self.heads[i].add(&table, &head, k),
@@ -1335,10 +1356,7 @@ impl<'m> Decls<'m> {
     /// Заголовок не совпадает с прежними ни при каких аргументах.
     fn no_overlap(&self, im: &Impl<'m>, head: &[Arg]) -> R<()> {
         let table = self.t.borrow();
-        let hit = |other: usize| {
-            let other = &self.impls[other];
-            table.unify(head, &self.head(other.for_type, other.iface))
-        };
+        let hit = |other: usize| table.unify(head, &self.impls[other].head);
         if let Some(i) = im.iface {
             let index = &self.heads[table.iface(i).0];
             return match index.clash(&table, head, &hit) {
@@ -1365,9 +1383,12 @@ impl<'m> Decls<'m> {
     }
 
     fn show_set(&self, s: Set) -> String {
-        let set = self.t.borrow().set(s).clone();
-        let items: Vec<String> = set.iter().map(|q| self.show_req(*q)).collect();
-        items.join(", ")
+        let items = self.reqs_ir(&self.items(s), &Cell::new(SHOWN));
+        items
+            .iter()
+            .map(ir_text::req)
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     // ── поиск реализаций ──
@@ -1389,17 +1410,14 @@ impl<'m> Decls<'m> {
         self.trouble.borrow().clone()
     }
 
-    fn settled(&self, at: &str) -> R<()> {
+    /// Итог проверки объявления или тела `at` — через него проходят все. Если поиск реализаций
+    /// или подстановка не кончились ответом, причина отказа — это, что бы проверка ни решила:
+    /// найденная ошибка могла следовать из «не реализует», а ненайденная — остаться за обрывом.
+    pub(super) fn settle(&self, at: &str, verdict: R<()>) -> R<()> {
         match self.trouble() {
-            Some(why) => decl_err(at, why),
-            None => Ok(()),
+            Some(why) => decl_err(verdict.as_ref().err().map_or(at, |e| &e.at), why),
+            None => verdict,
         }
-    }
-
-    /// Отказ, которому мог предшествовать поиск. Если поиск не дал ответа, причина — он: то, что
-    /// следует из ответа «не реализует», могло быть и не так.
-    fn refuse<T>(&self, at: &str, message: String) -> R<T> {
-        decl_err(at, self.trouble().unwrap_or(message))
     }
 
     pub(super) fn earn(&self, n: usize) {
@@ -1416,6 +1434,9 @@ impl<'m> Decls<'m> {
     /// `level` — сколько реализаций уже применено снаружи. Итог не зависит от того, что искали
     /// раньше: вместе с ним запоминается его глубина.
     fn prove_at(&self, t: Ty, i: Ifc, level: usize) -> Found {
+        if !self.t.borrow().spend(1) {
+            return (None, 0);
+        }
         let known = self.proofs.borrow().get(&(t, i)).cloned();
         match known {
             Some(Some((proof, depth))) if level + depth <= PROOF_DEPTH => return (proof, depth),
@@ -1428,9 +1449,6 @@ impl<'m> Decls<'m> {
                 ))
             }
             None => {}
-        }
-        if !self.t.borrow().spend(1) {
-            return (None, 0);
         }
         self.proofs.borrow_mut().insert((t, i), None);
         let found = self.search(t, i, level);
@@ -1465,9 +1483,11 @@ impl<'m> Decls<'m> {
         let mut deepest = 0;
         for k in near {
             let im = &self.impls[k];
-            let head = self.head(im.for_type, im.iface);
             let count = im.decl.generics.len();
-            let args = self.t.borrow().match_head(&head, &sought, im.first, count);
+            let args = self
+                .t
+                .borrow()
+                .match_head(&im.head, &sought, im.first, count);
             let Some(args) = args else {
                 continue;
             };
@@ -1511,7 +1531,7 @@ impl<'m> Decls<'m> {
     }
 
     /// Требование из набора — аргумента переменной `p` — и её запрет, который оно нарушает.
-    fn banned(&self, p: usize, r: Set, s: &Subst) -> Option<(Rq, Rq)> {
+    fn banned(&self, p: usize, r: Set, s: &Subst) -> Option<Meeting> {
         let without: Vec<Rq> = self.params[p].without.iter().copied().collect();
         let without = self.needs(&without, s);
         self.conflict(r, without, &Contract::default())
@@ -1971,13 +1991,32 @@ impl<'m> Decls<'m> {
         self.t.borrow().set(s).clone()
     }
 
-    /// Требование и запрет, которые могут встретиться: запреты идут вниз (7.19). Не встречаются
-    /// разные службы и свойства; переменная и то, что запрещено ей самой; методы языковых
-    /// интерфейсов и приостановка: у `==` нет места для `await`, как у очистки (10.5). Остальное
-    /// решают вызовы самой вызывающей — если это требование и этот запрет есть и у неё.
-    pub(super) fn conflict(&self, uses: Set, without: Set, caller: &Contract) -> Option<(Rq, Rq)> {
+    /// Требование набора, которого у вызывающей нет.
+    pub(super) fn missing(&self, uses: Set, caller: &Contract) -> Option<Rq> {
+        let uses = self.items(uses);
+        self.t.borrow().spend(uses.len());
+        uses.iter().find(|q| !caller.uses.contains(q)).copied()
+    }
+
+    /// Требование и запрет, которые могут встретиться: запреты идут вниз (7.19). Если это
+    /// требование и этот запрет есть и у самой вызывающей, их сверят её вызовы.
+    pub(super) fn conflict(&self, uses: Set, without: Set, caller: &Contract) -> Option<Meeting> {
+        let meet = self.meet(uses, without);
+        let deferred = |(q, p): &Meeting| caller.uses.contains(q) && caller.without.contains(p);
+        meet.iter().find(|pair| !deferred(pair)).copied()
+    }
+
+    /// Все такие пары. Не встречаются разные службы и свойства; переменная и то, что запрещено ей
+    /// самой; методы языковых интерфейсов и приостановка: у `==` нет места для `await`, как у
+    /// очистки (10.5).
+    fn meet(&self, uses: Set, without: Set) -> Rc<[Meeting]> {
+        if let Some(known) = self.meetings.borrow().get(&(uses, without)) {
+            self.t.borrow().spend(known.len());
+            return known.clone();
+        }
         let table = self.t.borrow();
-        let (uses, without) = (table.set(uses).clone(), table.set(without).clone());
+        let (all, bans) = (table.set(uses), table.set(without));
+        table.spend(all.len());
         let banned = |v: usize, q: &Rq| self.params[v].without.contains(q);
         let apart = |q: Rq, p: Rq| match (table.item(q), table.item(p)) {
             (Item::Var(v), _) if banned(v, &p) => true,
@@ -1987,25 +2026,27 @@ impl<'m> Decls<'m> {
             (Item::Name(_) | Item::Crash, Item::Name(_) | Item::Crash) => q != p,
             _ => false,
         };
-        let meets = |q: &Rq, p: Rq| {
-            let deferred = caller.uses.contains(q) && caller.without.contains(&p);
-            !deferred && !apart(*q, p)
-        };
         // служба или свойство встречает только само себя и то, что ещё раскроется
         let opens = |q: &&Rq| matches!(table.item(**q), Item::Var(_) | Item::Method { .. });
-        let open: Vec<Rq> = uses.iter().filter(opens).copied().collect();
-        for &p in without.iter() {
-            let near: [&[Rq]; 2] = match uses.binary_search(&p) {
-                _ if opens(&&p) => [&uses, &[]],
-                Ok(k) => [&open, &uses[k..=k]],
+        let open: Vec<Rq> = all.iter().filter(opens).copied().collect();
+        let mut out = Vec::new();
+        for &p in bans.iter() {
+            let near: [&[Rq]; 2] = match all.binary_search(&p) {
+                _ if opens(&&p) => [all, &[]],
+                Ok(k) => [&open, &all[k..=k]],
                 Err(_) => [&open, &[]],
             };
-            table.spend(near[0].len() + 1);
-            if let Some(q) = near.iter().copied().flatten().find(|q| meets(q, p)) {
-                return Some((*q, p));
+            if !table.spend(near[0].len() + 1) {
+                break;
             }
+            let near = near.into_iter().flatten().copied();
+            out.extend(near.filter(|q| !apart(*q, p)).map(|q| (q, p)));
         }
-        None
+        let out: Rc<[Meeting]> = out.into();
+        self.meetings
+            .borrow_mut()
+            .insert((uses, without), out.clone());
+        out
     }
 
     /// Требование, из-за которого вызов помечают `await`: приостановка или переменная, которой
@@ -2033,28 +2074,35 @@ impl<'m> Decls<'m> {
                 "запись"
             };
             let at = format!("{} {}", what, d.name);
-            self.check_bounds(&at, d.first..d.first + d.generics.len())?;
-            for g in &d.groups {
-                for (k, t) in g.types.iter().enumerate() {
-                    if let Err(e) = self.well_formed(*t) {
-                        let part = match (g.name, g.names.get(k)) {
-                            ("", Some(n)) => format!("поле {}", n),
-                            (v, Some(n)) => format!("вариант {}, поле {}", v, n),
-                            (v, None) => format!("вариант {}", v),
-                        };
-                        return self.refuse(&at, format!("{}: {}", part, e));
-                    }
-                }
-            }
+            self.settle(&at, self.check_type(&at, d))?;
         }
         for i in self.ifaces.iter().filter(|i| i.std == std) {
-            self.check_iface(i)?;
+            let at = format!("интерфейс {}", ir_text::brief_name(&i.decl.name));
+            self.settle(&at, self.check_iface(&at, i))?;
         }
         for f in &self.funcs {
             self.check_sig(&format!("функция {}", f.func.name), f)?;
         }
         for im in self.impls.iter().filter(|im| im.std == std) {
-            self.check_impl(im)?;
+            self.settle(&im.at, self.check_impl(im))?;
+        }
+        Ok(())
+    }
+
+    /// Ограничения выполнены в типах полей и значений вариантов.
+    fn check_type(&self, at: &str, d: &TypeDecl<'m>) -> R<()> {
+        self.check_bounds(at, d.first..d.first + d.generics.len())?;
+        for g in &d.groups {
+            for (k, t) in g.types.iter().enumerate() {
+                if let Err(e) = self.well_formed(*t) {
+                    let part = match (g.name, g.names.get(k)) {
+                        ("", Some(n)) => format!("поле {}", n),
+                        (v, Some(n)) => format!("вариант {}, поле {}", v, n),
+                        (v, None) => format!("вариант {}", v),
+                    };
+                    return decl_err(at, format!("{}: {}", part, e));
+                }
+            }
         }
         Ok(())
     }
@@ -2069,33 +2117,38 @@ impl<'m> Decls<'m> {
             let t = self.t.borrow_mut().ty(Node::Param(p));
             for b in &param.bounds {
                 if let Err(e) = self.iface_fits(t, *b) {
-                    return self.refuse(at, format!("параметр {}: {}", param.name, e));
+                    return decl_err(at, format!("параметр {}: {}", param.name, e));
                 }
             }
         }
         Ok(())
     }
 
-    /// Заголовок: ограничения выполнены во всех его типах, у пунктов `(T as I).m` тип реализует
-    /// интерфейс, и ничто не стоит и в требованиях, и в запретах (7.19).
+    /// Заголовок функции или метода `at`.
     fn check_sig(&self, at: &str, sig: &Sig<'m>) -> R<()> {
+        self.settle(at, self.sig_holds(at, sig))
+    }
+
+    /// Ограничения выполнены во всех типах заголовка, у пунктов `(T as I).m` тип реализует
+    /// интерфейс, и ничто не стоит и в требованиях, и в запретах (7.19).
+    fn sig_holds(&self, at: &str, sig: &Sig<'m>) -> R<()> {
         self.check_bounds(at, sig.generics())?;
         for (p, t) in sig.func.params.iter().zip(&sig.params) {
             if let Err(e) = self.well_formed(*t) {
-                return self.refuse(at, format!("параметр {}: {}", p.name, e));
+                return decl_err(at, format!("параметр {}: {}", p.name, e));
             }
         }
         if let Err(e) = self.well_formed(sig.result) {
-            return self.refuse(at, format!("результат: {}", e));
+            return decl_err(at, format!("результат: {}", e));
         }
         for &q in sig.uses.iter().chain(&sig.without) {
             let item = self.t.borrow().item(q);
             if let Item::Method { ty, iface, .. } = item {
                 if let Err(e) = self.iface_fits(ty, iface) {
-                    return self.refuse(at, format!("{}: {}", self.show_req(q), e));
+                    return decl_err(at, format!("{}: {}", self.show_req(q), e));
                 }
                 if self.prove(ty, iface).is_none() {
-                    return self.refuse(
+                    return decl_err(
                         at,
                         format!(
                             "{}: из ограничений не следует, что {} реализует {} (E0277)",
@@ -2108,11 +2161,10 @@ impl<'m> Decls<'m> {
             }
         }
         let own = self.contract(sig);
-        self.settled(at)?;
         let mut both: Vec<Rq> = own.uses.intersection(&own.without).copied().collect();
         both.sort_unstable();
         match both.first() {
-            Some(q) => self.refuse(
+            Some(q) => decl_err(
                 at,
                 format!(
                     "{} и в требованиях uses, и в запретах without",
@@ -2123,21 +2175,20 @@ impl<'m> Decls<'m> {
         }
     }
 
-    fn check_iface(&self, i: &Iface<'m>) -> R<()> {
-        let at = format!("интерфейс {}", i.decl.name);
+    fn check_iface(&self, at: &str, i: &Iface<'m>) -> R<()> {
         let first = i.self_param + 1;
-        self.check_bounds(&at, first..first + i.decl.generics.len())?;
+        self.check_bounds(at, first..first + i.decl.generics.len())?;
         let self_ty = self.t.borrow_mut().ty(Node::Param(i.self_param));
         for s in &i.supers {
             if let Err(e) = self.iface_fits(self_ty, *s) {
-                return self.refuse(&at, format!("требуемый интерфейс: {}", e));
+                return decl_err(at, format!("требуемый интерфейс: {}", e));
             }
         }
         for m in &i.methods {
             let at = format!("{}, метод {}", at, m.func.name);
             // пункт `(T as I).m` аргументов обобщения метода не несёт
             if i.std && !m.func.generics.is_empty() {
-                return self.refuse(
+                return decl_err(
                     &at,
                     "у метода языкового интерфейса нет параметров обобщения".to_string(),
                 );
@@ -2150,7 +2201,7 @@ impl<'m> Decls<'m> {
     fn check_impl(&self, im: &Impl<'m>) -> R<()> {
         self.check_bounds(&im.at, im.generics())?;
         if let Err(e) = self.well_formed(im.for_type) {
-            return self.refuse(&im.at, e);
+            return decl_err(&im.at, e);
         }
         for m in &im.methods {
             self.check_sig(&format!("{}, метод {}", im.at, m.func.name), m)?;
@@ -2159,7 +2210,7 @@ impl<'m> Decls<'m> {
             return Ok(());
         };
         if let Err(e) = self.iface_fits(im.for_type, i) {
-            return self.refuse(&im.at, e);
+            return decl_err(&im.at, e);
         }
         let (id, args) = self.t.borrow().iface(i);
         let iface = &self.ifaces[id];
@@ -2173,7 +2224,7 @@ impl<'m> Decls<'m> {
         for sup in supers {
             let sup = self.t.borrow_mut().subst_ifc(sup, &s);
             if self.prove(im.for_type, sup).is_none() {
-                return self.refuse(
+                return decl_err(
                     &im.at,
                     format!(
                         "{} не реализует {}, а его требует {} (E0277)",
@@ -2187,7 +2238,7 @@ impl<'m> Decls<'m> {
         for mine in &im.methods {
             let name = mine.func.name.as_str();
             let Some(theirs) = iface.index.get(name).map(|k| &iface.methods[*k]) else {
-                return self.refuse(
+                return decl_err(
                     &im.at,
                     format!(
                         "метода {} у интерфейса {} нет (E0407)",
@@ -2199,7 +2250,7 @@ impl<'m> Decls<'m> {
             self.same_sig(&at, iface.std, theirs, mine, &s)?;
         }
         if let Some(m) = iface.required.iter().find(|m| !im.index.contains_key(*m)) {
-            return self.refuse(&im.at, format!("нет метода {} (E0046)", m));
+            return decl_err(&im.at, format!("нет метода {} (E0046)", m));
         }
         if i == self.copy {
             self.copy_parts(im)?;
@@ -2226,7 +2277,7 @@ impl<'m> Decls<'m> {
                     ("", Some(n)) => format!("поле {}", n),
                     (v, _) => format!("значение варианта {}", v),
                 };
-                return self.refuse(
+                return decl_err(
                     &im.at,
                     format!("{} типа {} не простое (E0204)", part, self.show(t)),
                 );
@@ -2243,7 +2294,7 @@ impl<'m> Decls<'m> {
         let (tf, mf) = (theirs.func, mine.func);
         let kinds = |f: &'m Func| f.generics.iter().map(|g| param_of(g).1);
         if !kinds(tf).eq(kinds(mf)) {
-            return self.refuse(
+            return decl_err(
                 at,
                 "параметры обобщения не те, что у интерфейса".to_string(),
             );
@@ -2262,14 +2313,14 @@ impl<'m> Decls<'m> {
             let same = bounds.iter().collect::<HashSet<_>>() == m.bounds.iter().collect()
                 && theirs.into_iter().collect::<HashSet<_>>() == m.without;
             if !same {
-                return self.refuse(
+                return decl_err(
                     at,
                     format!("ограничения параметра {} не те, что у интерфейса", m.name),
                 );
             }
         }
         if tf.params.len() != mf.params.len() {
-            return self.refuse(
+            return decl_err(
                 at,
                 format!(
                     "параметров {}, а у интерфейса {} (E0050)",
@@ -2284,7 +2335,7 @@ impl<'m> Decls<'m> {
                 return Ok(());
             }
             let (m, t) = (self.show(m), self.show(t));
-            self.refuse(
+            decl_err(
                 at,
                 format!("{} типа {}, а у интерфейса {} (E0053)", what, m, t),
             )
@@ -2292,7 +2343,7 @@ impl<'m> Decls<'m> {
         for (k, p) in mf.params.iter().enumerate() {
             let what = format!("параметр {}", p.name);
             if p.mode != tf.params[k].mode {
-                return self.refuse(
+                return decl_err(
                     at,
                     format!("{}: режим не тот, что у интерфейса (E0053)", what),
                 );
@@ -2329,7 +2380,7 @@ impl<'m> Decls<'m> {
         if !lang {
             let beyond = |q: &&Rq| !declared.uses.contains(q) && **q != self.crash;
             if let Some(q) = self.items(own).iter().find(beyond) {
-                return self.refuse(
+                return decl_err(
                     at,
                     format!(
                         "требование {} за границей интерфейса: у его метода такого требования нет (7.17)",
@@ -2349,14 +2400,14 @@ impl<'m> Decls<'m> {
         }
         let banned = self.t.borrow_mut().set_of(banned);
         match self.conflict(own, banned, &declared) {
-            Some((q, p)) if p == self.suspend && lang => self.refuse(
+            Some((q, p)) if p == self.suspend && lang => decl_err(
                 at,
                 format!(
                     "требование {}: метод языкового интерфейса не приостанавливается — у ==, try и очистки нет места для await",
                     self.show_req(q)
                 ),
             ),
-            Some((q, p)) => self.refuse(
+            Some((q, p)) => decl_err(
                 at,
                 format!(
                     "требование {} встречает запрет {} при каких-то аргументах, а вызов через интерфейс этого не увидит",
@@ -2378,7 +2429,7 @@ impl<'m> Decls<'m> {
         scope: &Scope<'m>,
         callee: &'m Callee,
     ) -> Result<Rc<Target<'m>>, String> {
-        let text = || ir_text::callee_text(callee);
+        let text = || ir_text::brief_callee(callee);
         match callee {
             Callee::Func { name, args } => {
                 let Some(&id) = self.func_ids.get(name.as_str()) else {
@@ -2404,10 +2455,9 @@ impl<'m> Decls<'m> {
                 };
                 let found = near.into_iter().find_map(|k| {
                     let im = &self.impls[k];
-                    let head = [Arg::Ty(im.for_type)];
                     let count = im.decl.generics.len();
                     let table = self.t.borrow();
-                    let bound = table.match_head(&head, &sought, im.first, count)?;
+                    let bound = table.match_head(&im.head, &sought, im.first, count)?;
                     Some((im, bound))
                 });
                 let Some((im, bound)) = found else {
@@ -2513,8 +2563,8 @@ impl<'m> Decls<'m> {
         args: &'m [GenArg],
         text: &dyn Fn() -> String,
     ) -> Result<Args, String> {
-        let args = self
-            .resolve_args(scope, &sig.func.generics, args)
+        let args = kinds_match(&sig.func.generics, args)
+            .and_then(|_| self.resolve_args(scope, args))
             .map_err(|e| format!("вызов {}: {}", text(), e))?;
         for a in args.iter() {
             if let Arg::Ty(t) = a {
@@ -2548,6 +2598,7 @@ impl<'m> Decls<'m> {
         let without = self.needs(&sig.without, s);
         let suspends = self.may_suspend(uses);
         let mut table = self.t.borrow_mut();
+        table.spend(sig.params.len());
         Target {
             kind,
             name,
@@ -2573,21 +2624,17 @@ impl<'m> Decls<'m> {
     pub(super) fn bodies(&self, std: bool) -> Vec<(String, &Sig<'m>)> {
         let mut out = Vec::new();
         for i in self.ifaces.iter().filter(|i| i.std == std) {
+            let name = ir_text::brief_name(&i.decl.name);
             for (sig, m) in i.methods.iter().zip(&i.decl.methods) {
                 if m.default {
-                    let args: Vec<GenArg> = Vec::new();
-                    let name = ir_text::iface_ref(&IfaceRef {
-                        name: i.decl.name.clone(),
-                        args,
-                    });
                     out.push((format!("метод (Self as {}).{}", name, m.func.name), sig));
                 }
             }
         }
         for im in self.impls.iter().filter(|im| im.std == std) {
-            let t = brief(ir_text::ty(&im.decl.for_type));
+            let t = ir_text::brief_ty(&im.decl.for_type);
             let of = match &im.decl.iface {
-                Some(i) => format!("({} as {})", t, brief(ir_text::iface_ref(i))),
+                Some(i) => format!("({} as {})", t, ir_text::brief_iface(i)),
                 None => format!("({})", t),
             };
             for sig in &im.methods {
