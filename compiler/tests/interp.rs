@@ -1362,7 +1362,7 @@ fn generic_programs_get_stack_for_the_search() {
         interp::stack_for(&module(text), &limits)
     };
     let extra = stack("ir 1\n\nfunc f[T]() {\n}\n") - stack("ir 1\n\nfunc f() {\n}\n");
-    // 4096 уровней; уровень стоит около 6 КБ в выпускной сборке и 17 КБ в отладочной
+    // 4096 уровней; уровень стоит около 6 КБ в выпускной сборке и 18 КБ в отладочной
     let level = if cfg!(debug_assertions) { 17 } else { 6 };
     assert!(extra >= 4096 * level * 1024, "{}", extra);
 }
@@ -2047,7 +2047,6 @@ fn a_long_chain_of_required_interfaces_takes_no_stack() {
     assert_eq!(done, Ok(Value::Unit));
 }
 
-/// Неверный IR шага 4: интерпретатор останавливается с понятным сообщением, а не гадает.
 /// Граница требований у ограничения — часть ограничения: аргумент, методам которого нужно больше,
 /// не подходит, как и тип, который интерфейса не реализует. Проверщик в модуль с такой ошибкой
 /// не пропустит, а интерпретатор смотрит сам.
@@ -2066,6 +2065,14 @@ struct Pair[T] { a: T, b: T }
 
 impl[T: std.Eq] std.Eq for Pair[T] {
   func eq(self: Pair[T], other: Pair[T]) -> bool uses ((T as std.Eq).eq, crash) {
+    return const true
+  }
+}
+
+struct Node[T] { x: T }
+
+impl[T: std.Eq] std.Eq for Node[T] {
+  func eq(self: Node[T], other: Node[T]) -> bool uses ((Node[T] as std.Eq).eq, (T as std.Eq).eq) {
     return const true
   }
 }
@@ -2104,7 +2111,9 @@ test \"t\" {
   call calm[(i64, bool)]()
   call known[Log, uses (fs)]()
   call known[Pair[Log], uses (fs)]()
+  call known[Node[Log], uses (fs)]()
   call than[Pair[u8], Pair[i64]]()
+  call than[Node[Log], Node[Node[Log]]]()
   call than[(Log, Log), Array[Log, 3]]()
   local o: Only[Pair[i64]]
   call same[Array[Pair[i64], 2]]()
@@ -2165,6 +2174,227 @@ test \"t\" {
     }
 }
 
+/// Требования методов раскрываются при сверке с границей, а методы бывают нужны друг другу с
+/// растущим аргументом — без конца. Поэтому пункт, который стоит в самой границе, не раскрывается,
+/// а граница и требования раскрываются понемногу: проверщик доказал такое же. О чём он не судил —
+/// прост ли `P[Y]`, — то останавливает предел.
+#[test]
+fn limits_are_checked_without_endless_expansion() {
+    let base = "ir 1
+
+struct Y { x: i64 }
+
+struct W[T] { x: T }
+
+struct V[T] { x: T }
+
+struct P[T] { x: T }
+
+interface K: std.From[V[W[Self]]] { }
+
+impl[T: K] std.From[V[T]] for Y {
+  func from(value: V[T] take) -> Y uses ((T as std.From[V[W[T]]]).from) {
+    drop value
+    y: Y = make Y(x: const 1)
+    return move y
+  }
+}
+
+impl[T: K, Z] std.From[V[T]] for W[Z] {
+  func from(value: V[T] take) -> W[Z] uses ((T as std.From[V[W[T]]]).from) {
+    drop value
+    loop L [held:] { }
+  }
+}
+
+impl K for Y { }
+
+impl[X] K for W[X] { }
+
+impl std.Copy for Y { }
+
+impl[T: std.Copy and std.From[V[T]] uses ()] std.Copy for P[T] { }
+
+struct G[T] { x: T }
+
+impl[T: std.From[V[T]]] std.From[V[G[T]]] for G[T] {
+  func from(value: V[G[T]] take) -> G[T] uses ((T as std.From[V[T]]).from) {
+    drop value
+    loop L [held:] { }
+  }
+}
+
+struct H[T] { x: T }
+
+impl[T: std.From[V[T]]] std.From[V[H[T]]] for H[T] {
+  func from(value: V[H[T]] take) -> H[T] uses (crash, (T as std.From[V[T]]).from) {
+    drop value
+    loop L [held:] { }
+  }
+}
+
+func in_itself[U: std.From[V[U]] uses ((U as std.From[V[U]]).from)]() { }
+
+func in_other[U: std.From[V[U]] uses ((O as std.From[V[O]]).from), O: std.From[V[O]]]() { }
+
+func tick() uses (suspend) { }
+
+func go[T: std.From[V[T]]](x: T take) uses (suspend) {
+  call in_itself[T]()
+  call in_other[G[T], H[T]]()
+  p: P[T] = make P[T](x: move x)
+  await call tick()
+  drop p
+}
+
+func entry() uses (suspend) {
+  y: Y = make Y(x: const 1)
+  await call go[Y](move y)
+}
+";
+    let m = module(base);
+    nulixc::verify::verify(&m).expect("проверщик принимает");
+    assert_eq!(call(&m, "entry", vec![]), Ok(Value::Unit));
+    // о простоте P[T] проверщик ничего не доказывал; бюджета шагов нет, как в `nulixc run`
+    let limits = Limits {
+        steps: u64::MAX,
+        depth: 100,
+    };
+    match interp::call_cancelled_at(&m, "entry", vec![], 2, limits) {
+        Err(Stop::Limit(m)) if m.contains("раскрывает больше 1048576 узлов") =>
+            {}
+        stop => panic!("{:?}", stop),
+    }
+}
+
+/// Сверенное с границей запоминается — и то, через что сверка прошла: отмена спрашивает о простоте
+/// с самого вложенного типа. Поэтому от глубины полиморфной рекурсии шаги растут как квадрат — как
+/// сами типы, — а не как куб; выполнена граница или нет, всё равно.
+#[test]
+fn checked_limits_are_remembered() {
+    let text = |limit: &str, n: usize| {
+        format!(
+            "ir 1
+
+struct Z {{ x: i64 }}
+
+impl std.Copy for Z {{ }}
+
+impl std.Eq for Z {{
+  func eq(self: Z, other: Z) -> bool uses (log) {{
+    return const true
+  }}
+}}
+
+struct W[T] {{ x: T }}
+
+impl[T: std.Copy] std.Copy for W[T] {{ }}
+
+impl[T: std.Eq] std.Eq for W[T] {{
+  func eq(self: W[T], other: W[T]) -> bool uses ((T as std.Eq).eq) {{
+    r: bool = call (T as std.Eq).eq(borrow self.x, borrow other.x)
+    return copy r
+  }}
+}}
+
+struct D[T] {{ x: T }}
+
+impl[T: std.Copy and std.Eq uses ({limit})] std.Copy for D[T] {{ }}
+
+func tick() uses (suspend) {{ }}
+
+func f[T: std.Copy and std.Eq](x: T, n: i64) uses (suspend, crash) {{
+  d: D[T] = make D[T](x: copy x)
+  z: bool = eq.i64(copy n, const 0)
+  if z {{
+    await call tick()
+  }} else {{
+    y: W[T] = make W[T](x: copy x)
+    m: i64 = sub.i64(copy n, const 1)
+    await call f[W[T]](borrow y, copy m)
+    drop y
+  }} [held: z, d]
+  drop d
+}}
+
+func entry() uses (suspend, crash) {{
+  z: Z = make Z(x: const 1)
+  await call f[Z](borrow z, const {n})
+}}
+"
+        )
+    };
+    for (limit, dropped) in [("log", false), ("crash", true)] {
+        let least = |n: usize| {
+            let m = module(&text(limit, n));
+            nulixc::verify::verify(&m).expect("проверщик принимает");
+            let run = |steps| {
+                let limits = Limits { steps, depth: 1000 };
+                interp::call_cancelled_at(&m, "entry", vec![], n as u64 + 2, limits)
+            };
+            // с точностью до сотой
+            let (mut less, mut enough) = (0, 1 << 20);
+            while enough - less > enough / 100 {
+                let steps = (less + enough) / 2;
+                match run(steps) {
+                    Err(Stop::OutOfSteps) => less = steps,
+                    _ => enough = steps,
+                }
+            }
+            let Err(Stop::Cancelled(log)) = run(enough) else {
+                panic!("uses ({}): {:?}", limit, run(enough));
+            };
+            assert_eq!(log.contains(&"f: drop d".to_string()), dropped);
+            enough
+        };
+        let (small, large) = (least(30), least(60));
+        assert!(large < 5 * small, "{}: {} и {}", limit, small, large);
+    }
+}
+
+/// Сверка с границей стоит шагов — столько, сколько узлов в методе, в границе и в раскрытых
+/// пунктах, — а повторная только узлов метода. Сверенное у каждого теста своё.
+#[test]
+fn limit_checks_cost_steps() {
+    const N: usize = 300;
+    let text = |limit: &str, calls: usize| {
+        let big = vec!["i64"; N].join(", ");
+        let call = format!("  call g[({})]()\n", big).repeat(calls);
+        format!(
+            "ir 1\n\nfunc g[T: std.Eq{}]() {{ }}\n\ntest \"t\" {{\n{1}}}\n\ntest \"ещё раз\" {{\n{1}}}\n",
+            limit, call
+        )
+    };
+    let least = |limit: &str, calls: usize| {
+        let m = module(&text(limit, calls));
+        let (mut less, mut enough) = (0, 1 << 20);
+        while less + 1 < enough {
+            let steps = (less + enough) / 2;
+            let r = interp::run_tests(&m, Limits { steps, depth: 10 }).expect("исполняется");
+            assert_eq!(r[0].stop, r[1].stop, "бюджет {}", steps);
+            match &r[0].stop {
+                Some(Stop::OutOfSteps) => less = steps,
+                None => enough = steps,
+                stop => panic!("{:?}", stop),
+            }
+        }
+        enough
+    };
+    let wide: Vec<String> = (0..N).map(|k| format!("s{}", k)).collect();
+    let wide = format!(" uses ({})", wide.join(", "));
+    // в наборах ширины N: пункты, которые от N не зависят, — меньше четверти
+    let cost = |limit: &str, calls: usize| {
+        let steps = (least(limit, calls) - least("", calls)) as usize;
+        assert!(steps % N < N / 4, "{}", steps);
+        steps / N
+    };
+    // метод и его раскрытие; потом — только метод
+    assert_eq!([cost(" uses ()", 1), cost(" uses ()", 3)], [2, 4]);
+    // граница — при подстановке и пока сверенное с ней живёт; потом — при подстановке
+    assert_eq!([cost(&wide, 1), cost(&wide, 3)], [4, 8]);
+}
+
+/// Неверный IR шага 4: интерпретатор останавливается с понятным сообщением, а не гадает.
 #[test]
 fn generic_errors_are_invalid_ir() {
     let cases: &[(&str, &str)] = &[

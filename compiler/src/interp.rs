@@ -24,7 +24,7 @@ use crate::ir_text;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 
@@ -137,7 +137,7 @@ pub fn stack_for(m: &Module, limits: &Limits) -> usize {
     };
     let levels = block_depth(m) + 8;
     // поиск реализаций рекурсивный и идёт поверх кадров вызовов; его уровень стоит около 6 КБ в
-    // выпускной сборке и 17 КБ в отладочной
+    // выпускной сборке и 18 КБ в отладочной
     let search = match has_generics(m) {
         true if cfg!(debug_assertions) => SEARCH_DEPTH * 24 * 1024,
         true => SEARCH_DEPTH * 8 * 1024,
@@ -701,23 +701,30 @@ impl Subst {
     }
 
     fn reqs_in(&self, r: &[Req], level: usize, room: &mut Room) -> Option<Vec<Req>> {
-        let add = |out: &mut Vec<Req>, q: Req, room: &mut Room| {
-            if !out.iter().any(|x| same_req(x, &q)) {
-                room.take(req_size(&q), level)?;
+        let mut out: Vec<Req> = Vec::new();
+        // имён в наборе бывает много, и повтор ищет таблица; пункты `(X as I).m` сверяются попарно:
+        // наборы в их аргументах — множества
+        let mut names = HashSet::new();
+        let mut add = |q: Req, size: Size, room: &mut Room| {
+            let new = match &q {
+                Req::Method { .. } => !out.iter().any(|x| same_req(x, &q)),
+                Req::Name(_) | Req::Crash | Req::Var(_) => names.insert(q.clone()),
+            };
+            if new {
+                room.take(size, level)?;
                 out.push(q);
             }
             Some(())
         };
-        let mut out = Vec::new();
         for q in r {
             match q {
                 Req::Var(v) => match self.reqs.get(v) {
                     Some(set) => {
                         for x in set {
-                            add(&mut out, x.clone(), room)?;
+                            add(x.clone(), req_size(x), room)?;
                         }
                     }
-                    None => add(&mut out, q.clone(), room)?,
+                    None => add(q.clone(), NODE, room)?,
                 },
                 Req::Method { ty, iface, method } => {
                     let q = Req::Method {
@@ -728,13 +735,10 @@ impl Subst {
                         },
                         method: method.clone(),
                     };
-                    // узлы пункта уже списаны, пока он строился
-                    if !out.iter().any(|x| same_req(x, &q)) {
-                        room.take(NODE, level)?;
-                        out.push(q);
-                    }
+                    // узлы частей уже списаны, пока они строились
+                    add(q, NODE, room)?;
                 }
-                Req::Name(_) | Req::Crash => add(&mut out, q.clone(), room)?,
+                Req::Name(_) | Req::Crash => add(q.clone(), NODE, room)?,
             }
         }
         Some(out)
@@ -1122,6 +1126,8 @@ struct Program<'m> {
     /// Найденные реализации: интерфейс с аргументами и тип — что найдено («найденное
     /// запоминает», план, раздел 4).
     found: RefCell<HashMap<Sought, Known<'m>>>,
+    /// Сверенное с границами ограничений: набор границы после подстановки — что с ней сверено.
+    borders: RefCell<HashMap<Vec<Req>, Border>>,
     /// Что ищется сейчас: поиск, который требует сам себя, — неверный IR.
     searching: RefCell<HashSet<Sought>>,
     /// Искомое, с которого поиск начался, — для сообщений.
@@ -1162,6 +1168,13 @@ type Sought = Rc<(IfaceRef, Type)>;
 /// Предел узлов одного типа, построенного подстановкой, как у rustc предел длины типа;
 /// превышение — `Stop::Limit`. Действует и там, где бюджета шагов нет, — в `nulixc run`.
 const TYPE_NODES: u64 = 1 << 20;
+
+/// Сколько узлов требований раскрывает сверка метода с границей; превышение — `Stop::Limit`.
+/// Методы, которые нужны друг другу с растущим аргументом, раскрывались бы без конца.
+const BORDER_NODES: u64 = 1 << 20;
+
+/// Сверенное с одной границей: у пункта — требование, с которым он из неё выходит, или `None`.
+type Border = Rc<RefCell<HashMap<Rc<Req>, Option<Rc<Req>>>>>;
 
 /// Предел вложенности такого типа — тоже `Stop::Limit`. Обход типа рекурсивный, а полиморфная
 /// рекурсия растит тип с каждым вызовом: уровень стоит до 0,7 КБ стека в выпускной сборке и до
@@ -1238,6 +1251,7 @@ impl<'m> Program<'m> {
             impls: HashMap::new(),
             inherent: Vec::new(),
             found: RefCell::new(HashMap::new()),
+            borders: RefCell::new(HashMap::new()),
             searching: RefCell::new(HashSet::new()),
             root: RefCell::new(None),
             level: Cell::new(0),
@@ -1395,6 +1409,7 @@ impl<'m> Program<'m> {
     fn start(&self, steps: u64) {
         self.steps.set(steps);
         self.found.borrow_mut().clear();
+        self.borders.borrow_mut().clear();
         self.unchecked.borrow_mut().clear();
         self.well_formed.borrow_mut().clear();
     }
@@ -1735,20 +1750,18 @@ impl<'m> Program<'m> {
             return Ok(None);
         };
         let uses = self.within(|room| s.reqs_in(uses, 1, room))?;
-        let allowed: HashSet<Req> = self.raised(uses.clone())?.into_iter().collect();
         for m in &decl.methods {
-            let method = Req::Method {
+            let method = Rc::new(Req::Method {
                 ty: t.clone(),
                 iface: i.clone(),
                 method: m.func.name.clone(),
-            };
-            let needs = self.raised(vec![method.clone()])?;
-            if let Some(q) = needs.iter().find(|q| !allowed.contains(*q)) {
+            });
+            if let Some(q) = self.beyond(&method, &uses)? {
                 let uses: Vec<String> = uses.iter().map(ir_text::req).collect();
                 return Ok(Some(format!(
                     "{} требует {}, а граница — uses ({})",
                     ir_text::req(&method),
-                    ir_text::req(q),
+                    ir_text::req(&q),
                     uses.join(", ")
                 )));
             }
@@ -1756,68 +1769,168 @@ impl<'m> Program<'m> {
         Ok(None)
     }
 
-    /// Что требуют эти пункты без параметров: службы и свойства. Вместо `(T as I).m` — требования
-    /// найденного метода, у `eq` и `cmp` кортежей и массивов — требования элементов (план,
-    /// раздел 5).
-    fn raised(&self, mut work: Vec<Req>) -> Result<Vec<Req>, Stop> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        while let Some(q) = work.pop() {
-            self.charge(req_size(&q).0)?;
-            if !seen.insert(q.clone()) {
-                continue;
+    /// Требование метода, которого нет в границе `uses`; `None` — в ней есть все. Сверяются службы
+    /// и свойства: вместо `(X as I).m` — требования найденного метода.
+    ///
+    /// Раскрывать до конца можно не всегда: методы бывают нужны друг другу с растущим аргументом, а
+    /// проверщику хватает того, что пункт стоит в самой границе. Поэтому такой пункт не
+    /// раскрывается, а если раскрывать надо и границу, обе стороны раскрываются понемногу, с
+    /// каждым разом глубже.
+    fn beyond(&self, method: &Rc<Req>, uses: &[Req]) -> Result<Option<Rc<Req>>, Stop> {
+        self.charge(req_size(method).0)?;
+        let known = self.borders.borrow().get(uses).cloned();
+        let border = match known {
+            Some(border) => border,
+            None => {
+                // граница живёт, пока живёт сверенное с ней
+                self.charge(uses.iter().map(|q| req_size(q).0).sum())?;
+                let new = Border::default();
+                self.borders.borrow_mut().insert(uses.to_vec(), new.clone());
+                new
             }
-            let Req::Method { ty, iface, method } = &q else {
-                out.push(q);
-                continue;
-            };
-            if compared_by_parts(iface, ty) {
-                let parts: &[Type] = match ty {
-                    Type::Tuple(ts) => ts,
-                    Type::Array(t, _) => std::slice::from_ref(t.as_ref()),
-                    _ => &[],
-                };
-                work.extend(parts.iter().map(|t| Req::Method {
-                    ty: t.clone(),
-                    iface: iface.clone(),
-                    method: method.clone(),
-                }));
-                continue;
-            }
-            let (found, decl) = match (
-                self.find_impl(iface, ty)?,
-                self.interfaces.get(iface.name.as_str()),
-            ) {
-                (Lookup::Found(found), Some(decl)) => (found, *decl),
-                _ => {
-                    return invalid(format!(
-                        "{}: {} не реализует {}",
-                        ir_text::req(&q),
-                        ir_text::ty(ty),
-                        ir_text::iface_ref(iface)
-                    ))
-                }
-            };
-            let mut s = found.subst;
-            let own = found.decl.methods.iter().find(|f| f.name == *method);
-            let default = decl.methods.iter().find(|m| m.func.name == *method);
-            let uses = match (own, default) {
-                (Some(f), _) => &f.uses,
-                (None, Some(m)) => {
-                    s = bind(&decl.generics, &iface.args, &ImplFor(iface, ty))?;
-                    &m.func.uses
-                }
-                (None, None) => {
-                    return invalid(format!(
-                        "{}: у интерфейса нет такого метода",
-                        ir_text::req(&q)
-                    ))
-                }
-            };
-            s.self_ty = Some(ty.clone());
-            work.extend(self.within(|room| s.reqs_in(uses, 1, room))?);
+        };
+        if let Some(known) = border.borrow().get(method) {
+            return Ok(known.clone());
         }
-        Ok(out)
+        let is_method = |q: &&Req| matches!(q, Req::Method { .. });
+        let mut allowed: HashSet<Req> = uses.iter().cloned().collect();
+        let mut closed: VecDeque<Req> = uses.iter().filter(is_method).cloned().collect();
+        let mut room = BORDER_NODES;
+        let mut items = 1;
+        loop {
+            let most = (!closed.is_empty()).then_some(items);
+            if let Some(beyond) = self.trace(method, &allowed, most, &mut room, &border)? {
+                return Ok(beyond);
+            }
+            for _ in 0..items {
+                let Some(q) = closed.pop_front() else {
+                    break;
+                };
+                for q in self.needs(&q, &mut room)? {
+                    if allowed.insert(q.clone()) && is_method(&&q) {
+                        closed.push_back(q);
+                    }
+                }
+            }
+            items *= 8;
+        }
+    }
+
+    /// Раскрывает требования метода, пока они не лягут в `allowed` — раскрытую границу, — и
+    /// запоминает в `border` итог для всех пунктов, которые прошёл. Если граница раскрыта ещё не
+    /// вся, раскрывает не больше `most` пунктов; `None` — этого не хватило или требования в
+    /// раскрытой части нет.
+    fn trace(
+        &self,
+        method: &Rc<Req>,
+        allowed: &HashSet<Req>,
+        most: Option<usize>,
+        room: &mut u64,
+        border: &Border,
+    ) -> Result<Option<Option<Rc<Req>>>, Stop> {
+        // пункт и номер раскрытого, которому он понадобился
+        type Item = (Rc<Req>, Option<usize>);
+        let mut open: Vec<Item> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut work: Vec<Item> = vec![(method.clone(), None)];
+        while let Some((q, mut by)) = work.pop() {
+            if allowed.contains(&*q) || seen.contains(&q) {
+                continue;
+            }
+            let known = match border.borrow().get(&q) {
+                Some(known) => Some(known.clone()),
+                None if matches!(*q, Req::Method { .. }) => None,
+                None if most.is_none() => Some(Some(q.clone())),
+                None => return Ok(None),
+            };
+            match known {
+                Some(None) => continue,
+                Some(beyond) => {
+                    let mut border = border.borrow_mut();
+                    while let Some(at) = by {
+                        border.insert(open[at].0.clone(), beyond.clone());
+                        by = open[at].1;
+                    }
+                    return Ok(Some(beyond));
+                }
+                None if most == Some(open.len()) => return Ok(None),
+                None => {}
+            }
+            let at = Some(open.len());
+            let needs = self.needs(&q, room)?;
+            work.extend(needs.into_iter().map(|q| (Rc::new(q), at)));
+            seen.insert(q.clone());
+            open.push((q, by));
+        }
+        border
+            .borrow_mut()
+            .extend(open.into_iter().map(|(q, _)| (q, None)));
+        Ok(Some(None))
+    }
+
+    /// Что требует пункт `(T as I).m` без параметров: требования найденного метода, а у `eq` и
+    /// `cmp` кортежей и массивов — тех же методов у элементов (план, раздел 5). Узлы раскрытого
+    /// пункта списываются с `room`.
+    fn needs(&self, q: &Req, room: &mut u64) -> Result<Vec<Req>, Stop> {
+        let Req::Method { ty, iface, method } = q else {
+            return Ok(Vec::new());
+        };
+        let nodes = req_size(q).0;
+        self.charge(nodes)?;
+        *room = match room.checked_sub(nodes) {
+            Some(left) => left,
+            None => {
+                return over_limit(format!(
+                    "сверка с границей раскрывает больше {} узлов требований",
+                    BORDER_NODES
+                ))
+            }
+        };
+        if compared_by_parts(iface, ty) {
+            let parts: &[Type] = match ty {
+                Type::Tuple(ts) => ts,
+                Type::Array(t, _) => std::slice::from_ref(t.as_ref()),
+                _ => &[],
+            };
+            let part = |t: &Type| Req::Method {
+                ty: t.clone(),
+                iface: iface.clone(),
+                method: method.clone(),
+            };
+            return Ok(parts.iter().map(part).collect());
+        }
+        let (found, decl) = match (
+            self.find_impl(iface, ty)?,
+            self.interfaces.get(iface.name.as_str()),
+        ) {
+            (Lookup::Found(found), Some(decl)) => (found, *decl),
+            _ => {
+                return invalid(format!(
+                    "{}: {} не реализует {}",
+                    ir_text::req(q),
+                    ir_text::ty(ty),
+                    ir_text::iface_ref(iface)
+                ))
+            }
+        };
+        let mut s = found.subst;
+        let own = found.decl.methods.iter().find(|f| f.name == *method);
+        let default = decl.methods.iter().find(|m| m.func.name == *method);
+        let uses = match (own, default) {
+            (Some(f), _) => &f.uses,
+            (None, Some(m)) => {
+                s = bind(&decl.generics, &iface.args, &ImplFor(iface, ty))?;
+                &m.func.uses
+            }
+            (None, None) => {
+                return invalid(format!(
+                    "{}: у интерфейса нет такого метода",
+                    ir_text::req(q)
+                ))
+            }
+        };
+        s.self_ty = Some(ty.clone());
+        self.within(|room| s.reqs_in(uses, 1, room))
     }
 
     /// Ограничения вызываемого выполнены: иначе IR неверен (план, раздел 4, правило 4).
