@@ -1868,13 +1868,15 @@ impl<'m> Program<'m> {
         most: usize,
     ) -> Result<Option<Option<Rc<Req>>>, Stop> {
         let mut room = BORDER_NODES;
+        // набор, который уже в границе или уже сверен, второй раз не нужен: наборы общие
+        let mut taken = HashSet::new();
         let mut allowed: HashSet<Rc<Req>> = uses.iter().cloned().collect();
         let mut closed: VecDeque<Rc<Req>> = uses.iter().filter(|q| is_method(q)).cloned().collect();
         for _ in 0..most {
             let Some(q) = closed.pop_front() else {
                 break;
             };
-            for q in self.next(&q, &mut room)? {
+            for q in self.next(&q, &mut room, &mut taken)? {
                 if allowed.insert(q.clone()) && is_method(&q) {
                     closed.push_back(q);
                 }
@@ -1893,7 +1895,7 @@ impl<'m> Program<'m> {
             if seen.len() > most {
                 return Ok(None);
             }
-            work.extend(self.next(&q, &mut room)?);
+            work.extend(self.next(&q, &mut room, &mut taken)?);
         }
         Ok(Some(None))
     }
@@ -2000,11 +2002,17 @@ impl<'m> Program<'m> {
         Ok(names.into())
     }
 
-    /// Чего требует пункт: если он раскрыт до конца — сразу всё, иначе — то, что в `uses` самого
-    /// метода.
-    fn next(&self, q: &Req, room: &mut u64) -> Result<Vec<Rc<Req>>, Stop> {
+    /// Чего требует пункт: если он раскрыт до конца — сразу всё, что в наборе, если его нет среди
+    /// `taken`; иначе — то, что в `uses` самого метода.
+    fn next(
+        &self,
+        q: &Req,
+        room: &mut u64,
+        taken: &mut HashSet<*const [Rc<Req>]>,
+    ) -> Result<Vec<Rc<Req>>, Stop> {
         let opened = self.opened.borrow().get(q).cloned();
         match opened {
+            Some(names) if !taken.insert(Rc::as_ptr(&names)) => Ok(Vec::new()),
             Some(names) => {
                 self.charge(names.len() as u64)?;
                 Ok(names.to_vec())

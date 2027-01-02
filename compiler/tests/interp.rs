@@ -2118,7 +2118,7 @@ test \"t\" {
   call than[Pair[u8], Pair[i64]]()
   call than[Node[Log], Node[Node[Log]]]()
   call than[(Log, Log), Array[Log, 3]]()
-  call than[(Log, Log), Node[Node[Node[Node[Node[Log]]]]]]()
+  call than[(Log, Log), Node[Node[Node[Node[Node[Node[Node[Node[Node[Node[Node[Node[Log]]]]]]]]]]]]]()
   local o: Only[Pair[i64]]
   call same[Array[Pair[i64], 2]]()
   call owned[Pair[i64]]()
@@ -2255,15 +2255,45 @@ func entry() uses (suspend) {
   y: Y = make Y(x: const 1)
   await call go[Y](move y)
 }
+
+struct R[A, T] { a: A, t: T }
+
+impl[A: std.Copy and std.From[i64] uses ((T as std.From[V[T]]).from), T: std.Copy and std.From[V[T]]] std.Copy for R[A, T] { }
+
+impl[T: std.Copy] std.Copy for H[T] { }
+
+impl std.From[i64] for Y {
+  func from(value: i64 take) -> Y uses (crash) {
+    crash \"нет\"
+  }
+}
+
+func still[T: std.Copy and std.From[V[T]]](x: T) uses (suspend) {
+  y: Y = make Y(x: const 1)
+  h: H[T] = make H[T](x: copy x)
+  r: R[Y, H[T]] = make R[Y, H[T]](a: copy y, t: copy h)
+  await call tick()
+}
+
+func calm() uses (suspend) {
+  y: Y = make Y(x: const 1)
+  await call still[Y](borrow y)
+}
 ";
     let m = module(base);
     nulixc::verify::verify(&m).expect("проверщик принимает");
     assert_eq!(call(&m, "entry", vec![]), Ok(Value::Unit));
-    // о простоте P[T] проверщик ничего не доказывал; бюджета шагов нет, как в `nulixc run`
+    // бюджета шагов нет, как в `nulixc run`
     let limits = Limits {
         steps: u64::MAX,
         depth: 100,
     };
+    // `crash` в границе нашёлся сразу, хотя она раскрывается без конца: R[Y, H[Y]] простой
+    assert_eq!(
+        interp::call_cancelled_at(&m, "calm", vec![], 2, limits),
+        Err(Stop::Cancelled(Vec::new()))
+    );
+    // о простоте P[T] проверщик ничего не доказывал
     match interp::call_cancelled_at(&m, "entry", vec![], 2, limits) {
         Err(Stop::Limit(m)) if m.contains("раскрывает больше 1048576 узлов") =>
             {}
