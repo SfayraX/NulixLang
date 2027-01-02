@@ -206,7 +206,7 @@ const TYPES: [&str; 26] = [
     "Router[uses (fs)]",
 ];
 
-const IFACES: [&str; 9] = [
+const IFACES: [&str; 11] = [
     "std.Copy",
     "std.Eq",
     "std.Ord",
@@ -216,9 +216,11 @@ const IFACES: [&str; 9] = [
     "Same",
     "Into[i64]",
     "Holds[Self]",
+    "Twins",
+    "Even",
 ];
 
-const NEEDS: [&str; 8] = [
+const NEEDS: [&str; 9] = [
     "crash",
     "fs",
     "net",
@@ -227,6 +229,7 @@ const NEEDS: [&str; 8] = [
     "(T as std.Eq).eq",
     "(T as std.Ord).cmp",
     "(U as std.From[T]).from",
+    "(U as std.Eq).eq",
 ];
 
 /// Слова строки: имена, в том числе с приставкой `std.`, вместе с аргументами в скобках.
@@ -287,21 +290,65 @@ fn replace_word(line: &str, pool: &[&str], rng: &mut Rng) -> Option<String> {
     Some(format!("{}{}{}", &line[..a], to, &line[b..]))
 }
 
-/// Список в скобках после слова: `uses (…)`, `without (…)`. Границы того, что внутри скобок.
-fn list_after(line: &str, word: &str) -> Option<(usize, usize)> {
-    let a = line.rfind(word)? + word.len();
+/// Какой-нибудь список в скобках после слова: `uses (…)`, `without (…)`. Границы того, что
+/// внутри скобок.
+fn list_after(line: &str, word: &str, rng: &mut Rng) -> Option<(usize, usize)> {
+    let all: Vec<usize> = line.match_indices(word).map(|(a, _)| a).collect();
+    if all.is_empty() {
+        return None;
+    }
+    let a = all[rng.below(all.len())] + word.len();
+    Some((a, closing(line, a)?))
+}
+
+/// Где закрывается скобка, открытая перед `a`.
+fn closing(line: &str, a: usize) -> Option<usize> {
     let mut depth = 1;
     for (j, c) in line[a..].char_indices() {
         match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
             _ => {}
         }
         if depth == 0 {
-            return Some((a, a + j));
+            return Some(a + j);
         }
     }
     None
+}
+
+/// Граница у ограничения: убрать или поставить — у какого-нибудь интерфейса прелюдии в
+/// заголовке.
+fn mutate_limit(l: &str, rng: &mut Rng) -> Option<String> {
+    let spots: Vec<usize> = ["std.Eq", "std.Ord", "std.From["]
+        .iter()
+        .flat_map(|w| l.match_indices(w).map(|(a, w)| (a, a + w.len())))
+        .filter(|&(a, _)| l[..a].ends_with(": ") || l[..a].ends_with(" and "))
+        .filter_map(|(_, b)| match l[..b].ends_with('[') {
+            true => closing(l, b).map(|end| end + 1),
+            false => Some(b),
+        })
+        .collect();
+    if spots.is_empty() {
+        return None;
+    }
+    let at = spots[rng.below(spots.len())];
+    let limit = " uses (";
+    if l[at..].starts_with(limit) {
+        let end = closing(l, at + limit.len())?;
+        return Some(format!("{}{}", &l[..at], &l[end + 1..]));
+    }
+    let mut needs = Vec::new();
+    for _ in 0..rng.below(3) {
+        needs.push(NEEDS[rng.below(NEEDS.len())]);
+    }
+    Some(format!(
+        "{}{}{}){}",
+        &l[..at],
+        limit,
+        needs.join(", "),
+        &l[at..]
+    ))
 }
 
 /// Пункты списка через запятую верхнего уровня.
@@ -334,7 +381,8 @@ fn decl_end(lines: &[String], i: usize) -> usize {
     end.unwrap_or(i)
 }
 
-/// Порчи шага 4: типы, интерфейсы, методы, ограничения, требования, `await` и объявления.
+/// Порчи шага 4: типы, интерфейсы, методы, ограничения и их границы, требования, `await` и
+/// объявления.
 fn mutate_types(lines: &mut Vec<String>, rng: &mut Rng) -> bool {
     let is_head = |l: &str| {
         let t = l.trim_start();
@@ -393,6 +441,15 @@ fn mutate_types(lines: &mut Vec<String>, rng: &mut Rng) -> bool {
             if !is_head(&l) {
                 return false;
             }
+            if rng.below(2) == 0 {
+                return match mutate_limit(&l, rng) {
+                    Some(n) => {
+                        lines[i] = n;
+                        true
+                    }
+                    None => false,
+                };
+            }
             let Some(a) = l.find('[') else {
                 return false;
             };
@@ -416,7 +473,7 @@ fn mutate_types(lines: &mut Vec<String>, rng: &mut Rng) -> bool {
         6 | 7 => {
             // требования и запреты: убрать пункт, добавить пункт, добавить список
             let word = ["uses (", "without ("][rng.below(2)];
-            match list_after(&l, word) {
+            match list_after(&l, word, rng) {
                 Some((a, b)) => {
                     let mut items = list_items(&l[a..b]);
                     if items.is_empty() || rng.below(2) == 0 {

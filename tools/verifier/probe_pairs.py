@@ -59,6 +59,9 @@ SMALL = dict(
     nest=1,        # вложенность блоков
     sets=1,        # пункты в наборе-аргументе
     again=1,       # повторы первого в каждом списке: ограничений, требуемых, служб, запретов
+    limits=1,      # границы требований у одного ограничения
+    litems=1,      # службы в границе
+    lchain=2,      # границы цепочкой: одна отсылает к методу следующего параметра
     name_type=1, name_iface=1, name_method=1, name_func=1, name_service=1, name_param=1, name_field=1,
     name_variant=1, name_var=1,
 )
@@ -121,6 +124,21 @@ def gen(d, error=False):
     out += [f'impl[{tps}, {rps}] {T}[{tps}, ' + join(d['rparams'], lambda i: f'uses ({E}{i})') + '] {\n'
             + ''.join(f'  func h{b}x{i}() {{ }}\n' for i in range(d['inherent'])) + '}' for b in range(d['blocks'])]
     out += [f'struct Q{i} {{ }}\n\nimpl std.Copy for Q{i} {{ }}\n\nimpl std.Copy for {T}V[Q{i}] {{ }}' for i in range(d['copies'])]
+    # граница у ограничения: реализация подходит тем, кто укладывается в обещание интерфейса, и
+    # выводится это через границы вызывающей функции — доказывает последняя из них
+    lits, eq = ', '.join(f'l{S}{i}' for i in range(d['litems'])), lambda t: f'({t} as std.Eq).eq'
+    out += [f'interface Lim {{\n  func lim(self: Self) uses ({lits})\n}}', 'struct LP[T] { x: T }',
+            f'impl[T: std.Eq uses ({lits})] Lim for LP[T] {{\n  func lim(self: LP[T]) uses ({eq("T")}) {{\n'
+            f'    t: bool = call {eq("T")}(borrow self.x, borrow self.x)\n  }}\n}}']
+    to_next = lambda i: ' and '.join(f'std.Eq uses ({eq(f"L{i + 1}")}' + (f', more{j}' if j else '') + ')'
+                                     for j in reversed(range(d['limits'])))
+    lgen = ', '.join([f'L{i}: {to_next(i)}' for i in range(d['lchain'] - 1)] + [f'L{d["lchain"] - 1}: std.Eq uses ({lits})'])
+    out += [f'func l{i}[{lgen}](p: LP[L0]) uses ({eq("L0")}) {{\n'
+            + '  call (LP[L0] as Lim).lim(borrow p)\n' * d['calls'] + '}' for i in range(d['funcs'])]
+    out += [f'struct LK{i} {{ }}\n\nimpl std.Eq for LK{i} {{\n  func eq(self: LK{i}, other: LK{i}) -> bool uses ({lits}) {{\n'
+            f'    return const true\n  }}\n}}' for i in range(d['kinds'])]
+    out += [f'func lg{i}(p: LP[LK{i % d["kinds"]}]) uses ({lits}) {{\n  call l0[' + ', '.join([f'LK{i % d["kinds"]}'] * d['lchain'])
+            + '](borrow p)\n}' for i in range(d['tests'])]
     # функция, где всё это требуется, и те, кто её зовёт
     fgen = f'[T: {bounds}, ' + ', '.join(f'uses {e} without ({", ".join(bans)})' for e in evars) + ']'
     fsig = (f'func {F}{fgen}(' + ', '.join([f'{P}: T'] + [f'{P}{i}: i64' for i in range(1, d['params'])])

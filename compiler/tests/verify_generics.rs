@@ -420,6 +420,7 @@ fn types_are_well_formed_wherever_they_are_written() {
         ("func f(x: ТИП) { }", "функция f"),
         ("func f() -> ТИП {\n  loop L0 [held:] { }\n}", "функция f"),
         ("func f[T: J[ТИП]]() { }", "функция f"),
+        ("func f[T: std.From[ТИП] uses ()]() { }", "функция f"),
         ("interface A[X: J[ТИП]] { }", "интерфейс A"),
         ("interface A: J[ТИП] { }", "интерфейс A"),
         (
@@ -1723,15 +1724,16 @@ fn proofs_are_at_most_128_impls_deep() {
     rejected(&text(&[128]), "тест «t» › 1", too_deep);
     rejected(&text(&[60, 127, 128]), "тест «t» › 3", too_deep);
     rejected(&text(&[100, 200]), "тест «t» › 2", too_deep);
-    // реализации внутри кортежа считаются и тогда, когда ответ о нём уже есть
-    let tuples = |calls: &[&str]| {
-        let deep =
-            |n: usize, inner: &str| format!("{}{}{}", "Wrap[".repeat(n), inner, "]".repeat(n));
-        let inner = format!("({}, u8)", deep(70, "i64"));
+    // реализации внутри кортежа считаются и тогда, когда ответ о нём уже есть, — самой глубокой
+    // его части, где бы она ни стояла
+    let deep = |n: usize, inner: &str| format!("{}{}{}", "Wrap[".repeat(n), inner, "]".repeat(n));
+    let tuples = |after: &str, calls: &[&str]| {
+        let inner = format!("({}, {})", deep(70, "i64"), after);
         let mut s = "struct Wrap[T] { x: T }\n\nimpl[T: std.Copy] std.Copy for Wrap[T] { }\n\nfunc f[T: std.Copy]() { }\n\ntest \"t\" {\n".to_string();
         for c in calls {
             let ty = match *c {
                 "кортеж" => inner.clone(),
+                "кортеж в кортеже" => format!("({}, u8)", inner),
                 "в пределе" => deep(58, &inner),
                 _ => deep(59, &inner),
             };
@@ -1739,10 +1741,43 @@ fn proofs_are_at_most_128_impls_deep() {
         }
         s + "}"
     };
-    accepted(&tuples(&["кортеж", "в пределе"]));
-    accepted(&tuples(&["в пределе"]));
-    rejected(&tuples(&["глубже"]), "тест «t» › 1", too_deep);
-    rejected(&tuples(&["кортеж", "глубже"]), "тест «t» › 2", too_deep);
+    for after in ["u8", "(u8, u8)"] {
+        accepted(&tuples(after, &["кортеж", "в пределе"]));
+        accepted(&tuples(after, &["в пределе"]));
+        rejected(&tuples(after, &["глубже"]), "тест «t» › 1", too_deep);
+        for first in ["кортеж", "кортеж в кортеже"] {
+            rejected(&tuples(after, &[first, "глубже"]), "тест «t» › 2", too_deep);
+        }
+    }
+    // сверка границы тоже ищет реализации: здесь `From` у `U` — ещё один уровень. Сверка у `Leaf`
+    // и `Twin` одна, и у второго из них помнится она, а не реализация
+    let limits = |calls: &[(usize, &str)]| {
+        let mut s = "struct Wrap[T] { x: T }\n\ninterface Mark { }\n\nimpl[T: Mark] Mark for Wrap[T] { }\n\nfunc f[T: Mark]() { }\n".to_string();
+        for name in ["Leaf", "Twin"] {
+            s += &format!("\nstruct {name}[T] {{ x: T }}\n\nimpl[T: std.Eq uses (crash)] Mark for {name}[T] {{ }}\n");
+        }
+        s += "\nfunc g[T: std.Eq uses ((U as std.From[U]).from), U]() {\n";
+        for (n, name) in calls {
+            s += &format!("  call f[{}]()\n", deep(*n, &format!("{}[T]", name)));
+        }
+        s + "}"
+    };
+    accepted(&limits(&[(126, "Leaf")]));
+    rejected(&limits(&[(127, "Leaf")]), "функция g › 1", too_deep);
+    for name in ["Leaf", "Twin"] {
+        accepted(&limits(&[(0, "Leaf"), (126, name)]));
+        rejected(
+            &limits(&[(0, "Leaf"), (127, name)]),
+            "функция g › 2",
+            too_deep,
+        );
+    }
+    // глубина у каждого ответа своя, даже если рядом нашёлся глубокий
+    accepted(&format!(
+        "struct Wrap[T] {{ x: T }}\n\nstruct Small {{ }}\n\ninterface I {{ }}\n\nimpl I for i64 {{ }}\n\nimpl I for Small {{ }}\n\nimpl[T: I] I for Wrap[T] {{ }}\n\ninterface Both[A] {{ }}\n\nimpl[A: I, B: I] Both[A] for (A, B) {{ }}\n\nfunc f[T: I]() {{ }}\n\nfunc g[A, T: Both[A]]() {{ }}\n\ntest \"t\" {{\n  call g[{deep}, ({deep}, Small)]()\n  call f[{wrapped}]()\n}}",
+        deep = deep(100, "i64"),
+        wrapped = deep(60, "Small"),
+    ));
     // глубина отрицательного ответа помнится тоже: на большей глубине ответа уже нет
     let own = |depths: &[usize]| {
         let mut s = "struct Wrap[T] { x: T }\n\nstruct Own { }\n\nimpl[T: std.Copy] std.Copy for Wrap[T] { }\n".to_string();
@@ -1839,6 +1874,29 @@ fn work_is_bounded_by_the_size_of_the_module() {
     };
     accepted(&heads(100));
     rejected(&heads(700), "реализация I[K", out_of_steps);
+    // требования: у каждого из 60 уровней типа свои 100 служб, и тип с другим листом складывает
+    // их заново
+    let sets = |types: usize| {
+        let mut s = "struct P[T, U] { x: T, y: U }\n\nimpl[T: std.Eq uses (LIST), U: std.Eq] std.Eq for P[T, U] {\n  func eq(self: P[T, U], other: P[T, U]) -> bool uses ((T as std.Eq).eq, (U as std.Eq).eq) {\n    return const true\n  }\n}\n".to_string();
+        let own = |k: usize| {
+            (0..100)
+                .map(|n| format!("s{k}_{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for k in 0..60 {
+            s += &format!("\nstruct Z{k} {{ x: i64 }}\n\nimpl std.Eq for Z{k} {{\n  func eq(self: Z{k}, other: Z{k}) -> bool uses ({}) {{\n    return const true\n  }}\n}}\n", own(k));
+        }
+        let all = (0..60).map(own).collect::<Vec<_>>().join(", ");
+        s += "\nfunc f[T: std.Eq uses (LIST)]() { }\n\ntest \"t\" {\n";
+        for n in 0..types {
+            let ty = (0..60).fold(format!("Array[i64, {n}]"), |t, k| format!("P[{t}, Z{k}]"));
+            s += &format!("  call f[{ty}]()\n");
+        }
+        (s + "}").replace("LIST", &all)
+    };
+    accepted(&sets(2));
+    rejected(&sets(20), "тест «t» › ", out_of_steps);
     // указатель: заголовок шириной `n` — у каждого из `n` методов, а `Self` — у `n` аргументов
     let list = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join(", ");
     let bytes = |n: usize| vec!["u8"; n].join(", ");
@@ -2383,6 +2441,23 @@ impl[uses E without (log, suspend)] std.Eq for R[uses (E)] {
             "interface B[T: Same] { }\n\ninterface C: B[(R[uses (net)], i64)] { }",
             true,
         ),
+        // границы: у требуемого интерфейса, одна из другой и через другой параметр
+        (
+            "interface L: std.Eq uses (log) { }\n\ninterface M[T: std.Eq uses (log, net)] { }\n\ninterface N[T: L]: M[T] { }\n\nimpl L for i64 { }",
+            true,
+        ),
+        (
+            "interface L: std.Eq uses (log) { }\n\ninterface M[T: std.Eq uses (net)] { }\n\ninterface N[T: L]: M[T] { }",
+            false,
+        ),
+        (
+            "struct S[T: std.Eq uses (log)] { x: T }\n\nstruct Last[T: std.Eq uses ((U as std.Eq).eq), U: std.Eq uses (log)] { x: S[T], y: U }",
+            true,
+        ),
+        (
+            "struct S[T: std.Eq uses (log)] { x: T }\n\nstruct Last[T: std.Eq uses ((U as std.Eq).eq), U: std.Eq uses (net)] { x: S[T], y: U }",
+            false,
+        ),
     ];
     let full = [
         (
@@ -2412,6 +2487,22 @@ impl B for P {
         (
             "func f(x: W[W[W[i64]]] take) {\n  y: W[W[W[i64]]] = move x\n  drop y\n}",
             true,
+        ),
+        (
+            "func most[T: std.Eq uses (net)](x: T) { }\n\nfunc f(x: (R[uses (net)], i64)) {\n  call most[(R[uses (net)], i64)](borrow x)\n}",
+            true,
+        ),
+        (
+            "func most[T: std.Eq uses (net)](x: T) { }\n\nfunc f(x: (R[uses (net, fs)], i64)) {\n  call most[(R[uses (net, fs)], i64)](borrow x)\n}",
+            false,
+        ),
+        (
+            "impl[T: std.Copy and std.Eq uses ()] std.Copy for W[T] { }\n\nfunc f(x: W[i64]) -> W[i64] {\n  return copy x\n}",
+            true,
+        ),
+        (
+            "impl[T: std.Copy and std.Eq uses ()] std.Copy for W[T] { }\n\nfunc f(x: W[R[uses (net)]]) -> W[R[uses (net)]] {\n  return copy x\n}",
+            false,
         ),
     ];
     let bare = bare.map(|(end, ok)| (format!("{}\n{}", decls, end), ok));
@@ -3046,6 +3137,860 @@ test \"t\" {
     );
 }
 
+// ───────── граница требований у ограничения ─────────
+
+/// `Same` сравнивает два значения `T`, а о сравнении в его обещании ни слова. `Log` сравнивает
+/// себя через `fs`, `Num` может дать аварию, а у `i64` не бывает ни того, ни другого.
+const SAME: &str = "
+interface Same {
+  func same(self: Self) -> bool
+}
+
+struct Pair[T] { a: T, b: T }
+
+impl[T: std.Eq uses (crash)] Same for Pair[T] {
+  func same(self: Pair[T]) -> bool uses ((T as std.Eq).eq) {
+    t: bool = call (T as std.Eq).eq(borrow self.a, borrow self.b)
+    return copy t
+  }
+}
+
+struct Log { n: i64 }
+
+impl std.Eq for Log {
+  func eq(self: Log, other: Log) -> bool uses (fs) {
+    t: bool = eq.i64(copy self.n, copy other.n)
+    return copy t
+  }
+}
+
+struct Num { n: i64 }
+
+impl std.Eq for Num {
+  func eq(self: Num, other: Num) -> bool uses (crash) {
+    d: i64 = sub.i64(copy self.n, copy other.n)
+    t: bool = eq.i64(copy d, const 0)
+    return copy t
+  }
+}
+
+func ask[S: Same](s: S) -> bool uses (crash) {
+  t: bool = call (S as Same).same(borrow s)
+  return copy t
+}
+";
+
+/// Обобщённая реализация подходит только тем аргументам, чьи требования укладываются в обещание
+/// интерфейса: условие записано границей у ограничения. У известного типа оно проверяется сразу,
+/// у параметра — поднимается в сигнатуру вызывающей функции.
+#[test]
+fn an_impl_applies_only_where_requirements_fit_the_promise() {
+    let base = format!(
+        "{SAME}
+func up[A: std.Eq uses (crash)](p: Pair[A]) -> bool uses ((A as std.Eq).eq, crash) {{
+  t: bool = call (Pair[A] as Same).same(borrow p)
+  u: bool = call ask[Pair[A]](borrow p)
+  return copy t
+}}
+
+test \"t\" {{
+  p: Pair[i64] = make Pair[i64](a: const 1, b: const 1)
+  t0: bool = call (Pair[i64] as Same).same(borrow p)
+  t1: bool = call ask[Pair[i64]](borrow p)
+  t2: bool = call up[i64](borrow p)
+  drop p
+  n: Num = make Num(n: const 1)
+  m: Num = make Num(n: const 1)
+  q: Pair[Num] = make Pair[Num](a: move n, b: move m)
+  t3: bool = call up[Num](borrow q)
+  drop q
+  i: Log = make Log(n: const 1)
+  t4: bool = call (Log as std.Eq).eq(borrow i, borrow i)
+  drop i
+}}
+"
+    );
+    spoils(
+        &base,
+        &[
+            // без границы требования метода не видны при вызове через интерфейс
+            (
+                "impl[T: std.Eq uses (crash)] Same",
+                "impl[T: std.Eq] Same",
+                "реализация Same для Pair[T], метод same",
+                "требование (T as std.Eq).eq за границей интерфейса",
+            ),
+            (
+                "impl[T: std.Eq uses (crash)] Same",
+                "impl[T: std.Eq uses (crash, fs)] Same",
+                "реализация Same для Pair[T], метод same",
+                "требование (T as std.Eq).eq за границей интерфейса",
+            ),
+            // а с ней тип, который в неё не укладывается, интерфейса не реализует
+            (
+                "impl[T: std.Eq uses (crash)] Same",
+                "impl[T: std.Eq uses ()] Same",
+                "функция up › 1",
+                "Pair[A] не реализует Same (E0277)",
+            ),
+            (
+                "  i: Log = make Log(n: const 1)\n",
+                "  i: Log = make Log(n: const 1)\n  local w: Pair[Log]\n  t5: bool = call (Pair[Log] as Same).same(borrow w)\n",
+                "тест «t» › 13",
+                "Pair[Log] не реализует Same (E0277)",
+            ),
+            (
+                "  i: Log = make Log(n: const 1)\n",
+                "  i: Log = make Log(n: const 1)\n  local w: Pair[Log]\n  t5: bool = call ask[Pair[Log]](borrow w)\n",
+                "тест «t» › 13",
+                "ограничение S: Same не выполнено для Pair[Log] (E0277)",
+            ),
+            // условие поднимается к вызывающей функции и сверяется у её вызовов
+            (
+                "func up[A: std.Eq uses (crash)]",
+                "func up[A: std.Eq]",
+                "функция up › 1",
+                "Pair[A] не реализует Same (E0277)",
+            ),
+            (
+                "  i: Log = make Log(n: const 1)\n",
+                "  i: Log = make Log(n: const 1)\n  local w: Pair[Log]\n  t5: bool = call up[Log](borrow w)\n",
+                "тест «t» › 13",
+                "ограничение A: (Log as std.Eq).eq требует fs, а граница — uses (crash)",
+            ),
+            // метод, который обещает обойтись без аварии, и от T требует того же
+            (
+                "  func same(self: Self) -> bool\n",
+                "  func same(self: Self) -> bool without (crash)\n",
+                "реализация Same для Pair[T], метод same",
+                "требование (T as std.Eq).eq встречает запрет crash",
+            ),
+        ],
+    );
+    // уже граница вызывающей — шире то, что ей обещано
+    accepted(
+        &base
+            .replace(
+                "func up[A: std.Eq uses (crash)]",
+                "func up[A: std.Eq uses ()]",
+            )
+            .replace("  t3: bool = call up[Num](borrow q)\n", ""),
+    );
+    // без аварии: `i64` подходит, а `Num` — нет
+    let calm = SAME
+        .replace("-> bool\n}", "-> bool without (crash)\n}")
+        .replace("impl[T: std.Eq uses (crash)]", "impl[T: std.Eq uses ()]");
+    let call = |t: &str| {
+        format!("{calm}\nfunc f(p: Pair[{t}]) -> bool {{\n  t: bool = call (Pair[{t}] as Same).same(borrow p)\n  return copy t\n}}")
+    };
+    accepted(&call("i64"));
+    rejected(
+        &call("Num"),
+        "функция f › 1",
+        "Pair[Num] не реализует Same (E0277)",
+    );
+}
+
+/// Граница — знание о параметре: из неё следует, что его методам нужно не больше записанного.
+/// Одна ведёт к другой, но круг ничего не доказывает.
+#[test]
+fn limits_follow_from_each_other() {
+    let up = |generics: &str| {
+        format!(
+            "{SAME}\nfunc up[{generics}](p: Pair[A]) -> bool uses ((A as std.Eq).eq, crash) {{\n  t: bool = call (Pair[A] as Same).same(borrow p)\n  return copy t\n}}"
+        )
+    };
+    let no = |generics: &str| {
+        rejected(
+            &up(generics),
+            "функция up › 1",
+            "Pair[A] не реализует Same (E0277)",
+        )
+    };
+    let method = |t: &str| format!("({t} as std.Eq).eq");
+    // через границу другого параметра — и через две
+    accepted(&up(&format!(
+        "A: std.Eq uses ({}), B: std.Eq uses (crash)",
+        method("B")
+    )));
+    accepted(&up(&format!(
+        "A: std.Eq uses ({}, crash), B: std.Eq uses ({}), C: std.Eq uses ()",
+        method("B"),
+        method("C")
+    )));
+    no(&format!("A: std.Eq uses ({}), B: std.Eq", method("B")));
+    no(&format!(
+        "A: std.Eq uses ({}), B: std.Eq uses (fs)",
+        method("B")
+    ));
+    // нужны все пункты границы, а границ хватает одной
+    no(&format!(
+        "A: std.Eq uses ({}, {}), B: std.Eq uses (crash), C: std.Eq",
+        method("B"),
+        method("C")
+    ));
+    accepted(&up("A: std.Eq uses (fs) and std.Eq uses (crash)"));
+    accepted(&up("A: std.Eq uses (crash) and std.Eq uses (fs)"));
+    accepted(&up(&format!(
+        "A: std.Eq uses ({}) and std.Eq uses ({}), B: std.Eq, C: std.Eq uses (crash)",
+        method("B"),
+        method("C")
+    )));
+    no(&format!(
+        "A: std.Eq uses ({}) and std.Eq uses ({}), B: std.Eq, C: std.Eq",
+        method("B"),
+        method("C")
+    ));
+    // круг
+    no(&format!(
+        "A: std.Eq uses ({}), B: std.Eq uses ({})",
+        method("B"),
+        method("A")
+    ));
+    no(&format!("A: std.Eq uses ({})", method("A")));
+    accepted(&up(&format!(
+        "A: std.Eq uses ({}), B: std.Eq uses ({}) and std.Eq uses (crash)",
+        method("B"),
+        method("A")
+    )));
+    // граница — у методов своего интерфейса: об `eq` граница `std.Ord` не говорит ничего
+    no("A: std.Ord uses (crash)");
+    accepted(&up("A: std.Ord uses (fs) and std.Eq uses (crash)"));
+    // переменная — тоже пункт: её набор известен только у вызова
+    no("A: std.Eq uses (E), uses E");
+    no("A: std.Eq uses (E), uses E without (fs)");
+}
+
+/// У каждой из нескольких границ своё обещание: аргумент обязан уложиться во все. Переменные и
+/// методы других параметров в границе раскрываются у вызова.
+#[test]
+fn arguments_fit_every_limit() {
+    let base = format!(
+        "{SAME}
+func both[A: std.Eq uses (crash) and std.Eq uses (crash, fs)](a: A) {{ }}
+
+func given[A: std.Eq uses (E), uses E](a: A) {{ }}
+
+func than[A: std.Eq uses ((B as std.Eq).eq), B: std.Eq](a: A, b: B) {{ }}
+
+func from[A: std.From[B] uses (crash), B](a: A, b: B) {{ }}
+
+struct Meters {{ n: i64 }}
+
+impl std.From[i64] for Meters {{
+  func from(value: i64 take) -> Meters {{
+    m: Meters = make Meters(n: copy value)
+    return move m
+  }}
+}}
+
+impl std.From[u8] for Meters {{
+  func from(value: u8 take) -> Meters uses (fs) {{
+    m: Meters = make Meters(n: const 0)
+    return move m
+  }}
+}}
+
+test \"t\" {{
+  l: Log = make Log(n: const 1)
+  n: Num = make Num(n: const 1)
+  e: Meters = make Meters(n: const 1)
+  call both[Num](borrow n)
+  call given[Log, uses (fs)](borrow l)
+  call given[Num, uses (fs, crash)](borrow n)
+  call than[Log, Log](borrow l, borrow l)
+  call than[i64, Num](const 1, borrow n)
+  call than[(Log, i64), Array[Log, 2]](borrow pair, borrow two)
+  call from[Meters, i64](borrow e, const 1)
+  drop e
+  drop n
+  drop l
+  drop pair
+  drop two
+}}
+"
+    );
+    let base = base.replace(
+        "  call both[Num](borrow n)\n",
+        "  l1: Log = make Log(n: const 1)\n  l2: Log = make Log(n: const 1)\n  l3: Log = make Log(n: const 1)\n  pair: (Log, i64) = tuple(move l1, const 1)\n  two: Array[Log, 2] = array(move l2, move l3)\n  call both[Num](borrow n)\n",
+    );
+    spoils(
+        &base,
+        &[
+            (
+                "call both[Num](borrow n)",
+                "call both[Log](borrow l)",
+                "тест «t» › 9",
+                "ограничение A: (Log as std.Eq).eq требует fs, а граница — uses (crash)",
+            ),
+            (
+                "call given[Log, uses (fs)]",
+                "call given[Log, uses (crash)]",
+                "тест «t» › 10",
+                "ограничение A: (Log as std.Eq).eq требует fs, а граница — uses (crash)",
+            ),
+            (
+                "call given[Num, uses (fs, crash)]",
+                "call given[Num, uses ()]",
+                "тест «t» › 11",
+                "ограничение A: (Num as std.Eq).eq требует crash, а граница — uses ()",
+            ),
+            (
+                "call than[Log, Log](borrow l, borrow l)",
+                "call than[Log, Num](borrow l, borrow n)",
+                "тест «t» › 12",
+                "ограничение A: (Log as std.Eq).eq требует fs, а граница — uses ((Num as std.Eq).eq)",
+            ),
+            (
+                "call than[(Log, i64), Array[Log, 2]](borrow pair, borrow two)",
+                "call than[(Log, i64), i64](borrow pair, const 1)",
+                "тест «t» › 14",
+                "ограничение A: ((Log, i64) as std.Eq).eq требует fs, а граница — uses ((i64 as std.Eq).eq)",
+            ),
+            (
+                "call from[Meters, i64](borrow e, const 1)",
+                "call from[Meters, u8](borrow e, const 1)",
+                "тест «t» › 15",
+                "ограничение A: (Meters as std.From[u8]).from требует fs, а граница — uses (crash)",
+            ),
+        ],
+    );
+}
+
+/// Граница у требуемого интерфейса: её держит каждый, кто интерфейс реализует, — и на неё
+/// опирается тело по умолчанию и всякий, кому дан этот интерфейс.
+#[test]
+fn required_interfaces_may_be_limited() {
+    let base = format!(
+        "{SAME}
+func ask_two[A: std.Eq uses (crash)](a: A, b: A) -> bool uses ((A as std.Eq).eq) {{
+  t: bool = call (A as std.Eq).eq(borrow a, borrow b)
+  return copy t
+}}
+
+interface Mark: std.Eq uses (crash) {{
+  func marked(self: Self) -> bool uses ((Self as std.Eq).eq) {{
+    t: bool = call ask_two[Self](borrow self, borrow self)
+    return copy t
+  }}
+}}
+
+impl Mark for Num {{ }}
+
+impl[T: std.Eq uses (crash)] std.Eq for Pair[T] {{
+  func eq(self: Pair[T], other: Pair[T]) -> bool uses ((T as std.Eq).eq) {{
+    t: bool = call (T as std.Eq).eq(borrow self.a, borrow other.a)
+    return copy t
+  }}
+}}
+
+impl[T: std.Eq uses (crash)] Mark for Pair[T] {{ }}
+
+interface Deep: Mark {{ }}
+
+func by_mark[M: Deep](p: Pair[M]) -> bool uses ((M as std.Eq).eq, crash) {{
+  t: bool = call (Pair[M] as Same).same(borrow p)
+  return copy t
+}}
+
+struct Only[T: std.Eq uses (crash)] {{ x: T }}
+
+interface Holds[X: std.Eq uses (crash)] {{ }}
+
+impl[X: std.Eq uses ()] Holds[X] for i64 {{ }}
+
+func holds[H: Holds[X], X: std.Eq uses (crash)](h: H, x: Only[X]) {{ }}
+
+test \"t\" {{
+  n: Num = make Num(n: const 1)
+  t0: bool = call (Num as Mark).marked(borrow n)
+  drop n
+  o: Only[i64] = make Only[i64](x: const 1)
+  call holds[i64, i64](const 1, borrow o)
+  drop o
+}}
+"
+    );
+    spoils(
+        &base,
+        &[
+            (
+                "impl Mark for Num { }",
+                "impl Mark for Log { }",
+                "реализация Mark для Log",
+                "(Log as std.Eq).eq требует fs, а граница — uses (crash); её требует Mark",
+            ),
+            (
+                "interface Mark: std.Eq uses (crash) {",
+                "interface Mark: std.Eq {",
+                "функция by_mark › 1",
+                "Pair[M] не реализует Same (E0277)",
+            ),
+            (
+                "impl[T: std.Eq uses (crash)] Mark for Pair[T] { }",
+                "impl[T: std.Eq] Mark for Pair[T] { }",
+                "реализация Mark для Pair[T]",
+                "Pair[T] не реализует std.Eq, а его требует Mark (E0277)",
+            ),
+            (
+                "interface Deep: Mark { }",
+                "interface Deep: std.Eq { }",
+                "функция by_mark › 1",
+                "Pair[M] не реализует Same (E0277)",
+            ),
+            // тип и интерфейс с границей у параметра
+            (
+                "  o: Only[i64] = make Only[i64](x: const 1)\n",
+                "  local w: Only[Log]\n  o: Only[i64] = make Only[i64](x: const 1)\n",
+                "тест «t» › 4",
+                "тип Only[Log]: ограничение T: (Log as std.Eq).eq требует fs, а граница — uses (crash)",
+            ),
+            (
+                "impl[X: std.Eq uses ()] Holds[X] for i64 { }",
+                "impl[X: std.Eq] Holds[X] for i64 { }",
+                "реализация Holds[X] для i64",
+                "интерфейс Holds[X]: ограничение X: (X as std.Eq).eq требует (X as std.Eq).eq, а граница — uses (crash)",
+            ),
+            (
+                "func holds[H: Holds[X], X: std.Eq uses (crash)](h: H, x: Only[X]) { }",
+                "func holds[H: Holds[X], X: std.Eq uses (fs)](h: H, x: Only[X]) { }",
+                "функция holds",
+                "параметр H: интерфейс Holds[X]: ограничение X: (X as std.Eq).eq требует",
+            ),
+        ],
+    );
+}
+
+/// Граница у требуемого интерфейса говорит о его параметрах, и у вызова они подставлены; а сама
+/// граница не отнимает того, чего интерфейс требует.
+#[test]
+fn limits_of_required_interfaces_are_substituted() {
+    let base = "
+interface Near[X: std.Eq]: std.Eq uses ((X as std.Eq).eq) { }
+
+struct Log { n: i64 }
+
+impl std.Eq for Log {
+  func eq(self: Log, other: Log) -> bool uses (fs) {
+    return const true
+  }
+}
+
+impl Near[Log] for Log { }
+
+func calm[T: std.Eq uses (crash)]() { }
+
+func by[T: Near[U], U: std.Eq uses (crash)]() {
+  call calm[T]()
+}
+
+func ordered[T: std.Ord uses (crash)](a: T, b: T) -> bool uses ((T as std.Eq).eq) {
+  t: bool = call (T as std.Eq).eq(borrow a, borrow b)
+  return copy t
+}
+";
+    spoils(
+        base,
+        &[
+            (
+                "impl Near[Log] for Log { }",
+                "impl Near[i64] for Log { }",
+                "реализация Near[i64] для Log",
+                "(Log as std.Eq).eq требует fs, а граница — uses ((i64 as std.Eq).eq); её требует Near[i64]",
+            ),
+            (
+                "func by[T: Near[U], U: std.Eq uses (crash)]() {",
+                "func by[T: Near[U], U: std.Eq uses (fs)]() {",
+                "функция by › 1",
+                "ограничение T: (T as std.Eq).eq требует (T as std.Eq).eq, а граница — uses (crash)",
+            ),
+        ],
+    );
+}
+
+/// Тело по умолчанию опирается на границу у требуемого интерфейса: `Self` иначе неизвестен.
+#[test]
+fn default_bodies_rely_on_required_limits() {
+    let text = |sup: &str| {
+        format!(
+            "func ask[A: std.Eq uses (crash)](a: A) {{ }}\n\ninterface Mark: {sup} {{\n  func mark(self: Self) uses ((Self as std.Eq).eq) {{\n    call ask[Self](borrow self)\n  }}\n}}"
+        )
+    };
+    accepted(&text("std.Eq uses (crash)"));
+    accepted(&text("std.Eq uses ()"));
+    for sup in ["std.Eq", "std.Eq uses (crash, fs)"] {
+        rejected(
+            &text(sup),
+            "метод (Self as Mark).mark › 1",
+            "ограничение A: (Self as std.Eq).eq требует (Self as std.Eq).eq, а граница — uses (crash)",
+        );
+    }
+}
+
+/// Запрет и граница: метод параметра не встречает того, чего в границе нет.
+#[test]
+fn limits_keep_prohibitions_apart() {
+    let base = "
+func quiet[A: std.Eq uses (log)](a: A) -> bool uses ((A as std.Eq).eq) without (fs, crash) {
+  t: bool = call (A as std.Eq).eq(borrow a, borrow a)
+  return copy t
+}
+
+func up[A: std.Eq uses ((B as std.Eq).eq), B: std.Eq uses (log)](a: A) -> bool uses ((A as std.Eq).eq) {
+  t: bool = call quiet[A](borrow a)
+  return copy t
+}
+
+test \"t\" {
+  t: bool = call up[i64, u8](const 1)
+}
+";
+    spoils(
+        base,
+        &[(
+            "B: std.Eq uses (log)](a: A)",
+            "B: std.Eq uses (log, net)](a: A)",
+            "функция up › 1",
+            "ограничение A: (A as std.Eq).eq требует (A as std.Eq).eq, а граница — uses (log)",
+        )],
+    );
+    // вызывающей хватает и своей границы — пока в ней нет запрещённого
+    let free = base.replace("func quiet[A: std.Eq uses (log)]", "func quiet[A: std.Eq]");
+    accepted(&free);
+    rejected(
+        &free.replace("B: std.Eq uses (log)", "B: std.Eq uses (log, crash)"),
+        "функция up › 1",
+        "требование (A as std.Eq).eq встречает запрет crash",
+    );
+    // а то, что в границе есть, запрет встречает
+    rejected(
+        &free
+            .replace(
+                "A: std.Eq uses ((B as std.Eq).eq), B: std.Eq uses (log)",
+                "A: std.Eq uses (log, net), B: std.Eq",
+            )
+            .replace("without (fs, crash)", "without (fs, net)"),
+        "функция up › 1",
+        "требование (A as std.Eq).eq встречает запрет net",
+    );
+}
+
+/// Метод реализации повторяет и границы у своих параметров.
+#[test]
+fn an_impl_method_repeats_the_limits_of_its_interface() {
+    let base = "
+struct P { }
+
+interface Find[X: std.Eq] {
+  func find[A: std.Eq uses ((X as std.Eq).eq, crash), uses E](self: Self, a: A) -> bool uses (E, (X as std.Eq).eq)
+}
+
+impl Find[i64] for P {
+  func find[B: std.Eq uses (crash), uses F](self: P, a: B) -> bool uses ((B as std.Eq).eq) {
+    t: bool = call (B as std.Eq).eq(borrow a, borrow a)
+    return copy t
+  }
+}
+
+test \"t\" {
+  p: P = make P()
+  t: bool = call (P as Find[i64]).find[u8, uses (fs)](borrow p, const 1)
+  drop p
+}
+";
+    let other = "ограничения параметра B не те, что у интерфейса";
+    let at = "реализация Find[i64] для P, метод find";
+    spoils(
+        base,
+        &[
+            ("find[B: std.Eq uses (crash),", "find[B: std.Eq,", at, other),
+            (
+                "find[B: std.Eq uses (crash),",
+                "find[B: std.Eq uses (),",
+                at,
+                other,
+            ),
+            (
+                "find[B: std.Eq uses (crash),",
+                "find[B: std.Eq uses (crash) and std.Eq uses (fs),",
+                at,
+                other,
+            ),
+            (
+                "uses ((X as std.Eq).eq, crash), uses E]",
+                "uses ((X as std.Eq).eq), uses E]",
+                at,
+                other,
+            ),
+        ],
+    );
+}
+
+/// Где граница бывает и из чего состоит.
+#[test]
+fn limits_are_written_only_at_language_interfaces() {
+    let f = |bound: &str| {
+        format!("interface Own {{ func m(self: Self) }}\n\nfunc f[T: {bound}, U: std.Eq, uses E](t: T) {{ }}")
+    };
+    for good in [
+        "std.Eq uses ()",
+        "std.Eq uses (crash, fs, E, (U as std.Eq).eq, (T as std.Eq).eq)",
+        "std.Ord uses (crash) and std.Eq uses (fs)",
+        "std.From[U] uses ((U as std.Eq).eq)",
+        "Own and std.Eq uses (crash) and std.Copy",
+    ] {
+        accepted(&f(good));
+    }
+    for (bad, message) in [
+        (
+            "Own uses (crash)",
+            "Own: граница требований бывает только у языкового интерфейса с методами",
+        ),
+        (
+            "std.Copy uses ()",
+            "std.Copy: граница требований бывает только у языкового интерфейса с методами",
+        ),
+        (
+            "std.Eq uses ((i64 as std.Eq).eq)",
+            "граница std.Eq: (i64 as std.Eq).eq: тип известен",
+        ),
+        (
+            "std.Eq uses ((U as Own).m)",
+            "граница std.Eq: (U as Own).m: так пишут только требования языкового интерфейса",
+        ),
+        (
+            "std.Eq uses ((U as std.Ord).cmp)",
+            "параметр T: граница std.Eq: (U as std.Ord).cmp: из ограничений не следует, что U реализует std.Ord (E0277)",
+        ),
+        // сверяется каждый пункт, где бы он ни стоял
+        (
+            "std.Eq uses (crash, (U as std.Eq).eq, fs, (U as std.Ord).cmp)",
+            "параметр T: граница std.Eq: (U as std.Ord).cmp: из ограничений не следует, что U реализует std.Ord (E0277)",
+        ),
+        (
+            "std.Eq uses (E, (U as std.Ord).cmp, (U as std.Eq).eq)",
+            "параметр T: граница std.Eq: (U as std.Ord).cmp: из ограничений не следует, что U реализует std.Ord (E0277)",
+        ),
+    ] {
+        rejected(&f(bad), "функция f", message);
+    }
+    // то же у требуемого интерфейса
+    rejected(
+        "interface I[X]: std.Eq uses ((X as std.Eq).eq) { }",
+        "интерфейс I",
+        "требуемый интерфейс: граница std.Eq: (X as std.Eq).eq: из ограничений не следует, что X реализует std.Eq (E0277)",
+    );
+    rejected(
+        "interface J { func m(self: Self) }\n\ninterface I: J uses () { }",
+        "интерфейс I",
+        "требуемый интерфейс: J: граница требований бывает только у языкового интерфейса с методами",
+    );
+}
+
+/// Простота, которая зависит от границы, одинакова у проверщика и у интерпретатора: значение
+/// без неё перемещают и уничтожают.
+#[test]
+fn copy_may_depend_on_a_limit() {
+    let base = "
+struct Pair[T] { a: T, b: T }
+
+impl[T: std.Copy and std.Eq uses (crash)] std.Copy for Pair[T] { }
+
+struct Log { n: i64 }
+
+impl std.Copy for Log { }
+
+impl std.Eq for Log {
+  func eq(self: Log, other: Log) -> bool uses (fs) {
+    return const true
+  }
+}
+
+func same[T: std.Copy and std.Eq uses (crash)](p: Pair[T]) -> Pair[T] {
+  return copy p
+}
+
+test \"t\" {
+  l: Log = make Log(n: const 1)
+  p: Pair[Log] = make Pair[Log](a: copy l, b: copy l)
+  q: Pair[Log] = move p
+  drop q
+  i: Pair[i64] = make Pair[i64](a: const 1, b: const 1)
+  j: Pair[i64] = call same[i64](copy i)
+  k: Pair[i64] = copy i
+}
+";
+    spoils(
+        base,
+        &[
+            (
+                "  q: Pair[Log] = move p\n",
+                "  q: Pair[Log] = copy p\n",
+                "тест «t» › 3",
+                "copy p: тип Pair[Log] не простой",
+            ),
+            ("  drop q\n", "", "тест «t»", "q"),
+            (
+                "func same[T: std.Copy and std.Eq uses (crash)]",
+                "func same[T: std.Copy and std.Eq]",
+                "функция same › 1",
+                "copy p: тип Pair[T] не простой",
+            ),
+        ],
+    );
+    // что уничтожить при отмене, решает интерпретатор — и отвечает так же
+    let m = module(&format!(
+        "{base}
+func stop() uses (suspend) {{ }}
+
+func main() uses (suspend) {{
+  l: Log = make Log(n: const 1)
+  p: Pair[Log] = make Pair[Log](a: copy l, b: copy l)
+  i: Pair[i64] = make Pair[i64](a: const 1, b: const 1)
+  await call stop()
+  drop p
+}}
+"
+    ));
+    assert_eq!(verify(&m), Ok(()));
+    assert_eq!(
+        interp::call_cancelled_at(&m, "main", vec![], 1, Limits::default()),
+        Err(Stop::Cancelled(vec!["main: drop p".to_string()]))
+    );
+}
+
+/// Проверка границы — часть поиска: у него тот же предел глубины и тот же запрет на круг.
+#[test]
+fn limits_are_part_of_the_search() {
+    // `Mark` у `Box[T]` спрашивает о сравнении `T`, а оно — о `Mark` у `T`: по два уровня на Box
+    let text = |n: usize| {
+        let ty = format!("{}i64{}", "Box[".repeat(n), "]".repeat(n));
+        format!(
+            "struct Box[T] {{ x: T }}\n\ninterface Mark: std.Eq {{ }}\n\nimpl Mark for i64 {{ }}\n\nimpl[T: Mark and std.Eq uses (crash)] Mark for Box[T] {{ }}\n\nimpl[T: Mark] std.Eq for Box[T] {{\n  func eq(self: Box[T], other: Box[T]) -> bool uses ((T as std.Eq).eq) {{\n    t: bool = call (T as std.Eq).eq(borrow self.x, borrow other.x)\n    return copy t\n  }}\n}}\n\nfunc f[T: Mark]() {{ }}\n\ntest \"t\" {{\n  call f[{ty}]()\n}}"
+        )
+    };
+    accepted(&text(1));
+    accepted(&text(100));
+    rejected(&text(300), "тест «t» › 1", "глубже 128 реализаций (E0275)");
+}
+
+/// Раскрытый пункт помнит и глубину: сколько бы раз и с какой бы стороны до него ни дошли, предел
+/// срабатывает на том же вопросе.
+#[test]
+fn opened_requirements_keep_their_depth() {
+    let too_deep = "глубже 128 реализаций (E0275)";
+    let deep = |n: usize, inner: &str| format!("{}{}{}", "Wrap[".repeat(n), inner, "]".repeat(n));
+    let far = deep(100, "i64");
+    // `From` у `B` нужен `From` у `A`, и наоборот, а реализация `From` у `A` — на 102 уровня
+    let far_first = format!(
+        "func far(v: V[B, {far}] take) uses (a, b) {{\n  x: A = call (A as std.From[V[B, {far}]]).from(move v)\n  drop x\n}}"
+    );
+    let near_first = "func near(v: V[A, i64] take) uses (a, b) {\n  x: B = call (B as std.From[V[A, i64]]).from(move v)\n  drop x\n}";
+    let inner_first = format!(
+        "func inner(v: V[C, {far}] take) uses (a, b) {{\n  x: C = call (C as std.From[V[C, {far}]]).from(move v)\n  drop x\n}}"
+    );
+    let base = |before: &str, first: &str, n: usize, last: &str| {
+        format!(
+            "struct Wrap[T] {{ x: T }}
+
+interface Mark {{ }}
+
+impl Mark for i64 {{ }}
+
+impl[T: Mark] Mark for Wrap[T] {{ }}
+
+struct V[T, X] {{ t: T, x: X }}
+
+struct A {{ }}
+
+struct B {{ }}
+
+struct C {{ }}
+
+interface KA: std.From[V[A, i64]] {{ }}
+
+interface KB: std.From[V[B, {far}]] {{ }}
+
+interface KC: std.From[V[C, {far}]] {{ }}
+
+impl KA for B {{ }}
+
+impl KB for A {{ }}
+
+impl KC for C {{ }}
+
+impl[T: KA, X: Mark] std.From[V[T, X]] for A {{
+  func from(value: V[T, X] take) -> A uses ((T as std.From[V[A, i64]]).from, a) {{
+    drop value
+    x: A = make A()
+    return move x
+  }}
+}}
+
+impl[T: KB, X: Mark] std.From[V[T, X]] for B {{
+  func from(value: V[T, X] take) -> B uses ((T as std.From[V[B, {far}]]).from, b) {{
+    drop value
+    x: B = make B()
+    return move x
+  }}
+}}
+
+impl[X: Mark] std.From[V[C, X]] for C {{
+  func from(value: V[C, X] take) -> C uses (a, b) {{
+    drop value
+    x: C = make C()
+    return move x
+  }}
+}}
+
+struct Box[T] {{ x: std.Option[T] }}
+
+impl[T: KC] std.From[V[A, i64]] for Box[T] {{
+  func from(value: V[A, i64] take) -> Box[T] uses ((T as std.From[V[C, {far}]]).from) {{
+    drop value
+    no: std.Option[T] = make std.Option[T].None
+    x: Box[T] = make Box[T](x: move no)
+    return move x
+  }}
+}}
+
+struct Leaf[T] {{ x: T }}
+
+impl[T: std.From[V[A, i64]] uses (a, b)] Mark for Leaf[T] {{ }}
+
+struct Twin[T] {{ x: T }}
+
+impl[T: std.From[V[A, i64]] uses (a, b)] Mark for Twin[T] {{ }}
+
+func f[T: Mark]() {{ }}
+
+{before}
+
+test \"t\" {{
+  {first}
+  call f[{}]()
+}}",
+            deep(n, last),
+        )
+    };
+    // у `Box[C]` круга нет, а до реализации на 102 уровня столько же
+    for inner in ["B", "Box[C]"] {
+        let [leaf, twin] = ["Leaf", "Twin"].map(|of| format!("{of}[{inner}]"));
+        for last in [&leaf, &twin] {
+            for before in ["", &far_first, near_first, &inner_first] {
+                for first in [
+                    "local x: i64",
+                    &format!("call f[{leaf}]()"),
+                    &format!("call f[{twin}]()"),
+                ] {
+                    accepted(&base(before, first, 25, last));
+                    rejected(&base(before, first, 26, last), "тест «t» › 2", too_deep);
+                }
+            }
+        }
+    }
+}
+
 /// Требования методов по умолчанию бывают по кругу: `a` требует того же, что `b`, а `b` — того
 /// же, что `a`. Итог — всё, что достижимо.
 #[test]
@@ -3078,6 +4023,364 @@ func f(x: i64) uses (log) {
     assert!(
         matches!(verify_prelude(&m), Err(e) if e.message.contains("требует log, а в требованиях функции этого нет"))
     );
+}
+
+/// В пункте `(U as std.From[T]).from` подставляются и тип, и аргументы интерфейса: метод у `From[u8]`
+/// и у `From[i64]` разный.
+#[test]
+fn requirements_depend_on_the_arguments_of_the_interface() {
+    let text = |from: &str, uses: &str| {
+        format!(
+            "struct Meters {{ n: i64 }}
+
+impl std.From[u8] for Meters {{
+  func from(value: u8 take) -> Meters uses (fs) {{
+    m: Meters = make Meters(n: const 0)
+    return move m
+  }}
+}}
+
+impl std.From[i64] for Meters {{
+  func from(value: i64 take) -> Meters uses (net) {{
+    m: Meters = make Meters(n: const 0)
+    return move m
+  }}
+}}
+
+func turn[U: std.From[T], T](x: T take) -> U uses ((U as std.From[T]).from) {{
+  u: U = call (U as std.From[T]).from(move x)
+  return move u
+}}
+
+func quiet() uses ({uses}) {{
+  m: Meters = call turn[Meters, {from}](const 1)
+  drop m
+}}"
+        )
+    };
+    for (from, own, other) in [("u8", "fs", "net"), ("i64", "net", "fs")] {
+        accepted(&text(from, own));
+        let why = format!("требует {}, а в требованиях функции этого нет", own);
+        rejected(&text(from, other), "функция quiet › 1", &why);
+    }
+}
+
+/// Значение, из которого делается `N{k}`: `V{k}[N{j}, …, i64]` для всех `j` из `next[k]`.
+fn source_of(next: &[Vec<usize>], k: usize) -> String {
+    let parts: String = next[k].iter().map(|j| format!("N{j}, ")).collect();
+    format!("V{k}[{parts}i64]")
+}
+
+/// Методы, которые нужны друг другу: `from` у `N{k}` требует `from` у `N{j}` для всех `j` из
+/// `next[k]` и свои службы — `own(k)`.
+fn linked_methods(next: &[Vec<usize>], own: &dyn Fn(usize) -> Vec<String>) -> String {
+    let mut text = String::new();
+    for (k, near) in next.iter().enumerate() {
+        let params = (0..near.len()).map(|p| format!("T{p}"));
+        let params: Vec<String> = params.chain(["X".to_string()]).collect();
+        let all = params.join(", ");
+        let fields = params.iter().map(|p| format!("{}: {p}", p.to_lowercase()));
+        let near = near.iter().enumerate();
+        let bounds: String = near.clone().map(|(p, j)| format!("T{p}: K{j}, ")).collect();
+        let needs = near.map(|(p, j)| {
+            let from = source_of(next, *j);
+            format!("(T{p} as std.From[{from}]).from")
+        });
+        // свои службы — то раньше методов, то позже, то между ними
+        let mut uses: Vec<String> = needs.collect();
+        let at = k % (uses.len() + 1);
+        uses.splice(at..at, own(k));
+        text += &format!(
+            "struct N{k} {{ }}
+
+struct V{k}[{all}] {{ {} }}
+
+interface K{k}: std.From[{}] {{ }}
+
+impl K{k} for N{k} {{ }}
+
+impl[{bounds}X] std.From[V{k}[{all}]] for N{k} {{
+  func from(value: V{k}[{all}] take) -> N{k} uses ({}) {{
+    drop value
+    n: N{k} = make N{k}()
+    return move n
+  }}
+}}
+
+",
+            fields.collect::<Vec<_>>().join(", "),
+            source_of(next, k),
+            uses.join(", "),
+        );
+    }
+    text
+}
+
+/// Для каждого из `ks` — функция, которая делает `N{k}`, с требованиями `uses(k)`, функция с такой
+/// границей у `from` и её вызов из теста.
+fn asked_methods(next: &[Vec<usize>], ks: &[usize], uses: &dyn Fn(usize) -> Vec<String>) -> String {
+    let (mut funcs, mut calls) = (String::new(), String::new());
+    for k in ks {
+        let (v, uses) = (source_of(next, *k), uses(*k).join(", "));
+        funcs += &format!(
+            "func ask{k}(v: {v} take) uses ({uses}) {{
+  n: N{k} = call (N{k} as std.From[{v}]).from(move v)
+  drop n
+}}
+
+func most{k}[T: std.From[{v}] uses ({uses})]() {{ }}
+
+"
+        );
+        calls += &format!("  call most{k}[N{k}]()\n");
+    }
+    format!("{funcs}test \"t\" {{\n{calls}}}\n")
+}
+
+/// Требования метода — всё, чего он достигает через методы других реализаций: прямо, через общих
+/// знакомых и по кругу, — в каком бы порядке ни стояли пункты и с какой бы функции ни начали. Так
+/// их собирает и интерпретатор, когда сверяет границу.
+#[test]
+fn requirements_are_gathered_from_everything_reachable() {
+    const N: usize = 6;
+    let mut seed = 1_u64;
+    let mut random = |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % n
+    };
+    let (mut circles, mut met) = (0, 0);
+    for _ in 0..120 {
+        // половина графов без кругов: там чаще сходятся пути
+        let (from, often) = [(0, 4), (1, 2)][random(2)];
+        let next: Vec<Vec<usize>> = (0..N)
+            .map(|k| {
+                let near = k * from + from..N;
+                near.filter(|_| random(often) == 0).collect()
+            })
+            .collect();
+        // своих служб — одна или столько, что набор всего достижимого больше записи
+        let own = [1, 40][random(2)];
+        let services = |k: usize| (0..own).map(move |n| format!("s{k}_{n}"));
+        let text = linked_methods(&next, &|k| services(k).collect());
+        let mut reach = [[false; N]; N];
+        for (k, reach) in reach.iter_mut().enumerate() {
+            let mut work = vec![k];
+            while let Some(j) = work.pop() {
+                if !std::mem::replace(&mut reach[j], true) {
+                    work.extend(&next[j]);
+                }
+            }
+        }
+        circles += (0..N)
+            .filter(|k| next[*k].iter().any(|j| j != k && reach[*j][*k]))
+            .count();
+        met += (0..N)
+            .filter(|j| (0..N).filter(|k| k != j && next[*k].contains(j)).count() > 1)
+            .count();
+        // начиная с любого; у `bad` нет службы `lost`
+        let first = random(N);
+        let order: Vec<usize> = (0..N).map(|k| (k + first) % N).collect();
+        let program = |bad: usize, lost: &str| {
+            let uses = |k: usize| {
+                let uses = (0..N).filter(|j| reach[k][*j]).flat_map(services);
+                uses.filter(|s| k != bad || s != lost).collect()
+            };
+            format!("{text}{}", asked_methods(&next, &order, &uses))
+        };
+        let run = |text: &str| {
+            let r = interp::run_tests(&module(text), Limits::default()).expect("исполняется");
+            r[0].stop.clone()
+        };
+        let text = program(N, "");
+        accepted(&text);
+        assert_eq!(run(&text), None, "{}", text);
+        for (bad, reach) in reach.iter().enumerate() {
+            let near: Vec<usize> = (0..N).filter(|j| reach[*j]).collect();
+            let lost = format!("s{}_{}", near[random(near.len())], random(own));
+            let text = program(bad, &lost);
+            rejected(
+                &text,
+                &format!("функция ask{bad} › 1"),
+                &format!("требует {lost}, а в требованиях функции этого нет"),
+            );
+            match run(&text) {
+                Some(Stop::InvalidIr(why))
+                    if why.contains(&format!("требует {lost}, а граница")) => {}
+                stop => panic!("{:?}\n{}", stop, text),
+            }
+        }
+    }
+    assert!(circles > 100 && met > 100, "{} и {}", circles, met);
+}
+
+/// Наименьшее число шагов, которого хватает; больше 2^22 быть не должно.
+fn least_steps(enough: impl Fn(u64) -> bool) -> u64 {
+    let (mut less, mut steps) = (0, 1 << 22);
+    assert!(enough(steps), "и 2^22 шагов мало");
+    while less + 1 < steps {
+        let middle = (less + steps) / 2;
+        match enough(middle) {
+            true => steps = middle,
+            false => less = middle,
+        }
+    }
+    steps
+}
+
+fn steps_to_accept(text: &str) -> u64 {
+    let m = module(text);
+    least_steps(|steps| match verify_with_steps(&m, steps) {
+        Ok(()) => true,
+        Err(e) if e.message.contains("не хватило шагов") => false,
+        Err(e) => panic!("{}", e.message),
+    })
+}
+
+fn steps_to_run(text: &str) -> u64 {
+    let m = module(text);
+    least_steps(|steps| {
+        let limits = Limits { steps, depth: 10 };
+        let results = interp::run_tests(&m, limits).expect("исполняется");
+        match &results[0].stop {
+            None => true,
+            Some(Stop::OutOfSteps) => false,
+            stop => panic!("{:?}", stop),
+        }
+    })
+}
+
+/// Раскрытые требования помнит каждый метод, и с какого бы места ни спросили о связанных методах,
+/// второй раз они не раскрываются: шаги растут не быстрее записи. Служб здесь всего 50 — набор
+/// растёт вместе с их числом.
+#[test]
+fn linked_methods_take_steps_in_proportion() {
+    let own = |k: usize| vec![format!("s{}", k % 50)];
+    let all = |_| (0..50).flat_map(own).collect();
+    // каждому нужен следующий или два следующих, а спрашивают первого
+    let chain = |n: usize, links: usize| {
+        let next: Vec<Vec<usize>> = (0..n).map(|k| (k + 1..n).take(links).collect()).collect();
+        linked_methods(&next, &own) + &asked_methods(&next, &[0], &all)
+    };
+    // цепочку спрашивают с каждого места
+    let everywhere = |n: usize| {
+        let next: Vec<Vec<usize>> = (0..n + 50).map(|k| vec![(k + 1) % (n + 50)]).collect();
+        let asked: Vec<usize> = (0..n).collect();
+        linked_methods(&next, &own) + &asked_methods(&next, &asked, &all)
+    };
+    // цепочка нужна n методам, все они — одному, а он — ещё n, и каждого из них спрашивают
+    let hub = |n: usize| {
+        let links = (0..3 * n + 1).map(|k| match k {
+            k if k < n => (k + 1..n).take(1).collect(),
+            k if k < 2 * n => vec![0],
+            k if k == 2 * n => (n..2 * n).collect(),
+            _ => vec![2 * n],
+        });
+        let next: Vec<Vec<usize>> = links.collect();
+        let asked: Vec<usize> = (2 * n + 1..3 * n + 1).collect();
+        linked_methods(&next, &own) + &asked_methods(&next, &asked, &all)
+    };
+    let forms: [(&str, &dyn Fn(usize) -> String); 4] = [
+        ("цепочка", &|n| chain(n, 1)),
+        ("лестница", &|n| chain(n, 2)),
+        ("круг", &everywhere),
+        ("узел", &hub),
+    ];
+    for (name, text) in forms {
+        let (short, long) = (text(100), text(200));
+        for steps in [steps_to_accept, steps_to_run] {
+            let (few, many) = (steps(&short), steps(&long));
+            let grown = many as f64 / few as f64 * short.len() as f64 / long.len() as f64;
+            assert!(grown < 1.1, "{}: {} и {} шагов", name, few, many);
+        }
+    }
+}
+
+/// Граница не делает проверку дороже, чем само ограничение: что требуют методы `W[X]`, сверяется
+/// по уже раскрытому у `X`. Без этого шаги росли бы как квадрат вложенности, и верные модули
+/// отвергал бы бюджет.
+#[test]
+fn limits_of_nested_types_take_steps_in_proportion() {
+    let names: Vec<String> = (0..200).map(|k| format!("s{k}")).collect();
+    let services = names.join(", ");
+    let wide = format!(" uses ({})", services);
+    let cross = " uses ((T as std.Eq).eq)";
+    // граница у `Eq`; у `Ord` — через `eq` того же параметра. Службы `Z` записаны у него, а набор
+    // кортежа собирается из частей и больше его записи
+    for (eq, ord, leaf) in [
+        (" uses ()", "", "u8"),
+        (&wide, "", "Z"),
+        (&wide, "", "(Y0, Y1, Y2, Y3)"),
+        ("", cross, "u8"),
+    ] {
+        let text = |eq: &str, ord: &str, depth: usize| {
+            let mut text = format!(
+                "struct Z {{ x: i64 }}
+
+impl std.Eq for Z {{
+  func eq(self: Z, other: Z) -> bool uses ({services}) {{
+    return const true
+  }}
+}}
+
+struct W[T, U] {{ x: T, y: U }}
+
+impl[T: std.Eq{eq}, U: std.Eq{eq}] std.Eq for W[T, U] {{
+  func eq(self: W[T, U], other: W[T, U]) -> bool uses ((T as std.Eq).eq, (U as std.Eq).eq) {{
+    t: bool = call (T as std.Eq).eq(borrow self.x, borrow other.x)
+    u: bool = call (U as std.Eq).eq(borrow self.y, borrow other.y)
+    return copy u
+  }}
+}}
+"
+            );
+            for (k, own) in names.chunks(50).enumerate() {
+                let own = own.join(", ");
+                text += &format!(
+                    "
+struct Y{k} {{ x: i64 }}
+
+impl std.Eq for Y{k} {{
+  func eq(self: Y{k}, other: Y{k}) -> bool uses ({own}) {{
+    return const true
+  }}
+}}
+"
+                );
+            }
+            if leaf == "u8" && eq.is_empty() {
+                text += &format!(
+                    "
+impl[T: std.Ord{ord}, U: std.Ord] std.Ord for W[T, U] {{
+  func cmp(self: W[T, U], other: W[T, U]) -> std.Order uses ((T as std.Eq).eq) {{
+    t: bool = call (T as std.Eq).eq(borrow self.x, borrow other.x)
+    o: std.Order = make std.Order.Equal
+    return copy o
+  }}
+}}
+"
+                );
+            }
+            let bound = if ord.is_empty() {
+                format!("std.Eq{eq}")
+            } else {
+                format!("std.Ord{ord}")
+            };
+            text += &format!("\nfunc g[T: {bound}]() {{ }}\n\ntest \"t\" {{\n");
+            for k in 0..20 {
+                let (open, close) = ("W[".repeat(depth), format!(", {leaf}]").repeat(depth));
+                text += &format!("  call g[{open}Array[{leaf}, {k}]{close}]()\n");
+            }
+            text + "}"
+        };
+        // 20 типов на 25, 50 и 100 уровней
+        let cost = |depth| steps_to_accept(&text(eq, ord, depth));
+        let (short, long) = (cost(50) - cost(25), cost(100) - cost(50));
+        assert!(long < 21 * short / 10, "{} и {}", short, long);
+        // столько шагов и даёт узел записи: сколько бы таких типов ни было, бюджета хватит
+        if ord.is_empty() {
+            assert!(short <= 16 * 20 * 25 * 2, "{}", short);
+        }
+    }
 }
 
 /// Функция без `crash` в требованиях не даёт аварии: проверщик не пропускает ни одного места, а
@@ -3177,7 +4480,9 @@ enum Site<'a> {
     /// Требования функции или метода с телом.
     Uses(&'a mut Vec<Req>),
     /// Ограничения параметра типа.
-    Bounds(&'a mut Vec<IfaceRef>),
+    Bounds(&'a mut Vec<Bound>),
+    /// Граница требований у ограничения.
+    Limit(&'a mut Option<Vec<Req>>),
     /// Аргументы обобщения вызова, `make` или записанного типа.
     Args(&'a mut Vec<GenArg>),
     Awaited(&'a mut bool),
@@ -3212,6 +4517,12 @@ fn each(m: &mut Module, f: &mut dyn FnMut(&str, Site)) {
             Decl::Interface(i) => {
                 let at = format!("интерфейс {}", i.name);
                 generics(&mut i.generics, &at, f);
+                for b in &mut i.supers {
+                    f(
+                        &format!("{}, {}", at, b.iface.name),
+                        Site::Limit(&mut b.uses),
+                    );
+                }
                 for g in &mut i.methods {
                     let at = format!("{}, метод {}", at, g.func.name);
                     func(&mut g.func, g.default, &at, f);
@@ -3240,7 +4551,10 @@ fn each(m: &mut Module, f: &mut dyn FnMut(&str, Site)) {
             if let Generic::Type { name, bounds } = g {
                 let at = format!("{}, параметр {}", at, name);
                 f(&at, Site::Bounds(bounds));
-                bounds.iter_mut().for_each(|b| args(&mut b.args, &at, f));
+                for b in bounds {
+                    f(&at, Site::Limit(&mut b.uses));
+                    args(&mut b.iface.args, &at, f);
+                }
             }
         }
     }
@@ -3395,22 +4709,26 @@ fn every_single_spoil_of_generic_ir_is_rejected() {
     let mut m = base.clone();
     m.decls.extend(module("interface Nobody { }").decls);
     assert_eq!(verify(&m), Ok(()));
-    let nobody = IfaceRef {
-        name: "Nobody".to_string(),
-        args: Vec::new(),
+    let nobody = Bound {
+        iface: IfaceRef {
+            name: "Nobody".to_string(),
+            args: Vec::new(),
+        },
+        uses: None,
     };
 
-    // пропущенный пункт требований, в том числе `crash`; у трёх функций тело пусто
+    // пропущенный пункт требований, в том числе `crash`; у четырёх функций тело его не просит
     let (total, passed) = spoil_each(&m, &|s, k| match s {
         Site::Uses(u) if k < u.len() => Some(format!("без {:?}", u.remove(k))),
         _ => None,
     });
-    assert_eq!(total, 27);
+    assert_eq!(total, 33);
     assert_eq!(
         passed,
         [
             "функция wait: без Var(\"E\")",
             "функция quick: без Var(\"F\")",
+            "реализация std.Eq для Note, метод eq: без Name(\"fs\")",
             "функция tick: без Name(\"suspend\")",
         ]
     );
@@ -3437,20 +4755,56 @@ fn every_single_spoil_of_generic_ir_is_rejected() {
         }
         _ => None,
     });
-    assert_eq!((total, passed.len()), (263, 0), "{:#?}", passed);
+    assert_eq!((total, passed.len()), (283, 0), "{:#?}", passed);
 
     // недостающее ограничение; три ограничения лишь сужают применение, и без них IR верен
     let (total, passed) = spoil_each(&m, &|s, k| match s {
-        Site::Bounds(b) if k < b.len() => Some(format!("без {}", b.remove(k).name)),
+        Site::Bounds(b) if k < b.len() => Some(format!("без {}", b.remove(k).iface.name)),
         _ => None,
     });
-    assert_eq!(total, 13);
+    assert_eq!(total, 18);
     assert_eq!(
         passed,
         [
             "интерфейс Conv, параметр X: без std.From",
             "реализация Tag для Wrap, параметр T: без Holds",
             "собственные методы Wrap, параметр T: без Holds",
+        ]
+    );
+
+    // граница у ограничения: без неё, без одного пункта и с лишним. Более узкая граница лишь
+    // сужает применение, если аргументы корпуса в неё укладываются
+    let (total, passed) = spoil_each(&m, &|s, k| match s {
+        Site::Limit(limit) => {
+            let items = limit.as_mut()?;
+            if k < items.len() {
+                let gone = match items.remove(k) {
+                    Req::Method { .. } => "(U as std.Eq).eq",
+                    _ => "crash",
+                };
+                return Some(format!("граница без {}", gone));
+            }
+            match k - items.len() {
+                0 => {
+                    items.push(Req::Name("alien".to_string()));
+                    Some("граница с лишним".to_string())
+                }
+                1 => {
+                    *limit = None;
+                    Some("без границы".to_string())
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    });
+    assert_eq!(total, 12);
+    assert_eq!(
+        passed,
+        [
+            "функция matched, параметр T: граница без (U as std.Eq).eq",
+            "функция matched, параметр U: граница без crash",
+            "интерфейс Even, std.Eq: граница без crash",
         ]
     );
 
@@ -3462,7 +4816,7 @@ fn every_single_spoil_of_generic_ir_is_rejected() {
         }
         _ => None,
     });
-    assert_eq!((total, passed.len()), (31, 0), "{:#?}", passed);
+    assert_eq!((total, passed.len()), (36, 0), "{:#?}", passed);
 
     // недостающий требуемый интерфейс
     let mut total = 0;
@@ -3473,10 +4827,10 @@ fn every_single_spoil_of_generic_ir_is_rejected() {
                 break;
             };
             total += 1;
-            assert!(verify(&spoiled).is_err(), "без {}", sup.name);
+            assert!(verify(&spoiled).is_err(), "без {}", sup.iface.name);
         }
     }
-    assert_eq!(total, 2);
+    assert_eq!(total, 3);
 
     // копия вместо перемещения; у `dup` кортеж из двух `T: std.Copy` простой
     let (total, passed) = spoil_each(&m, &|s, k| match s {
@@ -3490,7 +4844,7 @@ fn every_single_spoil_of_generic_ir_is_rejected() {
         },
         _ => None,
     });
-    assert_eq!(total, 85);
+    assert_eq!(total, 87);
     assert_eq!(passed, ["функция dup › 2: copy t0"]);
 
     // объявления: каждое нужно, а реализация, записанная дважды, пересекается сама с собой

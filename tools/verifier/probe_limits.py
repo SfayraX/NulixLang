@@ -359,6 +359,48 @@ def gen_deep_bounds(n, depth=100):
     return "\n".join(s)
 
 
+def gen_deep_limits(n, depth=100):
+    # n разных типов, и граница сверяется на каждом из depth уровней
+    s = ["ir 1\n", "struct W[T] { x: T }\n"]
+    s.append("impl[T: std.Eq uses (crash)] std.Eq for W[T] {\n"
+             "  func eq(self: W[T], other: W[T]) -> bool uses ((T as std.Eq).eq) {\n"
+             "    return const true\n  }\n}\n")
+    s.append("func f[T: std.Eq uses (crash)]() { }\n")
+    s.append('test "t" {')
+    s += [f"  call f[{'W[' * depth}Array[i64, {i}]{']' * depth}]()" for i in range(n)]
+    return "\n".join(s + ["}"]) + "\n"
+
+
+def gen_circular_reqs(n):
+    # методы from n реализаций нужны друг другу по кругу, и о каждом спрашивают
+    s = ["ir 1\n", "struct V[T] { x: T }\n"]
+    for i in range(n):
+        a, b = f"N{(i + 1) % n}", f"N{(i + 2) % n}"
+        s.append(f"struct N{i} {{ }}\n\ninterface K{i}: std.From[V[{a}]] {{ }}\n\nimpl K{i} for N{i} {{ }}\n")
+        s.append(f"impl[T: K{(i + 1) % n}] std.From[V[T]] for N{i} {{\n"
+                 f"  func from(value: V[T] take) -> N{i} uses ((T as std.From[V[{b}]]).from, log) {{\n"
+                 f"    drop value\n    x: N{i} = make N{i}()\n    return move x\n  }}\n}}\n")
+        s.append(f"func fn{i}(v: V[{a}] take) uses (log) {{\n"
+                 f"  x: N{i} = call (N{i} as std.From[V[{a}]]).from(move v)\n  drop x\n}}\n")
+    return "\n".join(s)
+
+
+def gen_own_reqs(n):
+    # методы from n реализаций нужны друг другу цепочкой, и у каждого своя служба: требования
+    # помнит каждый, и наборы складываются в квадрат
+    s = ["ir 1\n", "struct V[T] { x: T }\n"]
+    for i in range(n):
+        s.append(f"struct N{i} {{ }}\n\ninterface K{i}: std.From[V[N{i + 1}]] {{ }}\n\nimpl K{i} for N{i} {{ }}\n")
+        need, arg = (f"(T as std.From[V[N{i + 2}]]).from, ", f"[T: K{i + 1}]") if i + 1 < n else ("", "[T]")
+        s.append(f"impl{arg} std.From[V[T]] for N{i} {{\n"
+                 f"  func from(value: V[T] take) -> N{i} uses ({need}s{i}) {{\n"
+                 f"    drop value\n    x: N{i} = make N{i}()\n    return move x\n  }}\n}}\n")
+    s.append(f"struct N{n} {{ }}\n\nstruct N{n + 1} {{ }}\n")
+    s.append(f"func ask(v: V[N1] take) uses ({', '.join(f's{i}' for i in range(n))}) {{\n"
+             "  x: N0 = call (N0 as std.From[V[N1]]).from(move v)\n  drop x\n}\n")
+    return "\n".join(s)
+
+
 def gen_subst_chain(n):
     # n объявлений, каждое подставляет в прежнее: тип внизу вложен на n уровней, и к нему идёт
     # путь из n полей
@@ -568,6 +610,8 @@ PROBES = [
     ("интерфейсы одного типа", [5000, 20000], gen_many_interfaces),
     ("похожие заголовки реализаций", [2000, 8000], gen_similar_heads),
     ("глубокие ограничения", [250, 1000], gen_deep_bounds),
+    ("глубокие границы", [1000, 4000], gen_deep_limits),
+    ("требования по кругу", [5000, 20000], gen_circular_reqs),
     ("цепочка подстановок", [2000, 8000], gen_subst_chain),
     ("обобщённые функции подряд", [10000, 40000], gen_generic_chain),
     ("широкий список параметров", [2000, 8000], gen_wide_params),
@@ -588,6 +632,7 @@ PROBES = [
     ("бюджет: методы широкого типа", [4000, 16000], gen_wide_inherent),
     ("бюджет: Self в аргументах", [5000, 20000], gen_self_args),
     ("бюджет: переменные и запреты", [4000, 16000], gen_vars_and_bans),
+    ("бюджет: своя служба у каждого", [5000, 20000], gen_own_reqs),
 ]
 
 

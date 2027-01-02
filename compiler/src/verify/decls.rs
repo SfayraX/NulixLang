@@ -64,13 +64,21 @@ enum Kind {
     Reqs,
 }
 
+/// Ограничение: интерфейс и граница требований его методов — `T: std.Eq uses (…)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Bound {
+    iface: Ifc,
+    /// Граница, как она записана: пункты `(U as I).m` в ней не раскрыты. `None` — её нет.
+    uses: Option<Set>,
+}
+
 /// Параметр обобщения. Номера — по всему модулю, у одного объявления — подряд.
 #[derive(Debug)]
 struct Param<'m> {
     name: &'m str,
     kind: Kind,
     /// Ограничения параметра типа.
-    bounds: Vec<Ifc>,
+    bounds: Vec<Bound>,
     /// Запреты переменной требований.
     without: HashSet<Rq>,
 }
@@ -144,7 +152,7 @@ struct Iface<'m> {
     std: bool,
     /// Номер параметра `Self`; за ним подряд — параметры интерфейса.
     self_param: usize,
-    supers: Vec<Ifc>,
+    supers: Vec<Bound>,
     methods: Vec<Sig<'m>>,
     index: HashMap<&'m str, usize>,
     /// Методы без реализации по умолчанию: их определяет каждая реализация.
@@ -216,8 +224,19 @@ enum Key<'m> {
     Iface(Ty, Ifc, &'m str, Args),
 }
 
-/// Итог поиска: чем доказано, `None` — не реализует, — и сколько реализаций подряд применили.
-type Found = (Option<Proof>, usize);
+/// Запомненный итог и сколько реализаций подряд пришлось для него применить.
+type Known<T> = (T, usize);
+
+/// Чем доказано, что тип реализует интерфейс: внутри `None` — не реализует, снаружи — ищется
+/// сейчас.
+type Proofs = HashMap<(Ty, Ifc), Option<Known<Option<Proof>>>>;
+
+/// Запомненные итоги: о чём спрашивали — что ответили.
+type Memo<K, T> = RefCell<HashMap<K, Known<T>>>;
+
+/// Что обещают ограничения параметра: интерфейсы — и те, которых они требуют, — и у каждого
+/// границы, в которых лежат требования его методов.
+type Promised = HashMap<Ifc, Vec<Set>>;
 
 /// Требование и запрет, которые могут встретиться, — и все такие пары у набора требований и
 /// набора запретов.
@@ -246,10 +265,12 @@ pub(super) struct Decls<'m> {
     ord: Ifc,
     suspend: Rq,
     pub(super) crash: Rq,
-    /// Что уже искали; `None` — ищется сейчас.
-    proofs: RefCell<HashMap<(Ty, Ifc), Option<Found>>>,
-    /// Ограничения параметра вместе со всеми требуемыми ими интерфейсами.
-    promised: RefCell<HashMap<usize, Rc<HashSet<Ifc>>>>,
+    proofs: RefCell<Proofs>,
+    /// Сколько реализаций уже применено на пути к тому, что ищется сейчас, и докуда дошёл поиск.
+    level: Cell<usize>,
+    reach: Cell<usize>,
+    /// Что обещают ограничения параметра.
+    promised: RefCell<HashMap<usize, Rc<Promised>>>,
     /// Простой ли тип — по номеру типа.
     simple: RefCell<Vec<Option<bool>>>,
     /// Сколько непростых частей в группе у типа с аргументами и у кортежа.
@@ -260,8 +281,13 @@ pub(super) struct Decls<'m> {
     fit: RefCell<HashSet<Ty>>,
     targets: RefCell<HashMap<Key<'m>, Rc<Target<'m>>>>,
     meetings: RefCell<Meetings>,
+    /// Требования пункта и готового набора — раскрытые.
+    opened: Memo<Rq, Set>,
+    raised: Memo<Set, Set>,
+    /// Первое требование набора, которое не укладывается в другой набор.
+    excess: Memo<(Set, Set), Option<Rq>>,
     /// Что требуют интерфейсы, реализованные типом, — уже доказанное у него (`check_impl`).
-    implied: RefCell<HashSet<(Ty, Ifc)>>,
+    implied: RefCell<HashSet<(Ty, Bound)>>,
     /// Поиск, который не кончился: требует сам себя или превысил предел. Ответа «не реализует»
     /// он не даёт, поэтому модуль отвергнут, кто бы ни спрашивал.
     trouble: RefCell<Option<String>>,
@@ -369,6 +395,8 @@ impl<'m> Decls<'m> {
             suspend,
             crash,
             proofs: RefCell::new(HashMap::new()),
+            level: Cell::new(0),
+            reach: Cell::new(0),
             promised: RefCell::new(HashMap::new()),
             simple: RefCell::new(Vec::new()),
             owned: RefCell::new(HashMap::new()),
@@ -376,6 +404,9 @@ impl<'m> Decls<'m> {
             fit: RefCell::new(HashSet::new()),
             targets: RefCell::new(HashMap::new()),
             meetings: RefCell::new(HashMap::new()),
+            opened: Memo::default(),
+            raised: Memo::default(),
+            excess: Memo::default(),
             implied: RefCell::new(HashSet::new()),
             trouble: RefCell::new(None),
         };
@@ -678,7 +709,7 @@ impl<'m> Decls<'m> {
             let read = match g {
                 Generic::Type { bounds, .. } => bounds
                     .iter()
-                    .map(|b| self.resolve_iface(scope, b))
+                    .map(|b| self.resolve_bound(scope, b))
                     .collect::<Result<Vec<_>, _>>()
                     .map(|b| self.params[first + k].bounds = distinct(b)),
                 Generic::Reqs { without, .. } => self
@@ -794,12 +825,12 @@ impl<'m> Decls<'m> {
         let own: Args = (self_param + 1..self.params.len())
             .map(|p| self.own_arg(p))
             .collect();
-        let itself = self.t.borrow_mut().ifc(id, own);
-        self.params[self_param].bounds = vec![itself];
-        let supers: Result<Vec<Ifc>, String> = i
+        let iface = self.t.borrow_mut().ifc(id, own);
+        self.params[self_param].bounds = vec![Bound { iface, uses: None }];
+        let supers: Result<Vec<Bound>, String> = i
             .supers
             .iter()
-            .map(|s| self.resolve_iface(&scope, s))
+            .map(|s| self.resolve_bound(&scope, s))
             .collect();
         match supers {
             Ok(supers) => self.ifaces[id].supers = distinct(supers),
@@ -955,9 +986,33 @@ impl<'m> Decls<'m> {
         Ok(self.t.borrow_mut().ifc(id, args))
     }
 
-    /// Требования или запреты. Пункт `(T as I).m` (`methods`) бывает только в `uses` и `without`
-    /// функции и только у параметра: у известного типа вместо него пишут требования найденного
-    /// метода, а у интерфейса программы требования записаны у самого метода (раздел 5 плана).
+    /// Ограничение. Граница бывает только у языкового интерфейса с методами: у интерфейса
+    /// программы требования записаны у самого метода (раздел 5 плана).
+    fn resolve_bound(&self, scope: &Scope<'m>, b: &'m crate::ir::Bound) -> Result<Bound, String> {
+        let iface = self.resolve_iface(scope, &b.iface)?;
+        let Some(uses) = &b.uses else {
+            return Ok(Bound { iface, uses: None });
+        };
+        let decl = &self.ifaces[self.t.borrow().iface(iface).0];
+        if !decl.std || decl.decl.methods.is_empty() {
+            return Err(format!(
+                "{}: граница требований бывает только у языкового интерфейса с методами",
+                ir_text::brief_iface(&b.iface)
+            ));
+        }
+        let uses = self
+            .resolve_reqs(scope, uses, true)
+            .map_err(|e| format!("граница {}: {}", ir_text::brief_iface(&b.iface), e))?;
+        Ok(Bound {
+            iface,
+            uses: Some(self.t.borrow_mut().set_of(uses)),
+        })
+    }
+
+    /// Требования или запреты. Пункт `(T as I).m` (`methods`) бывает в `uses` и `without`
+    /// функции и в границе ограничения и только у параметра: у известного типа вместо него пишут
+    /// требования найденного метода, а у интерфейса программы требования записаны у самого метода
+    /// (раздел 5 плана).
     fn resolve_reqs(
         &self,
         scope: &Scope<'m>,
@@ -993,7 +1048,7 @@ impl<'m> Decls<'m> {
             let text = || ir_text::brief_req(q);
             if !methods {
                 return Err(format!(
-                    "{}: требования метода пишут только в uses и without функции",
+                    "{}: требования метода пишут только в uses и without функции и в границе ограничения",
                     text()
                 ));
             }
@@ -1194,7 +1249,7 @@ impl<'m> Decls<'m> {
         let supers = |i: usize| -> Vec<usize> {
             let table = self.t.borrow();
             let supers = self.ifaces[i].supers.iter();
-            supers.map(|s| table.iface(*s).0).collect()
+            supers.map(|s| table.iface(s.iface).0).collect()
         };
         if let Some(i) = find_cycle(self.ifaces.len(), &supers) {
             let name = &self.ifaces[i].decl.name;
@@ -1409,9 +1464,8 @@ impl<'m> Decls<'m> {
     // ── поиск реализаций ──
 
     /// Поиск не дал ответа: модуль отвергается, кто бы ни спрашивал. Первая причина и остаётся.
-    fn no_answer(&self, why: String) -> Found {
+    fn no_answer(&self, why: String) {
         self.trouble.borrow_mut().get_or_insert(why);
-        (None, 0)
     }
 
     /// Почему модуль отвергнут, если поиск реализаций или подстановка не кончились.
@@ -1441,61 +1495,99 @@ impl<'m> Decls<'m> {
 
     /// Реализует ли тип интерфейс и чем это доказано. Сначала — обещанное ограничениями
     /// параметра, затем встроенные правила, затем реализации: подошедшая одна (решение 2), и её
-    /// ограничения выполнены.
+    /// ограничения выполнены. Итог не зависит от того, что искали раньше: вместе с ним
+    /// запоминается его глубина.
     pub(super) fn prove(&self, t: Ty, i: Ifc) -> Option<Proof> {
-        self.prove_at(t, i, 0).0
-    }
-
-    /// `level` — сколько реализаций уже применено снаружи. Итог не зависит от того, что искали
-    /// раньше: вместе с ним запоминается его глубина.
-    fn prove_at(&self, t: Ty, i: Ifc, level: usize) -> Found {
         if !self.t.borrow().spend(1) {
-            return (None, 0);
+            return None;
         }
         let known = self.proofs.borrow().get(&(t, i)).cloned();
         match known {
-            Some(Some((proof, depth))) if level + depth <= PROOF_DEPTH => return (proof, depth),
-            Some(Some(_)) => return self.too_deep(t, i),
+            Some(Some((proof, depth))) if self.reached(depth) => return proof,
+            Some(Some(_)) => {
+                self.too_deep(t, i);
+                return None;
+            }
             Some(None) => {
-                return self.no_answer(format!(
+                self.no_answer(format!(
                     "поиск реализации {} для {} требует сам себя (E0275)",
                     self.show_iface(i),
                     self.show(t)
-                ))
+                ));
+                return None;
             }
             None => {}
         }
         self.proofs.borrow_mut().insert((t, i), None);
-        let found = self.search(t, i, level);
+        let found = self.measured(|| self.search(t, i));
         self.proofs.borrow_mut().insert((t, i), Some(found.clone()));
-        found
+        // внутри могло пригодиться запомненное, которому отсюда нужно больше, чем осталось
+        if !self.reached(found.1) {
+            self.too_deep(t, i);
+            return None;
+        }
+        found.0
     }
 
-    fn too_deep(&self, t: Ty, i: Ifc) -> Found {
+    fn too_deep(&self, t: Ty, i: Ifc) {
         self.no_answer(format!(
             "поиск реализации {} для {} глубже {} реализаций (E0275)",
             self.show_iface(i),
             self.show(t),
             PROOF_DEPTH
-        ))
+        ));
     }
 
-    fn search(&self, t: Ty, i: Ifc, level: usize) -> Found {
+    /// Ещё `depth` реализаций подряд от этого места; `false` — это глубже предела.
+    fn reached(&self, depth: usize) -> bool {
+        let depth = self.level.get() + depth;
+        self.reach.set(self.reach.get().max(depth));
+        depth <= PROOF_DEPTH
+    }
+
+    /// Итог вместе с числом реализаций, которые пришлось применить подряд, считая от этого места.
+    fn measured<T>(&self, find: impl FnOnce() -> T) -> Known<T> {
+        let level = self.level.get();
+        let outer = self.reach.replace(level);
+        let found = find();
+        let reach = self.reach.get();
+        self.reach.set(reach.max(outer));
+        (found, reach - level)
+    }
+
+    /// Итог из `memo`, а если его там нет — найденный сейчас. Глубина та же, как если бы искали
+    /// заново; слишком большую заметит поиск, внутри которого спросили.
+    fn remembered<K: Copy + Eq + Hash, T: Copy>(
+        &self,
+        memo: &Memo<K, T>,
+        key: K,
+        find: impl FnOnce() -> T,
+    ) -> T {
+        let known = memo.borrow().get(&key).copied();
+        if let Some((found, depth)) = known {
+            self.reached(depth);
+            return found;
+        }
+        let found = self.measured(find);
+        memo.borrow_mut().insert(key, found);
+        found.0
+    }
+
+    fn search(&self, t: Ty, i: Ifc) -> Option<Proof> {
         let node = self.t.borrow().node(t).clone();
         let is_copy = i == self.copy;
         match node {
-            Node::Param(p) if self.promised(p).contains(&i) => return (Some(Proof::Bound), 0),
-            Node::Scalar(_) | Node::Unit if is_copy => return (Some(Proof::Builtin), 0),
-            Node::Ref(mutable, _) => return ((is_copy && !mutable).then_some(Proof::Builtin), 0),
+            Node::Param(p) if self.promised(p).contains_key(&i) => return Some(Proof::Bound),
+            Node::Scalar(_) | Node::Unit if is_copy => return Some(Proof::Builtin),
+            Node::Ref(mutable, _) => return (is_copy && !mutable).then_some(Proof::Builtin),
             Node::Tuple(_) | Node::Array(..) if is_copy || i == self.eq || i == self.ord => {
-                return self.by_parts(t, i, level)
+                return self.by_parts(t, i)
             }
             _ => {}
         }
         let (iface, _) = self.t.borrow().iface(i);
         let sought = self.head(t, Some(i));
         let near = self.heads[iface].find(&self.t.borrow(), &sought);
-        let mut deepest = 0;
         for k in near {
             let im = &self.impls[k];
             let count = im.decl.generics.len();
@@ -1506,43 +1598,57 @@ impl<'m> Decls<'m> {
             let Some(args) = args else {
                 continue;
             };
-            if level + 1 > PROOF_DEPTH {
-                return self.too_deep(t, i);
+            if !self.reached(1) {
+                self.too_deep(t, i);
+                return None;
             }
-            let (fits, depth) = self.bounds_hold(im.generics(), &args, level + 1);
+            self.level.set(self.level.get() + 1);
+            let fits = self.bounds_hold(im.generics(), &args);
+            self.level.set(self.level.get() - 1);
             if fits {
-                return (Some(Proof::Impl(k, args)), depth + 1);
+                return Some(Proof::Impl(k, args));
             }
-            deepest = deepest.max(depth + 1);
         }
-        (None, deepest)
+        None
     }
 
     /// Выполнены ли ограничения параметров реализации при этих аргументах — и запреты её
     /// переменных требований.
-    fn bounds_hold(&self, params: Range<usize>, args: &Args, level: usize) -> (bool, usize) {
+    fn bounds_hold(&self, params: Range<usize>, args: &Args) -> bool {
         let s = Subst::one(params.start, args.clone());
-        let mut deepest = 0;
-        for (p, a) in params.zip(args.iter()) {
-            match a {
-                Arg::Ty(t) => {
-                    for b in &self.params[p].bounds {
-                        let b = self.t.borrow_mut().subst_ifc(*b, &s);
-                        let (proof, depth) = self.prove_at(*t, b, level);
-                        deepest = deepest.max(depth);
-                        if proof.is_none() {
-                            return (false, deepest);
-                        }
-                    }
-                }
-                Arg::Reqs(r) => {
-                    if self.banned(p, *r, &s).is_some() {
-                        return (false, deepest);
-                    }
-                }
-            }
+        params.zip(args.iter()).all(|(p, a)| match a {
+            Arg::Ty(t) => self.params[p].bounds.iter().all(|b| {
+                let b = self.subst_bound(*b, &s);
+                self.prove(*t, b.iface).is_some() && self.outside(*t, b).is_none()
+            }),
+            Arg::Reqs(r) => self.banned(p, *r, &s).is_none(),
+        })
+    }
+
+    /// Ограничение после подстановки.
+    fn subst_bound(&self, b: Bound, s: &Subst) -> Bound {
+        let mut table = self.t.borrow_mut();
+        Bound {
+            iface: table.subst_ifc(b.iface, s),
+            uses: b.uses.map(|r| table.subst_set(r, s)),
         }
-        (true, deepest)
+    }
+
+    /// Метод интерфейса у типа `t`, который его реализует, и требование этого метода за границей
+    /// ограничения.
+    fn outside(&self, t: Ty, b: Bound) -> Option<(Rq, Rq)> {
+        let allowed = self.raised(b.uses?);
+        let (id, _) = self.t.borrow().iface(b.iface);
+        self.ifaces[id].decl.methods.iter().find_map(|m| {
+            let item = Item::Method {
+                ty: t,
+                iface: b.iface,
+                method: &m.func.name,
+            };
+            let method = self.t.borrow_mut().rq(item);
+            let found = self.beyond(self.open(vec![method]), allowed);
+            found.map(|q| (method, q))
+        })
     }
 
     /// Требование из набора — аргумента переменной `p` — и её запрет, который оно нарушает.
@@ -1564,39 +1670,41 @@ impl<'m> Decls<'m> {
     /// `Copy`, `Eq` и `Ord` у кортежа и массива — если интерфейс реализуют элементы (10.2; план,
     /// раздел 3). Вложенные кортежи обходятся со своей стопкой: тип, построенный подстановкой,
     /// бывает вложен глубже, чем позволяет стек.
-    fn by_parts(&self, t: Ty, i: Ifc, level: usize) -> Found {
+    fn by_parts(&self, t: Ty, i: Ifc) -> Option<Proof> {
         struct Frame {
             t: Ty,
             parts: Rc<[Ty]>,
             next: usize,
-            depth: usize,
+            /// Докуда дошёл поиск до этого кортежа: его собственная глубина считается отдельно.
+            outer: usize,
         }
+        let level = self.level.get();
         let frame = |t: Ty, parts: Rc<[Ty]>| Frame {
             t,
             parts,
             next: 0,
-            depth: 0,
+            outer: self.reach.replace(level),
         };
         let mut stack: Vec<Frame> = Vec::new();
         stack.extend(self.elements(t).map(|parts| frame(t, parts)));
-        let mut last: Found = (None, 0);
+        let mut last = None;
         // `true` — в `last` итог очередной части верхнего кортежа
         let mut done = false;
         while let Some(top) = stack.last_mut() {
             if done {
                 done = false;
-                top.depth = top.depth.max(last.1);
                 top.next += 1;
-                if last.0.is_none() {
+                if last.is_none() {
                     top.next = usize::MAX;
                 }
             }
             let Some(&part) = top.parts.get(top.next) else {
                 // все части пройдены или одна из них интерфейс не реализует
-                let proof = (top.next != usize::MAX).then_some(Proof::Builtin);
-                last = (proof, top.depth);
-                let whole = (top.t, i);
-                self.proofs.borrow_mut().insert(whole, Some(last.clone()));
+                last = (top.next != usize::MAX).then_some(Proof::Builtin);
+                let (whole, reach) = ((top.t, i), self.reach.get());
+                let known = (last.clone(), reach - level);
+                self.proofs.borrow_mut().insert(whole, Some(known));
+                self.reach.set(reach.max(top.outer));
                 done = true;
                 stack.pop();
                 continue;
@@ -1605,7 +1713,7 @@ impl<'m> Decls<'m> {
             match self.elements(part).filter(|_| fresh) {
                 Some(parts) => stack.push(frame(part, parts)),
                 None => {
-                    last = self.prove_at(part, i, level);
+                    last = self.prove(part, i);
                     done = true;
                 }
             }
@@ -1613,32 +1721,44 @@ impl<'m> Decls<'m> {
         last
     }
 
-    /// Ограничения параметра и все интерфейсы, которые они требуют.
-    fn promised(&self, p: usize) -> Rc<HashSet<Ifc>> {
+    /// Ограничения параметра и все интерфейсы, которые они требуют, — с их границами.
+    fn promised(&self, p: usize) -> Rc<Promised> {
         if let Some(known) = self.promised.borrow().get(&p) {
             return known.clone();
         }
         let subject = self.t.borrow_mut().ty(Node::Param(p));
         let bounds = self.params[p].bounds.clone();
-        let all = self.with_required(subject, bounds, &mut HashSet::new());
-        let all = Rc::new(HashSet::from_iter(all));
+        let mut all = Promised::new();
+        for b in self.with_required(subject, bounds, &mut HashSet::new()) {
+            all.entry(b.iface).or_default().extend(b.uses);
+        }
+        let all = Rc::new(all);
         self.promised.borrow_mut().insert(p, all.clone());
         all
     }
 
-    /// Эти интерфейсы и все, которых они требуют у типа `t`, — и через другие. Уже пройденное
-    /// (`seen`) не повторяется.
-    fn with_required(&self, t: Ty, mut work: Vec<Ifc>, seen: &mut HashSet<(Ty, Ifc)>) -> Vec<Ifc> {
+    /// Эти ограничения типа `t` и все, которые из них следуют: интерфейсы, которых они требуют, —
+    /// и через другие. Уже пройденное (`seen`) не повторяется.
+    fn with_required(
+        &self,
+        t: Ty,
+        mut work: Vec<Bound>,
+        seen: &mut HashSet<(Ty, Bound)>,
+    ) -> Vec<Bound> {
         let mut all = Vec::new();
-        while let Some(i) = work.pop() {
-            if !self.t.borrow().spend(1) || !seen.insert((t, i)) {
+        while let Some(b) = work.pop() {
+            if !self.t.borrow().spend(1) || !seen.insert((t, b)) {
                 continue;
             }
-            all.push(i);
-            let (id, args) = self.t.borrow().iface(i);
+            all.push(b);
+            // чего интерфейс требует, от границы при нём не зависит: это проходится один раз
+            if b.uses.is_some() && !seen.insert((t, Bound { uses: None, ..b })) {
+                continue;
+            }
+            let (id, args) = self.t.borrow().iface(b.iface);
             let s = self.iface_subst(id, t, &args);
             for sup in &self.ifaces[id].supers {
-                work.push(self.t.borrow_mut().subst_ifc(*sup, &s));
+                work.push(self.subst_bound(*sup, &s));
             }
         }
         all
@@ -1876,15 +1996,9 @@ impl<'m> Decls<'m> {
             match a {
                 Arg::Ty(t) => {
                     for b in &param.bounds {
-                        let b = self.t.borrow_mut().subst_ifc(*b, s);
-                        if self.prove(*t, b).is_none() {
-                            return Err(format!(
-                                "ограничение {}: {} не выполнено для {} (E0277)",
-                                param.name,
-                                self.show_iface(b),
-                                self.show(*t)
-                            ));
-                        }
+                        let b = self.subst_bound(*b, s);
+                        self.holds(*t, b)
+                            .map_err(|e| format!("ограничение {}: {}", param.name, e))?;
                     }
                 }
                 Arg::Reqs(r) => {
@@ -1903,6 +2017,27 @@ impl<'m> Decls<'m> {
         Ok(())
     }
 
+    /// Ограничение выполнено у типа `t`: он реализует интерфейс (E0277), и требования его
+    /// методов — в границе.
+    fn holds(&self, t: Ty, b: Bound) -> Result<(), String> {
+        if self.prove(t, b.iface).is_none() {
+            return Err(format!(
+                "{} не выполнено для {} (E0277)",
+                self.show_iface(b.iface),
+                self.show(t)
+            ));
+        }
+        match (b.uses, self.outside(t, b)) {
+            (Some(uses), Some((method, q))) => Err(format!(
+                "{} требует {}, а граница — uses ({})",
+                self.show_req(method),
+                self.show_req(q),
+                self.show_set(uses)
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Интерфейс с аргументами у типа `t`: ограничения параметров интерфейса выполнены.
     fn iface_fits(&self, t: Ty, i: Ifc) -> Result<(), String> {
         let (id, args) = self.t.borrow().iface(i);
@@ -1916,63 +2051,268 @@ impl<'m> Decls<'m> {
             .map_err(|e| format!("интерфейс {}: {}", self.show_iface(i), e))
     }
 
+    /// Ограничение типа `t` записано правильно: и интерфейс, и граница.
+    fn bound_fits(&self, t: Ty, b: Bound) -> Result<(), String> {
+        self.iface_fits(t, b.iface)?;
+        match b.uses {
+            Some(uses) => self
+                .reqs_fit(&self.items(uses))
+                .map_err(|e| format!("граница {}: {}", self.show_iface(b.iface), e)),
+            None => Ok(()),
+        }
+    }
+
     // ── требования ──
+
+    /// У пунктов `(T as I).m` тип реализует интерфейс.
+    fn reqs_fit(&self, reqs: &[Rq]) -> Result<(), String> {
+        for &q in reqs {
+            let item = self.t.borrow().item(q);
+            let Item::Method { ty, iface, .. } = item else {
+                continue;
+            };
+            self.iface_fits(ty, iface)
+                .map_err(|e| format!("{}: {}", self.show_req(q), e))?;
+            if self.prove(ty, iface).is_none() {
+                return Err(format!(
+                    "{}: из ограничений не следует, что {} реализует {} (E0277)",
+                    self.show_req(q),
+                    self.show(ty),
+                    self.show_iface(iface)
+                ));
+            }
+        }
+        Ok(())
+    }
 
     /// Требования после подстановки — множеством. Переменная раскрывается в свой набор, а пункт
     /// `(X as I).m` у известного `X` заменяется требованиями найденного метода (раздел 5
-    /// плана). Методы могут требовать друг друга по кругу, поэтому это обход достижимого.
+    /// плана).
     fn needs(&self, items: &[Rq], s: &Subst) -> Set {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
         let mut work = Vec::new();
         self.expand(items, s, &mut work);
-        while let Some(q) = work.pop() {
-            if !self.t.borrow().spend(1) || !seen.insert(q) {
+        self.open(work)
+    }
+
+    /// Требования готового набора.
+    fn raised(&self, set: Set) -> Set {
+        self.remembered(&self.raised, set, || self.open(self.items(set).to_vec()))
+    }
+
+    /// Раскрывает пункты. Раскрытое запоминается у каждого, который понадобился по дороге: о
+    /// `W[X]` спрашивают то же, что уже спросили об `X`. Методы могут требовать друг друга по
+    /// кругу; у всех на круге требования одни — всё, чего круг достигает (алгоритм Тарьяна).
+    fn open(&self, items: Vec<Rq>) -> Set {
+        struct Node {
+            /// Пункт, который раскрывается; у начального набора его нет.
+            q: Option<Rq>,
+            /// Чего требует его метод: что ещё не рассмотрено, что остаётся пунктом, что раскрыто.
+            work: Vec<Rq>,
+            out: Vec<Rq>,
+            sets: Vec<Set>,
+            depth: usize,
+            /// Самый ранний из `nodes`, которого он достигает.
+            low: usize,
+        }
+        let node = |q, (work, depth), low| Node {
+            q,
+            work,
+            out: Vec::new(),
+            sets: Vec::new(),
+            depth,
+            low,
+        };
+        // раскрываемые и те, чей круг ещё не пройден; `path` — от начального набора к последнему
+        let mut nodes = vec![node(None, (items, 0), 0)];
+        let mut path = vec![0];
+        let mut places: HashMap<Rq, usize> = HashMap::new();
+        loop {
+            let at = path[path.len() - 1];
+            let top = &mut nodes[at];
+            if let Some(q) = top.work.pop() {
+                if !self.t.borrow().spend(1) {
+                    continue;
+                }
+                if let Some(&place) = places.get(&q) {
+                    top.low = top.low.min(place);
+                    continue;
+                }
+                let known = self.opened.borrow().get(&q).copied();
+                if let Some((set, depth)) = known {
+                    self.reached(depth);
+                    top.sets.push(set);
+                    top.depth = top.depth.max(depth);
+                    continue;
+                }
+                match self.measured(|| self.direct(q)) {
+                    (Some(work), depth) => {
+                        let place = nodes.len();
+                        nodes.push(node(Some(q), (work, depth), place));
+                        places.insert(q, place);
+                        path.push(place);
+                    }
+                    (None, _) => top.out.push(q),
+                }
                 continue;
             }
-            let item = self.t.borrow().item(q);
-            let Item::Method { ty, iface, method } = item else {
-                out.push(q);
+            path.pop();
+            let (low, up) = (top.low, path.last().copied());
+            if let Some(up) = up.filter(|_| low < at) {
+                nodes[up].low = nodes[up].low.min(low);
                 continue;
+            }
+            // дальше `at` никто не ведёт: он и все после него — один круг
+            let circle = nodes.split_off(at);
+            let (mut out, mut sets, mut depth) = (Vec::new(), Vec::new(), 0);
+            for node in &circle {
+                out.extend(&node.out);
+                sets.extend(&node.sets);
+                depth = depth.max(node.depth);
+            }
+            let set = self.union(out, sets);
+            for q in circle.iter().filter_map(|node| node.q) {
+                places.remove(&q);
+                self.opened.borrow_mut().insert(q, (set, depth));
+            }
+            let Some(up) = up else {
+                return set;
             };
-            match self.prove(ty, iface) {
-                Some(Proof::Bound) => out.push(q),
-                Some(Proof::Builtin) => {
-                    for ty in self.elements(ty).unwrap_or_else(|| Rc::new([])).iter() {
-                        let part = Item::Method {
-                            ty: *ty,
-                            iface,
-                            method,
-                        };
-                        work.push(self.t.borrow_mut().rq(part));
-                    }
-                }
-                Some(Proof::Impl(k, args)) => {
-                    let (sig, s) = self.method_of(k, args, ty, iface, method);
-                    if let Some(sig) = sig {
-                        self.expand(&sig.uses, &s, &mut work);
-                    }
-                }
-                // о том, что тип интерфейса не реализует, скажет проверка места, где он назван
-                None => {}
+            nodes[up].sets.push(set);
+            nodes[up].depth = nodes[up].depth.max(depth);
+        }
+    }
+
+    /// Пункты и наборы — одним набором. Обычно всё уже есть в одном из них: копировать его
+    /// незачем.
+    fn union(&self, mut out: Vec<Rq>, mut sets: Vec<Set>) -> Set {
+        sets.sort_unstable_by_key(|s| (self.items(*s).len(), *s));
+        sets.dedup();
+        let largest = sets.pop();
+        let add = |out: &mut Vec<Rq>, set: Set| {
+            let all = self.items(set);
+            if self.t.borrow().spend(all.len()) {
+                out.extend(all.iter());
             }
+        };
+        sets.into_iter().for_each(|set| add(&mut out, set));
+        if let Some(set) = largest {
+            let all = self.items(set);
+            if out.iter().all(|q| all.binary_search(q).is_ok()) {
+                return set;
+            }
+            add(&mut out, set);
         }
         self.t.borrow_mut().set_of(out)
     }
 
-    fn expand(&self, items: &[Rq], s: &Subst, out: &mut Vec<Rq>) {
-        let mut table = self.t.borrow_mut();
-        for &q in items {
-            match table.item(q) {
-                Item::Var(v) => table.expand_var(q, v, s, out),
-                Item::Method { ty, iface, method } => {
-                    let ty = table.subst(ty, s);
-                    let iface = table.subst_ifc(iface, s);
-                    out.push(table.rq(Item::Method { ty, iface, method }));
+    /// Что требует метод пункта `(X as I).m`, а у `eq` и `cmp` кортежа и массива — тех же методов
+    /// у элементов. `None` — раскрывать нечего: служба, переменная, метод параметра.
+    fn direct(&self, q: Rq) -> Option<Vec<Rq>> {
+        let item = self.t.borrow().item(q);
+        let Item::Method { ty, iface, method } = item else {
+            return None;
+        };
+        let mut out = Vec::new();
+        match self.prove(ty, iface) {
+            Some(Proof::Bound) => return None,
+            Some(Proof::Builtin) => {
+                for ty in self.elements(ty).unwrap_or_else(|| Rc::new([])).iter() {
+                    let part = Item::Method {
+                        ty: *ty,
+                        iface,
+                        method,
+                    };
+                    out.push(self.t.borrow_mut().rq(part));
                 }
-                Item::Name(_) | Item::Crash => out.push(q),
+            }
+            Some(Proof::Impl(k, args)) => {
+                let (sig, s) = self.method_of(k, args, ty, iface, method);
+                if let Some(sig) = sig {
+                    self.expand(&sig.uses, &s, &mut out);
+                }
+            }
+            // о том, что тип интерфейса не реализует, скажет проверка места, где он назван
+            None => {}
+        }
+        Some(out)
+    }
+
+    /// Требование набора, которое в `allowed` не укладывается: его там нет, и границы ограничений
+    /// этого не обещают.
+    fn beyond(&self, uses: Set, allowed: Set) -> Option<Rq> {
+        self.remembered(&self.excess, (uses, allowed), || {
+            let (all, allowed) = (self.items(uses), self.items(allowed));
+            self.t.borrow().spend(all.len());
+            let inside = |q: Rq| allowed.binary_search(&q).is_ok();
+            all.iter().copied().find(|q| !self.lies_within(*q, &inside))
+        })
+    }
+
+    /// Все ли требования пункта — из тех, для кого верно `inside`. Так, если верно и для него
+    /// самого или если это метод параметра, и все пункты какой-нибудь его границы такие — сами
+    /// или по своим границам. Круг границ не доказывает ничего, поэтому известное идёт снизу.
+    fn lies_within(&self, q: Rq, inside: &dyn Fn(Rq) -> bool) -> bool {
+        if inside(q) {
+            return true;
+        }
+        if self.limits(q).is_empty() {
+            return false;
+        }
+        // встреченные границы: чья это и скольких её пунктов ещё не хватает; а у пункта — границы,
+        // которым не хватает его
+        let mut met: Vec<(Rq, usize)> = Vec::new();
+        let mut waiting: HashMap<Rq, Vec<usize>> = HashMap::new();
+        let mut proven = Vec::new();
+        let mut seen = HashSet::from([q]);
+        let mut work = vec![q];
+        while let Some(at) = work.pop() {
+            for limit in self.limits(at) {
+                let items = self.items(self.raised(limit));
+                if !self.t.borrow().spend(items.len() + 1) {
+                    return false;
+                }
+                let mut lacking = 0;
+                for &r in items.iter().filter(|r| !inside(**r)) {
+                    lacking += 1;
+                    waiting.entry(r).or_default().push(met.len());
+                    if seen.insert(r) {
+                        work.push(r);
+                    }
+                }
+                if lacking == 0 {
+                    proven.push(at);
+                }
+                met.push((at, lacking));
             }
         }
+        while let Some(at) = proven.pop() {
+            if at == q {
+                return true;
+            }
+            for k in waiting.remove(&at).unwrap_or_default() {
+                met[k].1 -= 1;
+                if met[k].1 == 0 {
+                    proven.push(met[k].0);
+                }
+            }
+        }
+        false
+    }
+
+    /// Границы, в которых лежат требования пункта: они есть у метода параметра.
+    fn limits(&self, q: Rq) -> Vec<Set> {
+        let item = self.t.borrow().item(q);
+        let Item::Method { ty, iface, .. } = item else {
+            return Vec::new();
+        };
+        match self.node(ty) {
+            Node::Param(p) => self.promised(p).get(&iface).cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn expand(&self, items: &[Rq], s: &Subst, out: &mut Vec<Rq>) {
+        self.t.borrow_mut().subst_reqs(items, s, out);
     }
 
     /// Метод реализации `k`, найденной для `t: i`, а если его в ней нет — тело по умолчанию, и
@@ -2030,24 +2370,40 @@ impl<'m> Decls<'m> {
 
     /// Все такие пары. Не встречаются разные службы и свойства; переменная и то, что запрещено ей
     /// самой; методы языковых интерфейсов и приостановка: у `==` нет места для `await`, как у
-    /// очистки (10.5).
+    /// очистки (10.5); метод параметра и то, чего нет в границе его ограничения.
     fn meet(&self, uses: Set, without: Set) -> Rc<[Meeting]> {
         if let Some(known) = self.meetings.borrow().get(&(uses, without)) {
             self.t.borrow().spend(known.len());
             return known.clone();
         }
+        let apart = |(q, p): &Meeting| self.lies_within(*q, &|q| self.apart(q, *p));
+        let close = self.may_meet(uses, without).into_iter();
+        let out: Rc<[Meeting]> = close.filter(|pair| !apart(pair)).collect();
+        self.meetings
+            .borrow_mut()
+            .insert((uses, without), out.clone());
+        out
+    }
+
+    /// Не встречаются при любых аргументах — без границ ограничений.
+    fn apart(&self, q: Rq, p: Rq) -> bool {
         let table = self.t.borrow();
-        let (all, bans) = (table.set(uses), table.set(without));
-        table.spend(all.len());
         let banned = |v: usize, q: &Rq| self.params[v].without.contains(q);
-        let apart = |q: Rq, p: Rq| match (table.item(q), table.item(p)) {
+        match (table.item(q), table.item(p)) {
             (Item::Var(v), _) if banned(v, &p) => true,
             (_, Item::Var(v)) if banned(v, &q) => true,
             (Item::Method { .. }, Item::Name(SUSPEND))
             | (Item::Name(SUSPEND), Item::Method { .. }) => true,
             (Item::Name(_) | Item::Crash, Item::Name(_) | Item::Crash) => q != p,
             _ => false,
-        };
+        }
+    }
+
+    /// Пары, которые не разводит `apart`.
+    fn may_meet(&self, uses: Set, without: Set) -> Vec<Meeting> {
+        let table = self.t.borrow();
+        let (all, bans) = (table.set(uses), table.set(without));
+        table.spend(all.len());
         // служба или свойство встречает только само себя и то, что ещё раскроется
         let opens = |q: &&Rq| matches!(table.item(**q), Item::Var(_) | Item::Method { .. });
         let open: Vec<Rq> = all.iter().filter(opens).copied().collect();
@@ -2062,12 +2418,8 @@ impl<'m> Decls<'m> {
                 break;
             }
             let near = near.into_iter().flatten().copied();
-            out.extend(near.filter(|q| !apart(*q, p)).map(|q| (q, p)));
+            out.extend(near.filter(|q| !self.apart(*q, p)).map(|q| (q, p)));
         }
-        let out: Rc<[Meeting]> = out.into();
-        self.meetings
-            .borrow_mut()
-            .insert((uses, without), out.clone());
         out
     }
 
@@ -2138,7 +2490,7 @@ impl<'m> Decls<'m> {
             }
             let t = self.t.borrow_mut().ty(Node::Param(p));
             for b in &param.bounds {
-                if let Err(e) = self.iface_fits(t, *b) {
+                if let Err(e) = self.bound_fits(t, *b) {
                     return decl_err(at, format!("параметр {}: {}", param.name, e));
                 }
             }
@@ -2163,23 +2515,9 @@ impl<'m> Decls<'m> {
         if let Err(e) = self.well_formed(sig.result) {
             return decl_err(at, format!("результат: {}", e));
         }
-        for &q in sig.uses.iter().chain(&sig.without) {
-            let item = self.t.borrow().item(q);
-            if let Item::Method { ty, iface, .. } = item {
-                if let Err(e) = self.iface_fits(ty, iface) {
-                    return decl_err(at, format!("{}: {}", self.show_req(q), e));
-                }
-                if self.prove(ty, iface).is_none() {
-                    return decl_err(
-                        at,
-                        format!(
-                            "{}: из ограничений не следует, что {} реализует {} (E0277)",
-                            self.show_req(q),
-                            self.show(ty),
-                            self.show_iface(iface)
-                        ),
-                    );
-                }
+        for list in [&sig.uses, &sig.without] {
+            if let Err(e) = self.reqs_fit(list) {
+                return decl_err(at, e);
             }
         }
         let own = self.contract(sig);
@@ -2202,7 +2540,7 @@ impl<'m> Decls<'m> {
         self.check_bounds(at, first..first + i.decl.generics.len())?;
         let self_ty = self.t.borrow_mut().ty(Node::Param(i.self_param));
         for s in &i.supers {
-            if let Err(e) = self.iface_fits(self_ty, *s) {
+            if let Err(e) = self.bound_fits(self_ty, *s) {
                 return decl_err(at, format!("требуемый интерфейс: {}", e));
             }
         }
@@ -2243,20 +2581,23 @@ impl<'m> Decls<'m> {
         let direct = iface
             .supers
             .iter()
-            .map(|sup| self.t.borrow_mut().subst_ifc(*sup, &s))
+            .map(|sup| self.subst_bound(*sup, &s))
             .collect();
         let required = self.with_required(im.for_type, direct, &mut self.implied.borrow_mut());
         for sup in required {
-            if self.prove(im.for_type, sup).is_none() {
+            if self.prove(im.for_type, sup.iface).is_none() {
                 return decl_err(
                     &im.at,
                     format!(
                         "{} не реализует {}, а его требует {} (E0277)",
                         self.show(im.for_type),
-                        self.show_iface(sup),
+                        self.show_iface(sup.iface),
                         self.show_iface(i)
                     ),
                 );
+            }
+            if let Err(e) = self.holds(im.for_type, sup) {
+                return decl_err(&im.at, format!("{}; её требует {}", e, self.show_iface(i)));
             }
         }
         for mine in &im.methods {
@@ -2328,14 +2669,11 @@ impl<'m> Decls<'m> {
         let s = s.clone().with(theirs.first, own);
         for (t, m) in theirs.generics().zip(mine.generics()) {
             let (t, m) = (&self.params[t], &self.params[m]);
-            let mut bounds: Vec<Ifc> = Vec::new();
-            for b in &t.bounds {
-                bounds.push(self.t.borrow_mut().subst_ifc(*b, &s));
-            }
             let banned: Vec<Rq> = t.without.iter().copied().collect();
             let mut theirs = Vec::new();
             self.expand(&banned, &s, &mut theirs);
-            let same = bounds.iter().collect::<HashSet<_>>() == m.bounds.iter().collect()
+            let same = self.bound_set(&t.bounds, &s)
+                == self.bound_set(&m.bounds, &Subst::default())
                 && theirs.into_iter().collect::<HashSet<_>>() == m.without;
             if !same {
                 return decl_err(
@@ -2379,6 +2717,16 @@ impl<'m> Decls<'m> {
         self.within_boundary(at, lang, theirs, mine, &s)
     }
 
+    /// Ограничения после подстановки, с раскрытыми границами.
+    fn bound_set(&self, bounds: &[Bound], s: &Subst) -> HashSet<Bound> {
+        let raised = |b: &Bound| {
+            let uses = b.uses.map(|r| self.needs(&self.items(r), s));
+            let iface = self.t.borrow_mut().subst_ifc(b.iface, s);
+            Bound { iface, uses }
+        };
+        bounds.iter().map(raised).collect()
+    }
+
     /// Требования метода реализации — в границе метода интерфейса, а его запреты держатся при
     /// любых аргументах: в обобщённом коде вызов видит только метод интерфейса.
     fn within_boundary(
@@ -2403,13 +2751,15 @@ impl<'m> Decls<'m> {
                 .collect(),
         };
         if !lang {
-            let beyond = |q: &&Rq| !declared.uses.contains(q) && **q != self.crash;
-            if let Some(q) = self.items(own).iter().find(beyond) {
+            let promised = declared.uses.iter().copied();
+            let allowed: Vec<Rq> = promised.chain([self.crash]).collect();
+            let allowed = self.t.borrow_mut().set_of(allowed);
+            if let Some(q) = self.beyond(own, allowed) {
                 return decl_err(
                     at,
                     format!(
                         "требование {} за границей интерфейса: у его метода такого требования нет (7.17)",
-                        self.show_req(*q)
+                        self.show_req(q)
                     ),
                 );
             }
@@ -2565,7 +2915,7 @@ impl<'m> Decls<'m> {
                 iface: i,
                 method: &sig.func.name,
             });
-            return self.needs(&[item], &Subst::default());
+            return self.open(vec![item]);
         }
         if let Proof::Impl(k, bound) = proof {
             let (found, own) = self.method_of(k, bound, t, i, &sig.func.name);

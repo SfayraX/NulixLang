@@ -344,24 +344,34 @@ impl<'m> Table<'m> {
             .collect()
     }
 
-    /// Набор после подстановки: переменная раскрывается в свой набор. Требований методов в
-    /// аргументах обобщения не бывает, а в требованиях функций их раскрывает `Decls::needs`.
-    fn subst_set(&mut self, set: Set, s: &Subst) -> Set {
+    /// Набор после подстановки.
+    pub(super) fn subst_set(&mut self, set: Set, s: &Subst) -> Set {
         if !self.set_open(set) || !self.spend(self.set(set).len()) {
             return set;
         }
         let mut out = Vec::new();
-        for &q in self.set(set).clone().iter() {
-            match self.item(q) {
-                Item::Var(v) => self.expand_var(q, v, s, &mut out),
-                _ => out.push(q),
-            }
-        }
+        self.subst_reqs(&self.set(set).clone(), s, &mut out);
         self.set_of(out)
     }
 
+    /// Пункты после подстановки: переменная раскрывается в свой набор, а у пункта `(T as I).m`
+    /// подставляются тип и интерфейс — что нужно самому методу, находит `Decls::needs`.
+    pub(super) fn subst_reqs(&mut self, items: &[Rq], s: &Subst, out: &mut Vec<Rq>) {
+        for &q in items {
+            match self.item(q) {
+                Item::Var(v) => self.expand_var(q, v, s, out),
+                Item::Method { ty, iface, method } => {
+                    let ty = self.subst(ty, s);
+                    let iface = self.subst_ifc(iface, s);
+                    out.push(self.rq(Item::Method { ty, iface, method }));
+                }
+                Item::Name(_) | Item::Crash => out.push(q),
+            }
+        }
+    }
+
     /// Пункты, в которые подстановка раскрывает переменную требований.
-    pub(super) fn expand_var(&self, q: Rq, var: usize, s: &Subst, out: &mut Vec<Rq>) {
+    fn expand_var(&self, q: Rq, var: usize, s: &Subst, out: &mut Vec<Rq>) {
         match s.get(var) {
             Some(Arg::Reqs(r)) => {
                 let r = self.set(r);

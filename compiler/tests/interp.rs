@@ -1124,7 +1124,7 @@ const GENERICS: &str = include_str!("ir/generics.ir");
 fn generic_programs_run() {
     let m = module(GENERICS);
     let results = interp::run_tests(&m, Limits::default()).expect("модуль исполняется");
-    assert_eq!(results.len(), 34);
+    assert_eq!(results.len(), 35);
     for r in &results {
         assert_eq!(r.stop, None, "тест «{}»", r.name);
     }
@@ -1362,7 +1362,7 @@ fn generic_programs_get_stack_for_the_search() {
         interp::stack_for(&module(text), &limits)
     };
     let extra = stack("ir 1\n\nfunc f[T]() {\n}\n") - stack("ir 1\n\nfunc f() {\n}\n");
-    // 4096 уровней; уровень стоит около 6 КБ в выпускной сборке и 17 КБ в отладочной
+    // 4096 уровней; уровень стоит около 6 КБ в выпускной сборке и 18 КБ в отладочной
     let level = if cfg!(debug_assertions) { 17 } else { 6 };
     assert!(extra >= 4096 * level * 1024, "{}", extra);
 }
@@ -2045,6 +2045,618 @@ fn a_long_chain_of_required_interfaces_takes_no_stack() {
     };
     let done = interp::call(&module(&text), "go", vec![], limits);
     assert_eq!(done, Ok(Value::Unit));
+}
+
+/// Граница требований у ограничения — часть ограничения: аргумент, методам которого нужно больше,
+/// не подходит, как и тип, который интерфейса не реализует. Проверщик в модуль с такой ошибкой
+/// не пропустит, а интерпретатор смотрит сам.
+#[test]
+fn limits_of_bounds_are_checked() {
+    let base = "
+struct Log { n: i64 }
+
+impl std.Eq for Log {
+  func eq(self: Log, other: Log) -> bool uses (fs) {
+    return const true
+  }
+}
+
+struct Pair[T] { a: T, b: T }
+
+impl[T: std.Eq] std.Eq for Pair[T] {
+  func eq(self: Pair[T], other: Pair[T]) -> bool uses ((T as std.Eq).eq, crash) {
+    return const true
+  }
+}
+
+struct Node[T] { x: T }
+
+impl[T: std.Eq] std.Eq for Node[T] {
+  func eq(self: Node[T], other: Node[T]) -> bool uses ((Node[T] as std.Eq).eq, (T as std.Eq).eq) {
+    return const true
+  }
+}
+
+func calm[T: std.Eq uses ()]() { }
+
+func known[T: std.Eq uses (E, crash), uses E]() { }
+
+func either[T: std.Eq uses (E, F), uses E, uses F]() { }
+
+func than[T: std.Eq uses ((U as std.Eq).eq), U: std.Eq]() { }
+
+struct Only[T: std.Eq uses (crash)] { x: T }
+
+interface Mark: std.Eq uses (crash) {
+  func mark(self: Self)
+}
+
+impl[T: std.Eq] Mark for Pair[T] {
+  func mark(self: Pair[T]) { }
+}
+
+interface Same { }
+
+impl[T: std.Eq uses (crash)] Same for Array[T, 2] { }
+
+func same[T: Same]() { }
+
+interface Own {
+  func own(self: Self) uses (net, (Self as std.Eq).eq) { }
+}
+
+impl[T: std.Eq] Own for Pair[T] { }
+
+func owned[T: Own uses (net, crash)]() { }
+
+test \"t\" {
+  call calm[(i64, bool)]()
+  call known[Log, uses (fs)]()
+  call known[Pair[Log], uses (fs)]()
+  call known[Node[Log], uses (fs)]()
+  call either[Log, uses (net), uses (fs)]()
+  call than[Pair[u8], Pair[i64]]()
+  call than[Node[Log], Node[Node[Log]]]()
+  call than[(Log, Log), Array[Log, 3]]()
+  call than[(Log, Log), Node[Node[Node[Node[Node[Node[Node[Node[Node[Node[Node[Node[Log]]]]]]]]]]]]]()
+  local o: Only[Pair[i64]]
+  call same[Array[Pair[i64], 2]]()
+  call owned[Pair[i64]]()
+}
+";
+    let run = |text: &str| {
+        let m = module(&format!("ir 1\n{}", text));
+        interp::run_tests(&m, Limits::default()).expect("модуль исполняется")[0]
+            .stop
+            .clone()
+    };
+    assert_eq!(run(base), None);
+    for (from, to, why) in [
+        (
+            "calm[(i64, bool)]",
+            "calm[(i64, Pair[bool])]",
+            "функция calm[(i64, Pair[bool])]: ограничение T: ((i64, Pair[bool]) as std.Eq).eq требует crash, а граница — uses ()",
+        ),
+        (
+            "known[Log, uses (fs)]",
+            "known[Log, uses (net)]",
+            "ограничение T: (Log as std.Eq).eq требует fs, а граница — uses (net, crash)",
+        ),
+        (
+            "than[(Log, Log), Array[Log, 3]]",
+            "than[(Log, Log), Array[i64, 3]]",
+            "ограничение T: ((Log, Log) as std.Eq).eq требует fs, а граница — uses ((Array[i64, 3] as std.Eq).eq)",
+        ),
+        (
+            "local o: Only[Pair[i64]]",
+            "local o: Only[Pair[Log]]",
+            "тип Only[Pair[Log]]: ограничение T: (Pair[Log] as std.Eq).eq требует fs, а граница — uses (crash)",
+        ),
+        (
+            "same[Array[Pair[i64], 2]]",
+            "same[Array[Pair[Log], 2]]",
+            "ограничение T: Same не выполнено для Array[Pair[Log], 2]",
+        ),
+        // метод по умолчанию требует то, что записано у интерфейса
+        (
+            "owned[Pair[i64]]",
+            "owned[Pair[Log]]",
+            "ограничение T: (Pair[Log] as Own).own требует fs, а граница — uses (net, crash)",
+        ),
+        // требуемый интерфейс со своей границей
+        (
+            "local o: Only[Pair[i64]]",
+            "local l: Pair[Log]\n  call (Pair[Log] as Mark).mark(borrow l)",
+            "реализация Mark для Pair[Log]: (Pair[Log] as std.Eq).eq требует fs, а граница — uses (crash)",
+        ),
+    ] {
+        assert!(base.contains(from), "{}", from);
+        match run(&base.replacen(from, to, 1)) {
+            Some(Stop::InvalidIr(m)) if m.contains(why) => {}
+            stop => panic!("{}: {:?}", to, stop),
+        }
+    }
+}
+
+/// Требования методов раскрываются при сверке с границей, а методы бывают нужны друг другу с
+/// растущим аргументом — без конца. Поэтому пункт, который стоит в самой границе, не раскрывается,
+/// а граница и требования раскрываются понемногу: проверщик доказал такое же. О чём он не судил —
+/// прост ли `P[Y]`, — то останавливает предел.
+#[test]
+fn limits_are_checked_without_endless_expansion() {
+    let base = "ir 1
+
+struct Y { x: i64 }
+
+struct W[T] { x: T }
+
+struct V[T] { x: T }
+
+struct P[T] { x: T }
+
+interface K: std.From[V[W[Self]]] { }
+
+impl[T: K] std.From[V[T]] for Y {
+  func from(value: V[T] take) -> Y uses ((T as std.From[V[W[T]]]).from) {
+    drop value
+    y: Y = make Y(x: const 1)
+    return move y
+  }
+}
+
+impl[T: K, Z] std.From[V[T]] for W[Z] {
+  func from(value: V[T] take) -> W[Z] uses ((T as std.From[V[W[T]]]).from) {
+    drop value
+    loop L [held:] { }
+  }
+}
+
+impl K for Y { }
+
+impl[X] K for W[X] { }
+
+impl std.Copy for Y { }
+
+impl[T: std.Copy and std.From[V[T]] uses ()] std.Copy for P[T] { }
+
+struct G[T] { x: T }
+
+impl[T: std.From[V[T]]] std.From[V[G[T]]] for G[T] {
+  func from(value: V[G[T]] take) -> G[T] uses ((T as std.From[V[T]]).from) {
+    drop value
+    loop L [held:] { }
+  }
+}
+
+struct H[T] { x: T }
+
+impl[T: std.From[V[T]]] std.From[V[H[T]]] for H[T] {
+  func from(value: V[H[T]] take) -> H[T] uses (crash, (T as std.From[V[T]]).from) {
+    drop value
+    loop L [held:] { }
+  }
+}
+
+func in_itself[U: std.From[V[U]] uses ((U as std.From[V[U]]).from)]() { }
+
+func in_other[U: std.From[V[U]] uses ((O as std.From[V[O]]).from), O: std.From[V[O]]]() { }
+
+func tick() uses (suspend) { }
+
+func go[T: std.From[V[T]]](x: T take) uses (suspend) {
+  call in_itself[T]()
+  call in_other[G[T], H[T]]()
+  p: P[T] = make P[T](x: move x)
+  await call tick()
+  drop p
+}
+
+func entry() uses (suspend) {
+  y: Y = make Y(x: const 1)
+  await call go[Y](move y)
+}
+
+struct R[A, T] { a: A, t: T }
+
+impl[A: std.Copy and std.From[i64] uses ((T as std.From[V[T]]).from), T: std.Copy and std.From[V[T]]] std.Copy for R[A, T] { }
+
+impl[T: std.Copy] std.Copy for H[T] { }
+
+impl std.From[i64] for Y {
+  func from(value: i64 take) -> Y uses (crash) {
+    crash \"нет\"
+  }
+}
+
+func still[T: std.Copy and std.From[V[T]]](x: T) uses (suspend) {
+  y: Y = make Y(x: const 1)
+  h: H[T] = make H[T](x: copy x)
+  r: R[Y, H[T]] = make R[Y, H[T]](a: copy y, t: copy h)
+  await call tick()
+}
+
+func calm() uses (suspend) {
+  y: Y = make Y(x: const 1)
+  await call still[Y](borrow y)
+}
+";
+    let m = module(base);
+    nulixc::verify::verify(&m).expect("проверщик принимает");
+    assert_eq!(call(&m, "entry", vec![]), Ok(Value::Unit));
+    // бюджета шагов нет, как в `nulixc run`
+    let limits = Limits {
+        steps: u64::MAX,
+        depth: 100,
+    };
+    // `crash` в границе нашёлся сразу, хотя она раскрывается без конца: R[Y, H[Y]] простой
+    assert_eq!(
+        interp::call_cancelled_at(&m, "calm", vec![], 2, limits),
+        Err(Stop::Cancelled(Vec::new()))
+    );
+    // о простоте P[T] проверщик ничего не доказывал
+    match interp::call_cancelled_at(&m, "entry", vec![], 2, limits) {
+        Err(Stop::Limit(m)) if m.contains("раскрывает больше 1048576 узлов") =>
+            {}
+        stop => panic!("{:?}", stop),
+    }
+}
+
+/// Наборы в аргументах пункта — множества: пункт стоит в самой границе и тогда, когда записан там в
+/// другом порядке. Раскрывать его здесь нельзя: у `from` растёт аргумент.
+#[test]
+fn sets_in_the_arguments_of_a_limit_are_unordered() {
+    // `near` сверяет с границей сам этот метод, `far` — метод, которому он нужен
+    let text = "ir 1
+
+struct W[T] { x: T }
+
+struct V[T, uses E] { x: T }
+
+interface K[uses E]: std.From[V[W[Self], uses (E)]] { }
+
+impl[X, uses E] K[uses (E)] for W[X] { }
+
+impl[T: K[uses (E)], Z, uses E] std.From[V[T, uses (E)]] for W[Z] {
+  func from(value: V[T, uses (E)] take) -> W[Z] uses ((T as std.From[V[W[T], uses (E)]]).from) {
+    drop value
+    loop L [held:] { }
+  }
+}
+
+func same[T: std.From[V[T, uses (net, fs)]] uses ((T as std.From[V[T, uses (fs, net)]]).from)]() { }
+
+func near[T: std.From[V[T, uses (fs, net)]]]() {
+  call same[T]()
+}
+
+struct S { }
+
+impl[T: K[uses (net, fs)]] std.From[W[T]] for S {
+  func from(value: W[T] take) -> S uses ((T as std.From[V[W[T], uses (net, fs)]]).from) {
+    drop value
+    s: S = make S()
+    return move s
+  }
+}
+
+func within[U: std.From[W[T]] uses ((T as std.From[V[W[T], uses (fs, net)]]).from), T: K[uses (fs, net)]]() { }
+
+func far[T: K[uses (fs, net)]]() {
+  call within[S, T]()
+}
+
+test \"near\" {
+  call near[W[i64]]()
+}
+
+test \"far\" {
+  call far[W[i64]]()
+}
+";
+    let m = module(text);
+    nulixc::verify::verify(&m).expect("проверщик принимает");
+    let limits = Limits {
+        steps: 1000,
+        depth: 10,
+    };
+    for result in interp::run_tests(&m, limits).expect("модуль исполняется") {
+        assert_eq!(result.stop, None, "{}", result.name);
+    }
+}
+
+/// Итог у каждого пункта свой: если один вышел из границы, о его соседе это ничего не говорит, а
+/// о том, кто стоит с ним на круге, — говорит.
+#[test]
+fn every_method_has_its_own_answer() {
+    // `eq` у `(X, A)` требует `fs` от `X` и `log` от `A`; простому `P[T]` можно только `log`
+    let neighbours = "
+struct A { }
+
+struct X { }
+
+struct P[T] { x: T }
+
+impl std.Copy for A { }
+
+impl std.Copy for X { }
+
+impl[T: std.Copy and std.Eq uses (log)] std.Copy for P[T] { }
+
+impl std.Eq for A {
+  func eq(self: A, other: A) -> bool uses (log) {
+    return const true
+  }
+}
+
+impl std.Eq for X {
+  func eq(self: X, other: X) -> bool uses (fs) {
+    return const true
+  }
+}
+
+func main() uses (suspend) {
+  a: A = make A()
+  x: X = make X()
+  t: (X, A) = tuple(copy x, copy a)
+  q: P[A] = make P[A](x: copy a)
+  p: P[(X, A)] = make P[(X, A)](x: copy t)
+  await call stop()
+  drop p
+}
+";
+    // `from` у `A` и у `B` требуют друг друга, а `fs` записан только у первого
+    let circle = "
+struct A { }
+
+struct B { }
+
+struct V[T] { x: T }
+
+struct P[T] { x: T }
+
+struct Q[T] { x: T }
+
+impl std.Copy for A { }
+
+impl std.Copy for B { }
+
+impl[T: std.Copy and std.From[V[B]] uses (log)] std.Copy for P[T] { }
+
+impl[T: std.Copy and std.From[V[A]] uses (log)] std.Copy for Q[T] { }
+
+interface FromA: std.From[V[A]] { }
+
+interface FromB: std.From[V[B]] { }
+
+impl FromB for A { }
+
+impl FromA for B { }
+
+impl[T: FromA] std.From[V[T]] for A {
+  func from(value: V[T] take) -> A uses (fs, (T as std.From[V[A]]).from) {
+    drop value
+    a: A = make A()
+    return copy a
+  }
+}
+
+impl[T: FromB] std.From[V[T]] for B {
+  func from(value: V[T] take) -> B uses ((T as std.From[V[B]]).from) {
+    drop value
+    b: B = make B()
+    return copy b
+  }
+}
+
+func main() uses (suspend) {
+  a: A = make A()
+  b: B = make B()
+  p: P[A] = make P[A](x: copy a)
+  q: Q[B] = make Q[B](x: copy b)
+  await call stop()
+  drop p
+  drop q
+}
+";
+    for (text, dropped) in [
+        (neighbours, vec!["main: drop p"]),
+        (circle, vec!["main: drop q", "main: drop p"]),
+    ] {
+        let m = module(&format!("ir 1\n{text}\nfunc stop() uses (suspend) {{ }}\n"));
+        assert_eq!(nulixc::verify::verify(&m), Ok(()));
+        let dropped = dropped.iter().map(|x| x.to_string()).collect();
+        assert_eq!(
+            cancelled(&m, "main", vec![], 1),
+            Err(Stop::Cancelled(dropped))
+        );
+    }
+}
+
+/// Раскрытое при сверке запоминается у каждого пункта: рекурсия спрашивает об `W[T]`, когда о `T` уже
+/// спросили, а отмена — наоборот, с самого вложенного типа. Поэтому от глубины полиморфной
+/// рекурсии шаги растут как квадрат — как сами типы, — а не как куб: выполнена граница или нет,
+/// одна она на всех уровнях или растёт вместе с типом.
+#[test]
+fn checked_limits_are_remembered() {
+    let text = |limit: &str, second: &str, n: usize| {
+        let ty = &second[..second.find(" =").expect("значение")];
+        format!(
+            "ir 1
+
+struct Z {{ x: i64 }}
+
+impl std.Copy for Z {{ }}
+
+impl std.Eq for Z {{
+  func eq(self: Z, other: Z) -> bool uses (log) {{
+    return const true
+  }}
+}}
+
+struct W[T] {{ x: T }}
+
+impl[T: std.Copy] std.Copy for W[T] {{ }}
+
+impl[T: std.Eq] std.Eq for W[T] {{
+  func eq(self: W[T], other: W[T]) -> bool uses ((T as std.Eq).eq) {{
+    r: bool = call (T as std.Eq).eq(borrow self.x, borrow other.x)
+    return copy r
+  }}
+}}
+
+struct D[T, U] {{ x: T, y: U }}
+
+impl[T: std.Copy and std.Eq uses ({limit}), U: std.Copy and std.Eq] std.Copy for D[T, U] {{ }}
+
+func tick() uses (suspend) {{ }}
+
+func f[T: std.Copy and std.Eq, U: std.Copy and std.Eq](x: T, y: U, n: i64) uses (suspend, crash) {{
+  d: D[T, U] = make D[T, U](x: copy x, y: copy y)
+  z: bool = eq.i64(copy n, const 0)
+  if z {{
+    await call tick()
+  }} else {{
+    wx: W[T] = make W[T](x: copy x)
+    wy: W[U] = make W[U](x: copy y)
+    m: i64 = sub.i64(copy n, const 1)
+    await call f[W[T], W[U]](borrow wx, borrow wy, copy m)
+    drop wx
+    drop wy
+  }} [held: z, d]
+  drop d
+}}
+
+func entry() uses (suspend, crash) {{
+  z: Z = make Z(x: const 1)
+  y: {second}
+  await call f[Z, {ty}](borrow z, borrow y, const {n})
+  drop y
+}}
+"
+        )
+    };
+    let [plain, log] = [
+        "W[i64] = make W[i64](x: const 1)",
+        "W[Z] = make W[Z](x: copy z)",
+    ];
+    let other = "(U as std.Eq).eq";
+    for (limit, second, dropped) in [
+        ("log", plain, false),
+        ("crash", plain, true),
+        (other, log, false),
+        (other, plain, true),
+    ] {
+        let least = |n: usize| {
+            let m = module(&text(limit, second, n));
+            nulixc::verify::verify(&m).expect("проверщик принимает");
+            let run = |steps| {
+                let limits = Limits { steps, depth: 1000 };
+                interp::call_cancelled_at(&m, "entry", vec![], n as u64 + 2, limits)
+            };
+            // с точностью до сотой
+            let (mut less, mut enough) = (0, 1 << 20);
+            while enough - less > enough / 100 {
+                let steps = (less + enough) / 2;
+                match run(steps) {
+                    Err(Stop::OutOfSteps) => less = steps,
+                    _ => enough = steps,
+                }
+            }
+            let Err(Stop::Cancelled(log)) = run(enough) else {
+                panic!("uses ({}): {:?}", limit, run(enough));
+            };
+            assert_eq!(log.contains(&"f: drop d".to_string()), dropped);
+            enough
+        };
+        let (small, large) = (least(30), least(60));
+        assert!(large < 5 * small, "{}: {} и {}", limit, small, large);
+    }
+}
+
+/// Сверка спрашивает о реализациях, а их ограничения ставят свои границы: сверка внутри сверки.
+#[test]
+fn limit_checks_may_nest() {
+    let nested = |n: usize| format!("{}i64{}", "W[".repeat(n), "]".repeat(n));
+    let text = format!(
+        "ir 1
+
+struct W[T] {{ x: T }}
+
+interface Q: std.Ord uses ((Self as std.Eq).eq) {{ }}
+
+impl Q for i64 {{ }}
+
+impl[T: std.Ord uses ((T as std.Eq).eq)] std.Eq for W[T] {{
+  func eq(self: W[T], other: W[T]) -> bool uses ((T as std.Eq).eq) {{
+    r: bool = call (T as std.Eq).eq(borrow self.x, borrow other.x)
+    return copy r
+  }}
+}}
+
+impl[T: Q] std.Ord for W[T] {{
+  func cmp(self: W[T], other: W[T]) -> std.Order uses ((T as std.Eq).eq) {{
+    r: bool = call (T as std.Eq).eq(borrow self.x, borrow other.x)
+    o: std.Order = make std.Order.Equal
+    return copy o
+  }}
+}}
+
+impl[T: Q] Q for W[T] {{ }}
+
+func g[T: std.Eq uses ()]() {{ }}
+
+test \"t\" {{
+  call g[{}]()
+}}
+",
+        nested(20)
+    );
+    let m = module(&text);
+    nulixc::verify::verify(&m).expect("проверщик принимает");
+    let results = interp::run_tests(&m, Limits::default()).expect("модуль исполняется");
+    assert_eq!(results[0].stop, None);
+}
+
+/// Сверка с границей стоит шагов — столько, сколько узлов в методе, в границе и в раскрытых
+/// пунктах, — а повторная только узлов метода. Сверенное у каждого теста своё.
+#[test]
+fn limit_checks_cost_steps() {
+    const N: usize = 300;
+    let text = |limit: &str, calls: usize| {
+        let big = vec!["i64"; N].join(", ");
+        let call = format!("  call g[({})]()\n", big).repeat(calls);
+        format!(
+            "ir 1\n\nfunc g[T: std.Eq{}]() {{ }}\n\ntest \"t\" {{\n{1}}}\n\ntest \"ещё раз\" {{\n{1}}}\n",
+            limit, call
+        )
+    };
+    let least = |limit: &str, calls: usize| {
+        let m = module(&text(limit, calls));
+        let (mut less, mut enough) = (0, 1 << 20);
+        while less + 1 < enough {
+            let steps = (less + enough) / 2;
+            let r = interp::run_tests(&m, Limits { steps, depth: 10 }).expect("исполняется");
+            assert_eq!(r[0].stop, r[1].stop, "бюджет {}", steps);
+            match &r[0].stop {
+                Some(Stop::OutOfSteps) => less = steps,
+                None => enough = steps,
+                stop => panic!("{:?}", stop),
+            }
+        }
+        enough
+    };
+    let wide: Vec<String> = (0..N).map(|k| format!("s{}", k)).collect();
+    let wide = format!(" uses ({})", wide.join(", "));
+    // в наборах ширины N: пункты, которые от N не зависят, — меньше четверти
+    let cost = |limit: &str, calls: usize| {
+        let steps = (least(limit, calls) - least("", calls)) as usize;
+        assert!(steps % N < N / 4, "{}", steps);
+        steps / N
+    };
+    // метод и его раскрытие; потом — только метод
+    assert_eq!([cost(" uses ()", 1), cost(" uses ()", 3)], [2, 4]);
+    // граница — при подстановке и пока сверенное с ней живёт; потом — при подстановке
+    assert_eq!([cost(&wide, 1), cost(&wide, 3)], [4, 8]);
 }
 
 /// Неверный IR шага 4: интерпретатор останавливается с понятным сообщением, а не гадает.

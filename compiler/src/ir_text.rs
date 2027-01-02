@@ -244,13 +244,17 @@ fn generic(g: &Generic) -> String {
     }
 }
 
-/// Интерфейсы через `and`: ограничения параметра и требуемые интерфейсы.
-fn and_list(items: &[IfaceRef]) -> String {
-    items
-        .iter()
-        .map(iface_ref)
-        .collect::<Vec<_>>()
-        .join(" and ")
+/// Ограничения через `and`: у параметра типа и у интерфейса — тех, что он требует.
+fn and_list(items: &[Bound]) -> String {
+    items.iter().map(bound).collect::<Vec<_>>().join(" and ")
+}
+
+/// Ограничение: интерфейс и граница требований, если она есть, — `std.Eq uses (crash)`.
+fn bound(b: &Bound) -> String {
+    match &b.uses {
+        None => iface_ref(&b.iface),
+        Some(uses) => format!("{} uses ({})", iface_ref(&b.iface), join(uses, req)),
+    }
 }
 
 /// Запись типов и всего, что из них состоит. Пишется подряд в одну строку: тип бывает вложен
@@ -1315,13 +1319,7 @@ impl Parser {
         if self.eat_word("interface") {
             let name = self.type_name()?;
             let generics = self.generics()?;
-            let mut supers = Vec::new();
-            if self.eat_punct(":") {
-                supers.push(self.iface_ref()?);
-                while self.eat_word("and") {
-                    supers.push(self.iface_ref()?);
-                }
-            }
+            let supers = self.bounds()?;
             self.expect_punct("{")?;
             let mut methods = Vec::new();
             while self.at_word("func") {
@@ -1507,14 +1505,29 @@ impl Parser {
             return Ok(Generic::Reqs { name, without });
         }
         let name = self.name()?;
-        let mut bounds = Vec::new();
-        if self.eat_punct(":") {
-            bounds.push(self.iface_ref()?);
-            while self.eat_word("and") {
-                bounds.push(self.iface_ref()?);
+        let bounds = self.bounds()?;
+        Ok(Generic::Type { name, bounds })
+    }
+
+    /// Ограничения после двоеточия, если они есть: `: A and B uses (crash)`. Граница после `uses`
+    /// — у последнего названного интерфейса.
+    fn bounds(&mut self) -> Res<Vec<Bound>> {
+        let mut out = Vec::new();
+        if !self.eat_punct(":") {
+            return Ok(out);
+        }
+        loop {
+            let iface = self.iface_ref()?;
+            let uses = if self.eat_word("uses") {
+                Some(self.reqs_list()?)
+            } else {
+                None
+            };
+            out.push(Bound { iface, uses });
+            if !self.eat_word("and") {
+                return Ok(out);
             }
         }
-        Ok(Generic::Type { name, bounds })
     }
 
     fn iface_ref(&mut self) -> Res<IfaceRef> {

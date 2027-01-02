@@ -447,9 +447,12 @@ fn all_vars(a: &GenArg, out: &mut Vec<(String, bool)>) {
 fn question(iface: &str, sought: &[GenArg], caller: &Seen) -> Vec<Decl> {
     let need = Generic::Type {
         name: "N".to_string(),
-        bounds: vec![IfaceRef {
-            name: iface.to_string(),
-            args: sought[1..].to_vec(),
+        bounds: vec![Bound {
+            iface: IfaceRef {
+                name: iface.to_string(),
+                args: sought[1..].to_vec(),
+            },
+            uses: None,
         }],
     };
     let mut gs = generics(caller);
