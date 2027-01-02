@@ -2081,6 +2081,8 @@ func calm[T: std.Eq uses ()]() { }
 
 func known[T: std.Eq uses (E, crash), uses E]() { }
 
+func either[T: std.Eq uses (E, F), uses E, uses F]() { }
+
 func than[T: std.Eq uses ((U as std.Eq).eq), U: std.Eq]() { }
 
 struct Only[T: std.Eq uses (crash)] { x: T }
@@ -2112,6 +2114,7 @@ test \"t\" {
   call known[Log, uses (fs)]()
   call known[Pair[Log], uses (fs)]()
   call known[Node[Log], uses (fs)]()
+  call either[Log, uses (net), uses (fs)]()
   call than[Pair[u8], Pair[i64]]()
   call than[Node[Log], Node[Node[Log]]]()
   call than[(Log, Log), Array[Log, 3]]()
@@ -2269,9 +2272,10 @@ func entry() uses (suspend) {
 }
 
 /// Наборы в аргументах пункта — множества: пункт стоит в самой границе и тогда, когда записан там в
-/// другом порядке.
+/// другом порядке. Раскрывать его здесь нельзя: у `from` растёт аргумент.
 #[test]
 fn sets_in_the_arguments_of_a_limit_are_unordered() {
+    // `near` сверяет с границей сам этот метод, `far` — метод, которому он нужен
     let text = "ir 1
 
 struct W[T] { x: T }
@@ -2289,14 +2293,34 @@ impl[T: K[uses (E)], Z, uses E] std.From[V[T, uses (E)]] for W[Z] {
   }
 }
 
-func g[U: std.From[V[U, uses (net, fs)]] uses ((U as std.From[V[U, uses (fs, net)]]).from)]() { }
+func same[T: std.From[V[T, uses (net, fs)]] uses ((T as std.From[V[T, uses (fs, net)]]).from)]() { }
 
-func f[T: std.From[V[T, uses (fs, net)]]]() {
-  call g[T]()
+func near[T: std.From[V[T, uses (fs, net)]]]() {
+  call same[T]()
 }
 
-test \"t\" {
-  call f[W[i64]]()
+struct S { }
+
+impl[T: K[uses (net, fs)]] std.From[W[T]] for S {
+  func from(value: W[T] take) -> S uses ((T as std.From[V[W[T], uses (net, fs)]]).from) {
+    drop value
+    s: S = make S()
+    return move s
+  }
+}
+
+func within[U: std.From[W[T]] uses ((T as std.From[V[W[T], uses (fs, net)]]).from), T: K[uses (fs, net)]]() { }
+
+func far[T: K[uses (fs, net)]]() {
+  call within[S, T]()
+}
+
+test \"near\" {
+  call near[W[i64]]()
+}
+
+test \"far\" {
+  call far[W[i64]]()
 }
 ";
     let m = module(text);
@@ -2305,8 +2329,9 @@ test \"t\" {
         steps: 1000,
         depth: 10,
     };
-    let results = interp::run_tests(&m, limits).expect("модуль исполняется");
-    assert_eq!(results[0].stop, None);
+    for result in interp::run_tests(&m, limits).expect("модуль исполняется") {
+        assert_eq!(result.stop, None, "{}", result.name);
+    }
 }
 
 /// Итог у каждого пункта свой: если один вышел из границы, о его соседе это ничего не говорит, а

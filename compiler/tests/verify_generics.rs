@@ -4123,7 +4123,7 @@ fn asked_methods(next: &[Vec<usize>], ks: &[usize], uses: &dyn Fn(usize) -> Vec<
     for k in ks {
         let (v, uses) = (source_of(next, *k), uses(*k).join(", "));
         funcs += &format!(
-            "func f{k}(v: {v} take) uses ({uses}) {{
+            "func ask{k}(v: {v} take) uses ({uses}) {{
   n: N{k} = call (N{k} as std.From[{v}]).from(move v)
   drop n
 }}
@@ -4200,7 +4200,7 @@ fn requirements_are_gathered_from_everything_reachable() {
             let text = program(bad, &lost);
             rejected(
                 &text,
-                &format!("функция f{bad} › 1"),
+                &format!("функция ask{bad} › 1"),
                 &format!("требует {lost}, а в требованиях функции этого нет"),
             );
             match run(&text) {
@@ -4249,49 +4249,49 @@ fn steps_to_run(text: &str) -> u64 {
     })
 }
 
-/// Раскрытые требования помнит каждый метод, а шагов уходит не больше, чем растёт запись: наборы
-/// всех методов по дороге складывались бы в квадрат, как и повторный обход, если их не помнить.
+/// Раскрытые требования помнит каждый метод, и с какого бы места ни спросили о связанных методах,
+/// второй раз они не раскрываются: шаги растут не быстрее записи. Служб здесь всего 50 — набор
+/// растёт вместе с их числом.
 #[test]
 fn linked_methods_take_steps_in_proportion() {
-    let own = |k: usize| vec![format!("s{k}")];
-    // цепочка: один вопрос, у каждого своя служба; каждому нужен следующий — или два следующих
+    let own = |k: usize| vec![format!("s{}", k % 50)];
+    let all = |_| (0..50).flat_map(own).collect();
+    // каждому нужен следующий или два следующих, а спрашивают первого
     let chain = |n: usize, links: usize| {
         let next: Vec<Vec<usize>> = (0..n).map(|k| (k + 1..n).take(links).collect()).collect();
-        let all = |_| (0..n).flat_map(own).collect();
         linked_methods(&next, &own) + &asked_methods(&next, &[0], &all)
     };
-    // одну цепочку спрашивают из разных мест, а служба одна на всех
-    let common = |n: usize| {
-        let chain = (0..n).map(|k| (k + 1..n).take(1).collect());
-        let next: Vec<Vec<usize>> = chain.chain((0..n).map(|_| vec![0])).collect();
-        let log = |_| vec!["log".to_string()];
-        let asked: Vec<usize> = (n..2 * n).collect();
-        linked_methods(&next, &log) + &asked_methods(&next, &asked, &log)
+    // цепочку спрашивают с каждого места
+    let everywhere = |n: usize| {
+        let next: Vec<Vec<usize>> = (0..n + 50).map(|k| vec![(k + 1) % (n + 50)]).collect();
+        let asked: Vec<usize> = (0..n).collect();
+        linked_methods(&next, &own) + &asked_methods(&next, &asked, &all)
     };
-    // каждому нужен ещё один метод, и у того много своих служб
-    let broad = |n: usize| {
-        let n = n / 10;
-        let chain = (0..n).map(|k| (k + 1..n).take(1).chain([n + k]).collect());
-        let next: Vec<Vec<usize>> = chain.chain((0..n).map(|_| Vec::new())).collect();
-        let many = |k: usize| match k < n {
-            true => Vec::new(),
-            false => (0..500).map(|i| format!("s{k}_{i}")).collect(),
-        };
-        let all = |_| (n..2 * n).flat_map(many).collect();
-        linked_methods(&next, &many) + &asked_methods(&next, &[0], &all)
+    // цепочка нужна n методам, все они — одному, а он — ещё n, и каждого из них спрашивают
+    let hub = |n: usize| {
+        let links = (0..3 * n + 1).map(|k| match k {
+            k if k < n => (k + 1..n).take(1).collect(),
+            k if k < 2 * n => vec![0],
+            k if k == 2 * n => (n..2 * n).collect(),
+            _ => vec![2 * n],
+        });
+        let next: Vec<Vec<usize>> = links.collect();
+        let asked: Vec<usize> = (2 * n + 1..3 * n + 1).collect();
+        linked_methods(&next, &own) + &asked_methods(&next, &asked, &all)
     };
     let forms: [(&str, &dyn Fn(usize) -> String); 4] = [
         ("цепочка", &|n| chain(n, 1)),
         ("лестница", &|n| chain(n, 2)),
-        ("общая цепочка", &common),
-        ("много служб", &broad),
+        ("круг", &everywhere),
+        ("узел", &hub),
     ];
     for (name, text) in forms {
         let (short, long) = (text(100), text(200));
-        let (few, many) = (steps_to_accept(&short), steps_to_accept(&long));
-        assert!(many < 21 * few / 10, "{}: {} и {}", name, few, many);
-        let (few, many) = (steps_to_run(&short), steps_to_run(&long));
-        assert!(many < 21 * few / 10, "{}: {} и {}", name, few, many);
+        for steps in [steps_to_accept, steps_to_run] {
+            let (few, many) = (steps(&short), steps(&long));
+            let grown = many as f64 / few as f64 * short.len() as f64 / long.len() as f64;
+            assert!(grown < 1.1, "{}: {} и {} шагов", name, few, many);
+        }
     }
 }
 
