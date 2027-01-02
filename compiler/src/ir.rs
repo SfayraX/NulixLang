@@ -136,21 +136,21 @@ pub struct Bound {
 
 /// Шаг 4: интерфейс с аргументами — в ограничении, среди требуемых интерфейсов, у реализации и у
 /// вызова метода: `From[i64]`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IfaceRef {
     pub name: String,
     pub args: Vec<GenArg>,
 }
 
 /// Шаг 4: аргумент обобщения — тип или набор требований `uses (…)`, по порядку параметров.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GenArg {
     Type(Type),
     Reqs(Vec<Req>),
 }
 
 /// Пункт требований или запретов (`spec/core-interfaces.md`, раздел 5).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Req {
     /// Служба или свойство по имени: `fs`, `suspend` из опыта шага 3.
     Name(String),
@@ -292,7 +292,7 @@ impl Scalar {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Type {
     Scalar(Scalar),
     /// Единичный тип `()`.

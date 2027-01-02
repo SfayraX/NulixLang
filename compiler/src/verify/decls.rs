@@ -231,6 +231,39 @@ type Known<T> = (T, usize);
 /// сейчас.
 type Proofs = HashMap<(Ty, Ifc), Option<Known<Option<Proof>>>>;
 
+/// Требования, собранные у пункта и у тех, кто ему нужен.
+#[derive(Default)]
+struct Gathered {
+    /// Что остаётся пунктом — и что раскрыто раньше.
+    out: Vec<Rq>,
+    sets: Vec<Set>,
+    /// Сколько реализаций подряд пришлось применить.
+    depth: usize,
+    /// Здесь не всё: часть собрана раньше у другого пункта и придёт вместе с ним.
+    partial: bool,
+}
+
+impl Gathered {
+    fn set(&mut self, set: Set, depth: usize) {
+        self.sets.push(set);
+        self.depth = self.depth.max(depth);
+    }
+
+    /// Меньшее дописывается к большему: у длинной цепочки собранное не копируется на каждом шаге.
+    fn add(&mut self, mut other: Gathered) {
+        if self.out.len() < other.out.len() {
+            std::mem::swap(&mut self.out, &mut other.out);
+        }
+        if self.sets.len() < other.sets.len() {
+            std::mem::swap(&mut self.sets, &mut other.sets);
+        }
+        self.out.append(&mut other.out);
+        self.sets.append(&mut other.sets);
+        self.depth = self.depth.max(other.depth);
+        self.partial |= other.partial;
+    }
+}
+
 /// Запомненные итоги: о чём спрашивали — что ответили.
 type Memo<K, T> = RefCell<HashMap<K, Known<T>>>;
 
@@ -2099,33 +2132,42 @@ impl<'m> Decls<'m> {
         self.remembered(&self.raised, set, || self.open(self.items(set).to_vec()))
     }
 
-    /// Раскрывает пункты. Раскрытое запоминается у каждого, который понадобился по дороге: о
-    /// `W[X]` спрашивают то же, что уже спросили об `X`. Методы могут требовать друг друга по
-    /// кругу; у всех на круге требования одни — всё, чего круг достигает (алгоритм Тарьяна).
+    /// Раскрывает пункты. Раскрытое запоминается и у тех, которые понадобились по дороге: о `W[X]`
+    /// спрашивают то же, что уже спросили об `X`. Методы могут требовать друг друга по кругу; у
+    /// всех на круге требования одни — всё, чего круг достигает (алгоритм Тарьяна). Набор больше
+    /// своей записи по дороге не строится: у длинной цепочки методов, где у каждого своя служба,
+    /// такие наборы складывались бы в квадрат.
     fn open(&self, items: Vec<Rq>) -> Set {
         struct Node {
             /// Пункт, который раскрывается; у начального набора его нет.
             q: Option<Rq>,
-            /// Чего требует его метод: что ещё не рассмотрено, что остаётся пунктом, что раскрыто.
+            /// Чего требует его метод, сколько этого и что из этого уже собрано.
             work: Vec<Rq>,
-            out: Vec<Rq>,
-            sets: Vec<Set>,
-            depth: usize,
+            size: usize,
+            found: Gathered,
             /// Самый ранний из `nodes`, которого он достигает.
             low: usize,
         }
-        let node = |q, (work, depth), low| Node {
+        let node = |q, work: Vec<Rq>, depth, low| Node {
             q,
+            size: work.len(),
             work,
-            out: Vec::new(),
-            sets: Vec::new(),
-            depth,
+            found: Gathered {
+                depth,
+                ..Gathered::default()
+            },
             low,
         };
+        let only = match items[..] {
+            [q] => Some(q),
+            _ => None,
+        };
         // раскрываемые и те, чей круг ещё не пройден; `path` — от начального набора к последнему
-        let mut nodes = vec![node(None, (items, 0), 0)];
+        let mut nodes = vec![node(None, items, 0, 0)];
         let mut path = vec![0];
         let mut places: HashMap<Rq, usize> = HashMap::new();
+        // пройденные, у которых набор не построен
+        let mut passed: HashSet<Rq> = HashSet::new();
         loop {
             let at = path[path.len() - 1];
             let top = &mut nodes[at];
@@ -2140,69 +2182,97 @@ impl<'m> Decls<'m> {
                 let known = self.opened.borrow().get(&q).copied();
                 if let Some((set, depth)) = known {
                     self.reached(depth);
-                    top.sets.push(set);
-                    top.depth = top.depth.max(depth);
+                    top.found.set(set, depth);
+                    continue;
+                }
+                if passed.contains(&q) {
+                    top.found.partial = true;
                     continue;
                 }
                 match self.measured(|| self.direct(q)) {
                     (Some(work), depth) => {
                         let place = nodes.len();
-                        nodes.push(node(Some(q), (work, depth), place));
+                        nodes.push(node(Some(q), work, depth, place));
                         places.insert(q, place);
                         path.push(place);
                     }
-                    (None, _) => top.out.push(q),
+                    (None, _) => top.found.out.push(q),
                 }
                 continue;
             }
             path.pop();
-            let (low, up) = (top.low, path.last().copied());
-            if let Some(up) = up.filter(|_| low < at) {
+            let low = top.low;
+            let Some(&up) = path.last() else {
+                let set = self.union(&top.found, usize::MAX);
+                // без шагов ответа нет, и набор уже ничего не решает
+                let set = set.unwrap_or_else(|| self.t.borrow_mut().set_of(Vec::new()));
+                if let Some(q) = only {
+                    let known = (set, top.found.depth);
+                    self.opened.borrow_mut().insert(q, known);
+                }
+                return set;
+            };
+            if low < at {
                 nodes[up].low = nodes[up].low.min(low);
                 continue;
             }
             // дальше `at` никто не ведёт: он и все после него — один круг
-            let circle = nodes.split_off(at);
-            let (mut out, mut sets, mut depth) = (Vec::new(), Vec::new(), 0);
-            for node in &circle {
-                out.extend(&node.out);
-                sets.extend(&node.sets);
-                depth = depth.max(node.depth);
+            let (mut circle, mut size, mut found) = (Vec::new(), 0, Gathered::default());
+            for node in nodes.split_off(at) {
+                circle.extend(node.q);
+                size += node.size;
+                found.add(node.found);
             }
-            let set = self.union(out, sets);
-            for q in circle.iter().filter_map(|node| node.q) {
-                places.remove(&q);
-                self.opened.borrow_mut().insert(q, (set, depth));
+            for q in &circle {
+                places.remove(q);
             }
-            let Some(up) = up else {
-                return set;
+            let set = match found.partial {
+                true => None,
+                false => self.union(&found, 32 + 2 * size),
             };
-            nodes[up].sets.push(set);
-            nodes[up].depth = nodes[up].depth.max(depth);
+            match set {
+                Some(set) => {
+                    let depth = found.depth;
+                    let mut opened = self.opened.borrow_mut();
+                    opened.extend(circle.into_iter().map(|q| (q, (set, depth))));
+                    nodes[up].found.set(set, depth);
+                }
+                None => {
+                    passed.extend(circle);
+                    nodes[up].found.add(found);
+                }
+            }
         }
     }
 
-    /// Пункты и наборы — одним набором. Обычно всё уже есть в одном из них: копировать его
-    /// незачем.
-    fn union(&self, mut out: Vec<Rq>, mut sets: Vec<Set>) -> Set {
+    /// Собранное одним набором; `None` — ради него пришлось бы копировать больше `most` пунктов.
+    /// Обычно всё уже есть в одном из наборов, и копировать нечего.
+    fn union(&self, found: &Gathered, most: usize) -> Option<Set> {
+        if found.out.len() + found.sets.len() > most {
+            return None;
+        }
+        let mut sets = found.sets.clone();
         sets.sort_unstable_by_key(|s| (self.items(*s).len(), *s));
         sets.dedup();
-        let largest = sets.pop();
-        let add = |out: &mut Vec<Rq>, set: Set| {
-            let all = self.items(set);
-            if self.t.borrow().spend(all.len()) {
-                out.extend(all.iter());
-            }
-        };
-        sets.into_iter().for_each(|set| add(&mut out, set));
-        if let Some(set) = largest {
-            let all = self.items(set);
-            if out.iter().all(|q| all.binary_search(q).is_ok()) {
-                return set;
-            }
-            add(&mut out, set);
+        let largest = sets.pop().map(|set| (set, self.items(set)));
+        let sets: Vec<Rc<[Rq]>> = sets.into_iter().map(|set| self.items(set)).collect();
+        let mut copied = found.out.len() + sets.iter().map(|set| set.len()).sum::<usize>();
+        if copied > most || !self.t.borrow().spend(copied) {
+            return None;
         }
-        self.t.borrow_mut().set_of(out)
+        let mut out = found.out.clone();
+        out.extend(sets.iter().flat_map(|set| set.iter().copied()));
+        if let Some((set, all)) = largest {
+            if out.iter().all(|q| all.binary_search(q).is_ok()) {
+                return Some(set);
+            }
+            copied += all.len();
+            if copied > most || !self.t.borrow().spend(all.len()) {
+                return None;
+            }
+            out.extend(all.iter().copied());
+        }
+        Some(self.t.borrow_mut().set_of(out))
     }
 
     /// Что требует метод пункта `(X as I).m`, а у `eq` и `cmp` кортежа и массива — тех же методов

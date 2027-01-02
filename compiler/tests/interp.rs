@@ -2115,6 +2115,7 @@ test \"t\" {
   call than[Pair[u8], Pair[i64]]()
   call than[Node[Log], Node[Node[Log]]]()
   call than[(Log, Log), Array[Log, 3]]()
+  call than[(Log, Log), Node[Node[Node[Node[Node[Log]]]]]]()
   local o: Only[Pair[i64]]
   call same[Array[Pair[i64], 2]]()
   call owned[Pair[i64]]()
@@ -2267,12 +2268,163 @@ func entry() uses (suspend) {
     }
 }
 
-/// Сверенное с границей запоминается — и то, через что сверка прошла: отмена спрашивает о простоте
-/// с самого вложенного типа. Поэтому от глубины полиморфной рекурсии шаги растут как квадрат — как
-/// сами типы, — а не как куб; выполнена граница или нет, всё равно.
+/// Наборы в аргументах пункта — множества: пункт стоит в самой границе и тогда, когда записан там в
+/// другом порядке.
+#[test]
+fn sets_in_the_arguments_of_a_limit_are_unordered() {
+    let text = "ir 1
+
+struct W[T] { x: T }
+
+struct V[T, uses E] { x: T }
+
+interface K[uses E]: std.From[V[W[Self], uses (E)]] { }
+
+impl[X, uses E] K[uses (E)] for W[X] { }
+
+impl[T: K[uses (E)], Z, uses E] std.From[V[T, uses (E)]] for W[Z] {
+  func from(value: V[T, uses (E)] take) -> W[Z] uses ((T as std.From[V[W[T], uses (E)]]).from) {
+    drop value
+    loop L [held:] { }
+  }
+}
+
+func g[U: std.From[V[U, uses (net, fs)]] uses ((U as std.From[V[U, uses (fs, net)]]).from)]() { }
+
+func f[T: std.From[V[T, uses (fs, net)]]]() {
+  call g[T]()
+}
+
+test \"t\" {
+  call f[W[i64]]()
+}
+";
+    let m = module(text);
+    nulixc::verify::verify(&m).expect("проверщик принимает");
+    let limits = Limits {
+        steps: 1000,
+        depth: 10,
+    };
+    let results = interp::run_tests(&m, limits).expect("модуль исполняется");
+    assert_eq!(results[0].stop, None);
+}
+
+/// Итог у каждого пункта свой: если один вышел из границы, о его соседе это ничего не говорит, а
+/// о том, кто стоит с ним на круге, — говорит.
+#[test]
+fn every_method_has_its_own_answer() {
+    // `eq` у `(X, A)` требует `fs` от `X` и `log` от `A`; простому `P[T]` можно только `log`
+    let neighbours = "
+struct A { }
+
+struct X { }
+
+struct P[T] { x: T }
+
+impl std.Copy for A { }
+
+impl std.Copy for X { }
+
+impl[T: std.Copy and std.Eq uses (log)] std.Copy for P[T] { }
+
+impl std.Eq for A {
+  func eq(self: A, other: A) -> bool uses (log) {
+    return const true
+  }
+}
+
+impl std.Eq for X {
+  func eq(self: X, other: X) -> bool uses (fs) {
+    return const true
+  }
+}
+
+func main() uses (suspend) {
+  a: A = make A()
+  x: X = make X()
+  t: (X, A) = tuple(copy x, copy a)
+  q: P[A] = make P[A](x: copy a)
+  p: P[(X, A)] = make P[(X, A)](x: copy t)
+  await call stop()
+  drop p
+}
+";
+    // `from` у `A` и у `B` требуют друг друга, а `fs` записан только у первого
+    let circle = "
+struct A { }
+
+struct B { }
+
+struct V[T] { x: T }
+
+struct P[T] { x: T }
+
+struct Q[T] { x: T }
+
+impl std.Copy for A { }
+
+impl std.Copy for B { }
+
+impl[T: std.Copy and std.From[V[B]] uses (log)] std.Copy for P[T] { }
+
+impl[T: std.Copy and std.From[V[A]] uses (log)] std.Copy for Q[T] { }
+
+interface FromA: std.From[V[A]] { }
+
+interface FromB: std.From[V[B]] { }
+
+impl FromB for A { }
+
+impl FromA for B { }
+
+impl[T: FromA] std.From[V[T]] for A {
+  func from(value: V[T] take) -> A uses (fs, (T as std.From[V[A]]).from) {
+    drop value
+    a: A = make A()
+    return copy a
+  }
+}
+
+impl[T: FromB] std.From[V[T]] for B {
+  func from(value: V[T] take) -> B uses ((T as std.From[V[B]]).from) {
+    drop value
+    b: B = make B()
+    return copy b
+  }
+}
+
+func main() uses (suspend) {
+  a: A = make A()
+  b: B = make B()
+  p: P[A] = make P[A](x: copy a)
+  q: Q[B] = make Q[B](x: copy b)
+  await call stop()
+  drop p
+  drop q
+}
+";
+    for (text, dropped) in [
+        (neighbours, vec!["main: drop p"]),
+        (circle, vec!["main: drop q", "main: drop p"]),
+    ] {
+        let m = module(&format!("ir 1\n{text}\nfunc stop() uses (suspend) {{ }}\n"));
+        assert_eq!(nulixc::verify::verify(&m), Ok(()));
+        let dropped = dropped.iter().map(|x| x.to_string()).collect();
+        assert_eq!(
+            cancelled(&m, "main", vec![], 1),
+            Err(Stop::Cancelled(dropped))
+        );
+    }
+}
+
+/// Раскрытое при сверке запоминается у каждого пункта: рекурсия спрашивает об `W[T]`, когда о `T` уже
+/// спросили, а отмена — наоборот, с самого вложенного типа. Поэтому от глубины полиморфной
+/// рекурсии шаги растут как квадрат — как сами типы, — а не как куб: выполнена граница или нет,
+/// одна она на всех уровнях или растёт вместе с типом.
 #[test]
 fn checked_limits_are_remembered() {
-    let text = |limit: &str, n: usize| {
+    let text = |limit: &str, second: &str, n: usize| {
+        let ty = &second[..second.find(" =").expect("значение")];
         format!(
             "ir 1
 
@@ -2297,36 +2449,50 @@ impl[T: std.Eq] std.Eq for W[T] {{
   }}
 }}
 
-struct D[T] {{ x: T }}
+struct D[T, U] {{ x: T, y: U }}
 
-impl[T: std.Copy and std.Eq uses ({limit})] std.Copy for D[T] {{ }}
+impl[T: std.Copy and std.Eq uses ({limit}), U: std.Copy and std.Eq] std.Copy for D[T, U] {{ }}
 
 func tick() uses (suspend) {{ }}
 
-func f[T: std.Copy and std.Eq](x: T, n: i64) uses (suspend, crash) {{
-  d: D[T] = make D[T](x: copy x)
+func f[T: std.Copy and std.Eq, U: std.Copy and std.Eq](x: T, y: U, n: i64) uses (suspend, crash) {{
+  d: D[T, U] = make D[T, U](x: copy x, y: copy y)
   z: bool = eq.i64(copy n, const 0)
   if z {{
     await call tick()
   }} else {{
-    y: W[T] = make W[T](x: copy x)
+    wx: W[T] = make W[T](x: copy x)
+    wy: W[U] = make W[U](x: copy y)
     m: i64 = sub.i64(copy n, const 1)
-    await call f[W[T]](borrow y, copy m)
-    drop y
+    await call f[W[T], W[U]](borrow wx, borrow wy, copy m)
+    drop wx
+    drop wy
   }} [held: z, d]
   drop d
 }}
 
 func entry() uses (suspend, crash) {{
   z: Z = make Z(x: const 1)
-  await call f[Z](borrow z, const {n})
+  y: {second}
+  await call f[Z, {ty}](borrow z, borrow y, const {n})
+  drop y
 }}
 "
         )
     };
-    for (limit, dropped) in [("log", false), ("crash", true)] {
+    let [plain, log] = [
+        "W[i64] = make W[i64](x: const 1)",
+        "W[Z] = make W[Z](x: copy z)",
+    ];
+    let other = "(U as std.Eq).eq";
+    for (limit, second, dropped) in [
+        ("log", plain, false),
+        ("crash", plain, true),
+        (other, log, false),
+        (other, plain, true),
+    ] {
         let least = |n: usize| {
-            let m = module(&text(limit, n));
+            let m = module(&text(limit, second, n));
             nulixc::verify::verify(&m).expect("проверщик принимает");
             let run = |steps| {
                 let limits = Limits { steps, depth: 1000 };
@@ -2350,6 +2516,50 @@ func entry() uses (suspend, crash) {{
         let (small, large) = (least(30), least(60));
         assert!(large < 5 * small, "{}: {} и {}", limit, small, large);
     }
+}
+
+/// Сверка спрашивает о реализациях, а их ограничения ставят свои границы: сверка внутри сверки.
+#[test]
+fn limit_checks_may_nest() {
+    let nested = |n: usize| format!("{}i64{}", "W[".repeat(n), "]".repeat(n));
+    let text = format!(
+        "ir 1
+
+struct W[T] {{ x: T }}
+
+interface Q: std.Ord uses ((Self as std.Eq).eq) {{ }}
+
+impl Q for i64 {{ }}
+
+impl[T: std.Ord uses ((T as std.Eq).eq)] std.Eq for W[T] {{
+  func eq(self: W[T], other: W[T]) -> bool uses ((T as std.Eq).eq) {{
+    r: bool = call (T as std.Eq).eq(borrow self.x, borrow other.x)
+    return copy r
+  }}
+}}
+
+impl[T: Q] std.Ord for W[T] {{
+  func cmp(self: W[T], other: W[T]) -> std.Order uses ((T as std.Eq).eq) {{
+    r: bool = call (T as std.Eq).eq(borrow self.x, borrow other.x)
+    o: std.Order = make std.Order.Equal
+    return copy o
+  }}
+}}
+
+impl[T: Q] Q for W[T] {{ }}
+
+func g[T: std.Eq uses ()]() {{ }}
+
+test \"t\" {{
+  call g[{}]()
+}}
+",
+        nested(20)
+    );
+    let m = module(&text);
+    nulixc::verify::verify(&m).expect("проверщик принимает");
+    let results = interp::run_tests(&m, Limits::default()).expect("модуль исполняется");
+    assert_eq!(results[0].stop, None);
 }
 
 /// Сверка с границей стоит шагов — столько, сколько узлов в методе, в границе и в раскрытых

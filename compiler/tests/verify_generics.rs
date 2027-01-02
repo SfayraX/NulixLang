@@ -4065,46 +4065,33 @@ func quiet() uses ({uses}) {{
     }
 }
 
-/// Требования метода — всё, чего он достигает через методы других реализаций: прямо, через общих
-/// знакомых и по кругу, — в каком бы порядке ни стояли пункты и с какой бы функции ни начали.
-#[test]
-fn requirements_are_gathered_from_everything_reachable() {
-    const N: usize = 6;
-    let mut seed = 1_u64;
-    let mut random = |n: usize| {
-        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-        (seed >> 33) as usize % n
-    };
-    let mut circles = 0;
-    for _ in 0..300 {
-        // `from` у `N{k}` нужны `from` у `N{j}` для всех j из next[k] и служба `s{k}`
-        let next: Vec<Vec<usize>> = (0..N)
-            .map(|_| (0..N).filter(|_| random(4) == 0).collect())
-            .collect();
-        let value = |k: usize| {
-            let parts = next[k].iter().map(|j| format!("N{j}"));
-            format!(
-                "V{k}[{}]",
-                parts
-                    .chain(["i64".to_string()])
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        };
-        let mut text = String::new();
-        for (k, near) in next.iter().enumerate() {
-            let params = (0..near.len()).map(|p| format!("T{p}"));
-            let params: Vec<String> = params.chain(["X".to_string()]).collect();
-            let all = params.join(", ");
-            let fields = params.iter().map(|p| format!("{}: {p}", p.to_lowercase()));
-            let bounds = near.iter().enumerate();
-            let bounds = bounds.map(|(p, j)| format!("T{p}: K{j}"));
-            let uses = near.iter().enumerate();
-            let uses = uses.map(|(p, j)| format!("(T{p} as std.From[{}]).from", value(*j)));
-            let mut uses: Vec<String> = uses.collect();
-            uses.insert(random(uses.len() + 1), format!("s{k}"));
-            text += &format!(
-                "struct N{k} {{ }}
+/// Значение, из которого делается `N{k}`: `V{k}[N{j}, …, i64]` для всех `j` из `next[k]`.
+fn source_of(next: &[Vec<usize>], k: usize) -> String {
+    let parts: String = next[k].iter().map(|j| format!("N{j}, ")).collect();
+    format!("V{k}[{parts}i64]")
+}
+
+/// Методы, которые нужны друг другу: `from` у `N{k}` требует `from` у `N{j}` для всех `j` из
+/// `next[k]` и свои службы — `own(k)`.
+fn linked_methods(next: &[Vec<usize>], own: &dyn Fn(usize) -> Vec<String>) -> String {
+    let mut text = String::new();
+    for (k, near) in next.iter().enumerate() {
+        let params = (0..near.len()).map(|p| format!("T{p}"));
+        let params: Vec<String> = params.chain(["X".to_string()]).collect();
+        let all = params.join(", ");
+        let fields = params.iter().map(|p| format!("{}: {p}", p.to_lowercase()));
+        let near = near.iter().enumerate();
+        let bounds: String = near.clone().map(|(p, j)| format!("T{p}: K{j}, ")).collect();
+        let needs = near.map(|(p, j)| {
+            let from = source_of(next, *j);
+            format!("(T{p} as std.From[{from}]).from")
+        });
+        // свои службы — то раньше методов, то позже, то между ними
+        let mut uses: Vec<String> = needs.collect();
+        let at = k % (uses.len() + 1);
+        uses.splice(at..at, own(k));
+        text += &format!(
+            "struct N{k} {{ }}
 
 struct V{k}[{all}] {{ {} }}
 
@@ -4112,7 +4099,7 @@ interface K{k}: std.From[{}] {{ }}
 
 impl K{k} for N{k} {{ }}
 
-impl[{}] std.From[V{k}[{all}]] for N{k} {{
+impl[{bounds}X] std.From[V{k}[{all}]] for N{k} {{
   func from(value: V{k}[{all}] take) -> N{k} uses ({}) {{
     drop value
     n: N{k} = make N{k}()
@@ -4121,15 +4108,60 @@ impl[{}] std.From[V{k}[{all}]] for N{k} {{
 }}
 
 ",
-                fields.collect::<Vec<_>>().join(", "),
-                value(k),
-                bounds
-                    .chain(["X".to_string()])
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                uses.join(", "),
-            );
-        }
+            fields.collect::<Vec<_>>().join(", "),
+            source_of(next, k),
+            uses.join(", "),
+        );
+    }
+    text
+}
+
+/// Для каждого из `ks` — функция, которая делает `N{k}`, с требованиями `uses(k)`, функция с такой
+/// границей у `from` и её вызов из теста.
+fn asked_methods(next: &[Vec<usize>], ks: &[usize], uses: &dyn Fn(usize) -> Vec<String>) -> String {
+    let (mut funcs, mut calls) = (String::new(), String::new());
+    for k in ks {
+        let (v, uses) = (source_of(next, *k), uses(*k).join(", "));
+        funcs += &format!(
+            "func f{k}(v: {v} take) uses ({uses}) {{
+  n: N{k} = call (N{k} as std.From[{v}]).from(move v)
+  drop n
+}}
+
+func most{k}[T: std.From[{v}] uses ({uses})]() {{ }}
+
+"
+        );
+        calls += &format!("  call most{k}[N{k}]()\n");
+    }
+    format!("{funcs}test \"t\" {{\n{calls}}}\n")
+}
+
+/// Требования метода — всё, чего он достигает через методы других реализаций: прямо, через общих
+/// знакомых и по кругу, — в каком бы порядке ни стояли пункты и с какой бы функции ни начали. Так
+/// их собирает и интерпретатор, когда сверяет границу.
+#[test]
+fn requirements_are_gathered_from_everything_reachable() {
+    const N: usize = 6;
+    let mut seed = 1_u64;
+    let mut random = |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % n
+    };
+    let (mut circles, mut met) = (0, 0);
+    for _ in 0..120 {
+        // половина графов без кругов: там чаще сходятся пути
+        let (from, often) = [(0, 4), (1, 2)][random(2)];
+        let next: Vec<Vec<usize>> = (0..N)
+            .map(|k| {
+                let near = k * from + from..N;
+                near.filter(|_| random(often) == 0).collect()
+            })
+            .collect();
+        // своих служб — одна или столько, что набор всего достижимого больше записи
+        let own = [1, 40][random(2)];
+        let services = |k: usize| (0..own).map(move |n| format!("s{k}_{n}"));
+        let text = linked_methods(&next, &|k| services(k).collect());
         let mut reach = [[false; N]; N];
         for (k, reach) in reach.iter_mut().enumerate() {
             let mut work = vec![k];
@@ -4142,29 +4174,125 @@ impl[{}] std.From[V{k}[{all}]] for N{k} {{
         circles += (0..N)
             .filter(|k| next[*k].iter().any(|j| j != k && reach[*j][*k]))
             .count();
+        met += (0..N)
+            .filter(|j| (0..N).filter(|k| k != j && next[*k].contains(j)).count() > 1)
+            .count();
+        // начиная с любого; у `bad` нет службы `lost`
         let first = random(N);
-        // функции без службы `lost` у `bad`; без них — как надо
-        let funcs = |bad: usize, lost: usize| {
-            let order = (0..N).map(|k| (k + first) % N);
-            let func = |k: usize| {
-                let uses = (0..N).filter(|s| reach[k][*s] && (k, *s) != (bad, lost));
-                let uses: Vec<String> = uses.map(|s| format!("s{s}")).collect();
-                let v = value(k);
-                format!("func f{k}(v: {v} take) uses ({}) {{\n  n: N{k} = call (N{k} as std.From[{v}]).from(move v)\n  drop n\n}}\n\n", uses.join(", "))
+        let order: Vec<usize> = (0..N).map(|k| (k + first) % N).collect();
+        let program = |bad: usize, lost: &str| {
+            let uses = |k: usize| {
+                let uses = (0..N).filter(|j| reach[k][*j]).flat_map(services);
+                uses.filter(|s| k != bad || s != lost).collect()
             };
-            order.map(func).collect::<String>()
+            format!("{text}{}", asked_methods(&next, &order, &uses))
         };
-        accepted(&format!("{text}{}", funcs(N, N)));
-        let bad = random(N);
-        let lost: Vec<usize> = (0..N).filter(|s| reach[bad][*s]).collect();
-        let lost = lost[random(lost.len())];
-        rejected(
-            &format!("{text}{}", funcs(bad, lost)),
-            &format!("функция f{bad} › 1"),
-            &format!("требует s{lost}, а в требованиях функции этого нет"),
-        );
+        let run = |text: &str| {
+            let r = interp::run_tests(&module(text), Limits::default()).expect("исполняется");
+            r[0].stop.clone()
+        };
+        let text = program(N, "");
+        accepted(&text);
+        assert_eq!(run(&text), None, "{}", text);
+        for (bad, reach) in reach.iter().enumerate() {
+            let near: Vec<usize> = (0..N).filter(|j| reach[*j]).collect();
+            let lost = format!("s{}_{}", near[random(near.len())], random(own));
+            let text = program(bad, &lost);
+            rejected(
+                &text,
+                &format!("функция f{bad} › 1"),
+                &format!("требует {lost}, а в требованиях функции этого нет"),
+            );
+            match run(&text) {
+                Some(Stop::InvalidIr(why))
+                    if why.contains(&format!("требует {lost}, а граница")) => {}
+                stop => panic!("{:?}\n{}", stop, text),
+            }
+        }
     }
-    assert!(circles > 300, "{}", circles);
+    assert!(circles > 100 && met > 100, "{} и {}", circles, met);
+}
+
+/// Наименьшее число шагов, которого хватает; больше 2^22 быть не должно.
+fn least_steps(enough: impl Fn(u64) -> bool) -> u64 {
+    let (mut less, mut steps) = (0, 1 << 22);
+    assert!(enough(steps), "и 2^22 шагов мало");
+    while less + 1 < steps {
+        let middle = (less + steps) / 2;
+        match enough(middle) {
+            true => steps = middle,
+            false => less = middle,
+        }
+    }
+    steps
+}
+
+fn steps_to_accept(text: &str) -> u64 {
+    let m = module(text);
+    least_steps(|steps| match verify_with_steps(&m, steps) {
+        Ok(()) => true,
+        Err(e) if e.message.contains("не хватило шагов") => false,
+        Err(e) => panic!("{}", e.message),
+    })
+}
+
+fn steps_to_run(text: &str) -> u64 {
+    let m = module(text);
+    least_steps(|steps| {
+        let limits = Limits { steps, depth: 10 };
+        let results = interp::run_tests(&m, limits).expect("исполняется");
+        match &results[0].stop {
+            None => true,
+            Some(Stop::OutOfSteps) => false,
+            stop => panic!("{:?}", stop),
+        }
+    })
+}
+
+/// Раскрытые требования помнит каждый метод, а шагов уходит не больше, чем растёт запись: наборы
+/// всех методов по дороге складывались бы в квадрат, как и повторный обход, если их не помнить.
+#[test]
+fn linked_methods_take_steps_in_proportion() {
+    let own = |k: usize| vec![format!("s{k}")];
+    // цепочка: один вопрос, у каждого своя служба; каждому нужен следующий — или два следующих
+    let chain = |n: usize, links: usize| {
+        let next: Vec<Vec<usize>> = (0..n).map(|k| (k + 1..n).take(links).collect()).collect();
+        let all = |_| (0..n).flat_map(own).collect();
+        linked_methods(&next, &own) + &asked_methods(&next, &[0], &all)
+    };
+    // одну цепочку спрашивают из разных мест, а служба одна на всех
+    let common = |n: usize| {
+        let chain = (0..n).map(|k| (k + 1..n).take(1).collect());
+        let next: Vec<Vec<usize>> = chain.chain((0..n).map(|_| vec![0])).collect();
+        let log = |_| vec!["log".to_string()];
+        let asked: Vec<usize> = (n..2 * n).collect();
+        linked_methods(&next, &log) + &asked_methods(&next, &asked, &log)
+    };
+    // каждому нужен ещё один метод, и у того много своих служб
+    let broad = |n: usize| {
+        let n = n / 10;
+        let chain = (0..n).map(|k| (k + 1..n).take(1).chain([n + k]).collect());
+        let next: Vec<Vec<usize>> = chain.chain((0..n).map(|_| Vec::new())).collect();
+        let many = |k: usize| match k < n {
+            true => Vec::new(),
+            false => (0..500).map(|i| format!("s{k}_{i}")).collect(),
+        };
+        let all = |_| (n..2 * n).flat_map(many).collect();
+        linked_methods(&next, &many) + &asked_methods(&next, &[0], &all)
+    };
+    let forms: [(&str, &dyn Fn(usize) -> String); 4] = [
+        ("цепочка", &|n| chain(n, 1)),
+        ("лестница", &|n| chain(n, 2)),
+        ("общая цепочка", &common),
+        ("много служб", &broad),
+    ];
+    for (name, text) in forms {
+        let (short, long) = (text(100), text(200));
+        let (few, many) = (steps_to_accept(&short), steps_to_accept(&long));
+        assert!(many < 21 * few / 10, "{}: {} и {}", name, few, many);
+        let (few, many) = (steps_to_run(&short), steps_to_run(&long));
+        assert!(many < 21 * few / 10, "{}: {} и {}", name, few, many);
+    }
 }
 
 /// Граница не делает проверку дороже, чем само ограничение: что требуют методы `W[X]`, сверяется
@@ -4172,12 +4300,18 @@ impl[{}] std.From[V{k}[{all}]] for N{k} {{
 /// отвергал бы бюджет.
 #[test]
 fn limits_of_nested_types_take_steps_in_proportion() {
-    let services = (0..200).map(|k| format!("s{}", k)).collect::<Vec<_>>();
-    let services = services.join(", ");
+    let names: Vec<String> = (0..200).map(|k| format!("s{k}")).collect();
+    let services = names.join(", ");
     let wide = format!(" uses ({})", services);
     let cross = " uses ((T as std.Eq).eq)";
-    // граница у `Eq`; у `Ord` — через `eq` того же параметра
-    for (eq, ord, leaf) in [(" uses ()", "", "u8"), (&wide, "", "Z"), ("", cross, "u8")] {
+    // граница у `Eq`; у `Ord` — через `eq` того же параметра. Службы `Z` записаны у него, а набор
+    // кортежа собирается из частей и больше его записи
+    for (eq, ord, leaf) in [
+        (" uses ()", "", "u8"),
+        (&wide, "", "Z"),
+        (&wide, "", "(Y0, Y1, Y2, Y3)"),
+        ("", cross, "u8"),
+    ] {
         let text = |eq: &str, ord: &str, depth: usize| {
             let mut text = format!(
                 "struct Z {{ x: i64 }}
@@ -4199,6 +4333,20 @@ impl[T: std.Eq{eq}, U: std.Eq{eq}] std.Eq for W[T, U] {{
 }}
 "
             );
+            for (k, own) in names.chunks(50).enumerate() {
+                let own = own.join(", ");
+                text += &format!(
+                    "
+struct Y{k} {{ x: i64 }}
+
+impl std.Eq for Y{k} {{
+  func eq(self: Y{k}, other: Y{k}) -> bool uses ({own}) {{
+    return const true
+  }}
+}}
+"
+                );
+            }
             if leaf == "u8" && eq.is_empty() {
                 text += &format!(
                     "
@@ -4224,23 +4372,8 @@ impl[T: std.Ord{ord}, U: std.Ord] std.Ord for W[T, U] {{
             }
             text + "}"
         };
-        let least = |text: &str| {
-            let m = module(text);
-            let (mut less, mut enough) = (0, 1 << 24);
-            while less + 1 < enough {
-                let steps = (less + enough) / 2;
-                match verify_with_steps(&m, steps) {
-                    Ok(()) => enough = steps,
-                    Err(e) => {
-                        assert!(e.message.contains("не хватило шагов"), "{}", e.message);
-                        less = steps;
-                    }
-                }
-            }
-            enough
-        };
         // 20 типов на 25, 50 и 100 уровней
-        let cost = |depth| least(&text(eq, ord, depth));
+        let cost = |depth| steps_to_accept(&text(eq, ord, depth));
         let (short, long) = (cost(50) - cost(25), cost(100) - cost(50));
         assert!(long < 21 * short / 10, "{} и {}", short, long);
         // столько шагов и даёт узел записи: сколько бы таких типов ни было, бюджета хватит

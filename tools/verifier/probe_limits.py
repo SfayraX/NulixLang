@@ -385,6 +385,21 @@ def gen_circular_reqs(n):
     return "\n".join(s)
 
 
+def gen_own_reqs(n):
+    # методы from n реализаций нужны друг другу цепочкой, у каждого своя служба, а вопрос один
+    s = ["ir 1\n", "struct V[T] { x: T }\n"]
+    for i in range(n):
+        s.append(f"struct N{i} {{ }}\n\ninterface K{i}: std.From[V[N{i + 1}]] {{ }}\n\nimpl K{i} for N{i} {{ }}\n")
+        need, arg = (f"(T as std.From[V[N{i + 2}]]).from, ", f"[T: K{i + 1}]") if i + 1 < n else ("", "[T]")
+        s.append(f"impl{arg} std.From[V[T]] for N{i} {{\n"
+                 f"  func from(value: V[T] take) -> N{i} uses ({need}s{i}) {{\n"
+                 f"    drop value\n    x: N{i} = make N{i}()\n    return move x\n  }}\n}}\n")
+    s.append(f"struct N{n} {{ }}\n\nstruct N{n + 1} {{ }}\n")
+    s.append(f"func ask(v: V[N1] take) uses ({', '.join(f's{i}' for i in range(n))}) {{\n"
+             "  x: N0 = call (N0 as std.From[V[N1]]).from(move v)\n  drop x\n}\n")
+    return "\n".join(s)
+
+
 def gen_subst_chain(n):
     # n объявлений, каждое подставляет в прежнее: тип внизу вложен на n уровней, и к нему идёт
     # путь из n полей
@@ -596,6 +611,7 @@ PROBES = [
     ("глубокие ограничения", [250, 1000], gen_deep_bounds),
     ("глубокие границы", [1000, 4000], gen_deep_limits),
     ("требования по кругу", [5000, 20000], gen_circular_reqs),
+    ("своя служба у каждого", [5000, 20000], gen_own_reqs),
     ("цепочка подстановок", [2000, 8000], gen_subst_chain),
     ("обобщённые функции подряд", [10000, 40000], gen_generic_chain),
     ("широкий список параметров", [2000, 8000], gen_wide_params),
